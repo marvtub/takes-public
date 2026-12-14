@@ -76,7 +76,10 @@ enum Warm {
             return "\(f.lastPathComponent)=\(d?.timeIntervalSince1970 ?? 0)"
         }
         let servers = mcp.flatMap { try? Data(contentsOf: URL(fileURLWithPath: $0)) }.map { String(decoding: $0, as: UTF8.self) } ?? "all"
-        return ([exe] + args + env.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" } + [servers] + times)
+        // TAKES_MOD_TOKEN_FILE is set only by tests (GoalsTests), which flip it while chat tests run beside them
+        // (2026-11-18: a warm chat test started a second process). It changes nothing Claude Code reads at start.
+        let kept = env.filter { $0.key != "TAKES_MOD_TOKEN_FILE" }
+        return ([exe] + args + kept.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" } + [servers] + times)
             .joined(separator: "\u{1F}")
     }
 }

@@ -2,8 +2,8 @@
 # Installs Takes and what it needs: the app, ffmpeg, Apple's developer tools and an agent (Claude Code,
 # Codex or pi; Claude Code is installed only when none is there). One line in Terminal:
 #   curl -fsSL https://gettakes.app/install | bash
-# Takes is not notarized (no paid Apple developer account). A browser download gets a quarantine
-# flag and macOS blocks the app; a download with curl gets no flag, so Takes opens at once.
+# Releases are moving to Apple notarization (2026-12-09); an older, unnotarized download still
+# installs here, because a download with curl gets no quarantine flag and so opens at once.
 # Run it again to update. The export copies it to the root of the public repo; the gettakes.app
 # deploy serves this file from origin/main at /install (2026-10-05).
 set -euo pipefail
@@ -15,36 +15,65 @@ TAKES_INSTALL_TOKEN=""
 
 say() { printf '\n\033[1m%s\033[0m\n' "$*"; }
 fail() { printf '\n%s\n' "$*" >&2; exit 1; }
+sha256() { shasum -a 256 "$1" | awk '{print $1}'; }
 
 [ "$(uname -s)" = Darwin ] || fail "Takes runs on macOS only."
-[ "$(uname -m)" = arm64 ] || fail "Takes needs a Mac with Apple silicon (M1 or later)."
+# Check the hardware, not the shell architecture (which Rosetta reports as x86_64).
+if ! apple_silicon=$(sysctl -n hw.optional.arm64 2>/dev/null) || [ "$apple_silicon" != 1 ]; then
+    fail "Takes needs a Mac with Apple silicon (M1 or later)."
+fi
 v=$(sw_vers -productVersion)
 [ "${v%%.*}" -ge 15 ] || fail "Takes needs macOS 15 or later. This Mac has macOS $v."
 
 tmp=$(mktemp -d)
-stage="" lock="" lock_held="" owner_id=""
+stage="" lock="" lock_held="" owner_id="" mounted="" optional_setup=""
 cleanup() {
     status=$?
     trap - EXIT HUP INT TERM
+    if [ "$status" -ne 0 ] && [ -n "$optional_setup" ]; then
+        printf '\nOptional setup did not finish. Open %s and click Finish setup in the sidebar.\n' "$apps/Takes.app" >&2
+        [ -n "${TAKES_APPS:-}" ] || open "$apps/Takes.app" || true
+    fi
     [ -z "$stage" ] || rm -rf "$stage"
     if [ -n "$lock_held" ] && [ "$(readlink "$lock" 2>/dev/null || true)" = "$owner_id" ]; then
         rm -f "$lock"
     fi
-    hdiutil detach -quiet "$tmp/mnt" 2>/dev/null || true
+    [ -z "$mounted" ] || hdiutil detach -quiet "$tmp/mnt" 2>/dev/null || true
     rm -rf "$tmp"
     exit "$status"
 }
 trap cleanup EXIT
-trap 'exit 1' HUP INT TERM
+trap 'optional_setup=""; exit 1' HUP INT TERM
 bin="$HOME/.local/bin"
 mkdir -p "$bin"
 
 # 1. The app.
 say "[1/4] Downloading Takes…"
-if [ -n "${TAKES_DMG:-}" ]; then cp "$TAKES_DMG" "$tmp/Takes.dmg"  # a local build, for a test
-else curl -fL --progress-bar -o "$tmp/Takes.dmg" https://github.com/marvtub/takes-public/releases/latest/download/Takes.dmg; fi
-# -noverify: the full check of the image took 3-4 s; TLS already guards the download (2026-10-12).
-hdiutil attach -quiet -nobrowse -readonly -noverify -mountpoint "$tmp/mnt" "$tmp/Takes.dmg"
+if [ -n "${TAKES_DMG:-}" ]; then
+    cp "$TAKES_DMG" "$tmp/Takes.dmg"  # a local build, for a test
+else
+    curl -fL --progress-bar -o "$tmp/Takes.dmg" https://github.com/marvtub/takes-public/releases/latest/download/Takes.dmg
+    # The release signs the image itself. Authenticate it before a disk-image parser sees it.
+    codesign --verify --strict --all-architectures "$tmp/Takes.dmg" 2>/dev/null \
+        || fail "The Takes download has an invalid signature. Nothing was installed."
+    # Two publishers (2026-12-09): the Takes team's Apple Developer ID, which notarized
+    # releases use, or the older self-made certificate, until the first notarized release is out.
+    if ! codesign --verify --strict --all-architectures \
+        -R='anchor apple generic and certificate leaf[subject.OU] = "6WKMXP8G64"' "$tmp/Takes.dmg" 2>/dev/null; then
+        codesign --display --extract-certificates="$tmp/takes-signing-" "$tmp/Takes.dmg" 2>/dev/null \
+            || fail "The Takes download has no publisher certificate. Nothing was installed."
+        takes_cert_sha256=73626d901fb7862b9af4bd4ef373befc587321fc719ae06e3ee2c994ae66e04b
+        [ "$(sha256 "$tmp/takes-signing-0")" = "$takes_cert_sha256" ] \
+            || fail "The Takes download is not signed by the expected publisher. Nothing was installed."
+    fi
+fi
+hdiutil verify "$tmp/Takes.dmg" >/dev/null \
+    || fail "The Takes download is damaged. Nothing was installed. Try again later."
+mounted=1  # detach even when attach partly succeeds before returning an error
+hdiutil attach -quiet -nobrowse -readonly -mountpoint "$tmp/mnt" "$tmp/Takes.dmg"
+# A local build is ad-hoc signed; every path still verifies the app before replacing an install.
+codesign --verify --deep --strict --all-architectures "$tmp/mnt/Takes.app" 2>/dev/null \
+    || fail "The Takes download has an invalid signature. Nothing was installed."
 # TAKES_APPS=<dir> installs there for a test and leaves a running Takes alone.
 apps=${TAKES_APPS:-/Applications}
 [ -w "$apps" ] || { apps="$HOME/Applications"; mkdir -p "$apps"; }
@@ -145,6 +174,8 @@ if [[ $TAKES_INSTALL_TOKEN =~ ^[a-km-np-z2-9]{10}$ ]]; then
     mkdir -p "$support" && printf '%s\n' "$TAKES_INSTALL_TOKEN" > "$support/install-ref" || true
 fi
 
+# Only recover from optional setup failures, after the verified app is in place.
+optional_setup=1
 # 2. ffmpeg and ffprobe: static builds from ffmpeg.martin-riedl.de (linked from ffmpeg.org),
 # checked against their SHA-256. Skipped when ffmpeg is already there (Homebrew or other).
 if command -v ffmpeg >/dev/null || [ -x "$bin/ffmpeg" ] || [ -x /opt/homebrew/bin/ffmpeg ]; then
@@ -210,11 +241,41 @@ elif [ ${#here[@]} -gt 0 ]; then
     esac
 else
     say "[4/4] No agent found. Installing Claude Code (about 240 MB, 20-60 s)…"
-    curl -fsSL https://claude.ai/install.sh | bash
+    # Pin Anthropic's reviewed installer instead of executing whatever its mutable URL returns.
+    # Update this digest only after reviewing a new installer (2026-11-12).
+    claude_installer_sha256=3a68d3406cf674e17bed1733a4dcf37805e2e47d87417700007d7e1aa766a944
+    curl -fsSL -o "$tmp/claude-install.sh" https://claude.ai/install.sh
+    [ "$(sha256 "$tmp/claude-install.sh")" = "$claude_installer_sha256" ] \
+        || fail "The Claude Code installer changed unexpectedly. Nothing was run. Try again later."
+    # The reviewed bootstrap still downloads a mutable release. Add the publisher check after its
+    # checksum check and before that downloaded binary can run; fail if the reviewed anchor moves.
+    awk '
+    { print }
+    $0 == "chmod +x \"$binary_path\"" {
+        print "# Takes: authenticate the downloaded executable before it can install itself."
+        print "codesign --verify --strict --all-architectures \\"
+        print "    -R=\"identifier \\\"com.anthropic.claude-code\\\" and anchor apple generic and certificate leaf[subject.OU] = \\\"Q6L2SF6YDW\\\"\" \\"
+        print "    \"$binary_path\" 2>/dev/null || {"
+        print "    rm -f \"$binary_path\""
+        print "    echo \"The Claude Code download is not signed by Anthropic. Nothing was run. Try again later.\" >&2"
+        print "    exit 1"
+        print "}"
+        inserted++
+    }
+    END { if (inserted != 1) exit 1 }
+    ' "$tmp/claude-install.sh" > "$tmp/claude-install-verified.sh" \
+        || fail "The Claude Code installer has an unexpected format. Nothing was run. Try again later."
+    /bin/bash "$tmp/claude-install-verified.sh"
     claude="$bin/claude"
+    # Confirm the launcher still points to authenticated code after installation.
+    codesign --verify --strict --all-architectures \
+        -R='identifier "com.anthropic.claude-code" and anchor apple generic and certificate leaf[subject.OU] = "Q6L2SF6YDW"' \
+        "$claude" 2>/dev/null \
+        || fail "The Claude Code download is not signed by Anthropic. Nothing was run. Try again later."
     say "Sign in to Claude Code. Your browser opens; come back here when you are done."
     "$claude" auth login </dev/tty || echo "Sign in later: open Takes and click Finish setup."
 fi
+optional_setup=""
 
 case ":$PATH:" in
     *":$bin:"*) ;;

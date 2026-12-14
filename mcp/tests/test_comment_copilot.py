@@ -173,6 +173,36 @@ class CommentCopilot(unittest.TestCase):
             self.assertIn("recent-activity/all/", sc[name])  # where a post's link is found
         self.assertIn("Skip anyone on the target list", sc["search"])
         self.assertIn("Skip anyone on the target list", sc["commenters"])
+        self.assertIn("BigInt(id) >> 22n", sc["feed"])         # age from the post's id, not the page
+        self.assertIn("switch it to Recent", sc["feed"])
+        self.assertIn("never a post by someone on the target list", sc["commenters"])
+
+    def test_post_age_from_its_id(self):
+        """The id's top bits are its time: a 5-day-old post a scout read as "23h" is refused (2026-11-15)."""
+        now = datetime(2026, 11, 15, 16, 30, tzinfo=timezone.utc)
+        fresh = "https://www.linkedin.com/feed/update/urn:li:activity:7527718063899738112"
+        old = "https://www.linkedin.com/feed/update/urn:li:ugcPost:7525969869616508928"
+        self.assertLess(t.post_age_hours(fresh, now), 6)
+        self.assertGreater(t.post_age_hours(old, now), 100)
+        self.assertIsNone(t.post_age_hours("https://l.in/1"))
+        self.assertIsNone(t.post_age_hours("https://www.linkedin.com/feed/update/urn:li:activity:1/"))
+        self.learn_all()
+        with self.assertRaisesRegex(ValueError, "hours old"):
+            self.add(url=old)
+
+    def test_skip_list_keeps_recent_drafts_only(self):
+        """Posts drafted over 3 days ago are past the 24-hour rule: the briefs stop carrying them."""
+        old = self.add(url="https://l.in/old")["id"]
+        self.add(url="https://l.in/new")
+        s = self.file(old)
+        s["created"] = (datetime.now(timezone.utc) - timedelta(days=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        t.write_suggestion(s)
+        ctx = t.t_get_comment_context({})
+        self.assertEqual(ctx["skip_post_urls"], ["https://l.in/new"])
+        self.assertNotIn("l.in/old", ctx["scouts"]["feed"])
+        self.learn_all()
+        with self.assertRaisesRegex(ValueError, "Already suggested"):
+            self.add(url="https://l.in/old")   # the tool still refuses every repeat
 
     def test_posted_and_stats(self):
         sid = self.add()["id"]

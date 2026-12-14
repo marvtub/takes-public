@@ -16,6 +16,34 @@ enum PiModels {
         return m
     }
 
+    /// An empty picker id means pi's configured default, not the last model restored by its session
+    /// (2026-11-12). Resolve once off the main thread, keeping the provider just as the model list does.
+    static func resolve(_ model: String, directory: URL = AgentKind.piDir, folder: URL? = nil) throws -> String {
+        if !model.isEmpty { return model }
+        let error = NSError(domain: "Takes.Chat", code: 1, userInfo: [NSLocalizedDescriptionKey:
+            "Choose a model in Settings > Agents, or set pi's default model."])
+        var settings: [String: Any] = [:]
+        // A different project default depends on pi's trust decision. Require an explicit pick rather than
+        // force a project model that pi might ignore (2026-11-12).
+        let files = [directory.appending(path: "settings.json"), folder?.appending(path: ".pi/settings.json")].compactMap { $0 }
+        for (index, file) in files.enumerated() {
+            guard FileManager.default.fileExists(atPath: file.path) else { continue }
+            guard let data = try? Data(contentsOf: file),
+                  let values = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw error }
+            if index == 0 { settings = values }
+            else if ["defaultProvider", "defaultModel"].contains(where: {
+                values[$0] != nil && values[$0] as? String != settings[$0] as? String
+            }) { throw error }
+        }
+        if let provider = settings["defaultProvider"] as? String,
+           let model = settings["defaultModel"] as? String,
+           !provider.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return "\(provider)/\(model)"
+        }
+        throw error
+    }
+
     @MainActor static func refresh() async -> Bool {
         guard let models = await Task.detached(priority: .utility, operation: {
             guard let pi = Agents.path(.pi), let out = AgentCheck.run(pi, ["--list-models"]) else { return [ChatModel]?.none }

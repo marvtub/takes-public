@@ -20,14 +20,21 @@ struct AgentsTests {
     @Test func codexArguments() {
         let a = CodexAdapter().arguments(name)
         #expect(a.starts(with: ["exec", "--json", "--skip-git-repo-check", "--ephemeral", "-s", "read-only"]))
+        #expect(a.contains("mcp_servers={}"))
         #expect(a.last == "-")
         #expect(a.contains("-m"))
     }
 
     @Test func piArguments() {
-        #expect(PiAdapter().arguments(name) == ["-p", "--mode", "json", "--no-session", "--no-tools"])
+        #expect(PiAdapter().arguments(name) == [
+            "-p", "--mode", "json", "--no-session",
+            "--no-extensions", "--no-mcp", "--no-skills", "--no-prompt-templates", "--no-tools",
+        ])
         var read = name; read.tools = .read
-        #expect(PiAdapter().arguments(read) == ["-p", "--mode", "json", "--no-session", "--tools", "read"])
+        #expect(PiAdapter().arguments(read) == [
+            "-p", "--mode", "json", "--no-session",
+            "--no-extensions", "--no-mcp", "--no-skills", "--no-prompt-templates", "--tools", "read",
+        ])
     }
 
     @Test func claudeAnswer() {
@@ -85,7 +92,7 @@ struct AgentsTests {
         let f = try fake(#"{"type":"agent_end","messages":[{"role":"assistant","content":[{"type":"text","text":"Notch Prompter"}],"stopReason":"stop"}]}"#)
         #expect(Agents.execute(f.exe, PiAdapter(), name) == AgentReply(text: "Notch Prompter"))
         let seen = try String(contentsOf: f.seen, encoding: .utf8)
-        #expect(seen.hasPrefix("-p\n--mode\njson\n--no-session\n--no-tools\n---\n"))
+        #expect(seen.hasPrefix("-p\n--mode\njson\n--no-session\n--no-extensions\n--no-mcp\n--no-skills\n--no-prompt-templates\n--no-tools\n---\n"))
         #expect(seen.hasSuffix("Reply with ONLY a short title.\n\nScript: the notch prompter"))
         // The request goes on stdin.
         #expect(name.stdin == "Reply with ONLY a short title.\n\nScript: the notch prompter")

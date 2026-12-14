@@ -18,6 +18,15 @@ struct SetupTests {
         #expect(AgentsStatus.claudeLine(#"{"loggedIn": false}"#).hasPrefix("Not signed in"))
     }
 
+    /// A tool that starts Takes with a scratch HOME must not hide the user's sign-in (2026-11-27).
+    @Test func takesUsesTheUsersOwnHome() {
+        let fix = Setup.homeFixes(env: ["HOME": "/tmp/fixture/home", "TMPDIR": "/tmp/fixture/tmp"], home: "/Users/me")
+        #expect(fix.count == 2)
+        #expect(fix["HOME"] == .some("/Users/me"))
+        #expect(fix["TMPDIR"] == .some(nil))
+        #expect(Setup.homeFixes(env: ["HOME": "/Users/me", "TMPDIR": "/var/folders/x"], home: "/Users/me").isEmpty)
+    }
+
     @Test func readsSignInOfCodexAndPi() throws {
         #expect(AgentKind.codexSignedIn("Logged in using ChatGPT\n"))
         #expect(AgentKind.codexSignedIn("Logged in using an API key - sk-***"))

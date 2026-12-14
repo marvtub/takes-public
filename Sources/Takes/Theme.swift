@@ -287,10 +287,11 @@ struct Rule: View {
 /// The Takes friend: the white blob from the app icon. Empty states and quiet moments only.
 struct Mascot: View {
     var size: CGFloat = 72
+    var artwork: NSImage? = nil
     static let image: NSImage? = Bundle.main.resourceURL
         .flatMap { NSImage(contentsOf: $0.appending(path: "Brand/mascot.png")) }
     var body: some View {
-        if let img = Self.image {
+        if let img = artwork ?? Self.image {
             Image(nsImage: img).resizable().interpolation(.high).aspectRatio(contentMode: .fit)
                 .frame(width: size)
                 .shadow(color: Theme.shadow, radius: size * 0.12, y: size * 0.06)

@@ -249,13 +249,13 @@ struct StylesView: View {
     static func makeAsk(_ example: String) -> String {
         """
         Make a new style from this example: \(example)
-        Call create_style (name it yourself, 1-3 words) and follow every step it returns: the guide, the \
-        tokens, the parts (each kept with save_to_library), and preview.mp4 + preview.png from the shared sample.
+        Call library action=create_style (name it yourself, 1-3 words) and follow every step it returns: the guide, the \
+        tokens, the parts (each kept with library action=save), and preview.mp4 + preview.png from the shared sample.
         """
     }
 
     static func previewAsk(_ name: String) -> String {
-        "Render preview.mp4 and preview.png for my style \(name): the shared sample clip (get_library gives its path) with this style's title card, a caption and the lower third on it."
+        "Render preview.mp4 and preview.png for my style \(name): the shared sample clip (library action=get gives its path) with this style's title card, a caption and the lower third on it."
     }
 
     static func fixAsk(_ name: String) -> String {

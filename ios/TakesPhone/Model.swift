@@ -43,6 +43,10 @@ final class Model: ObservableObject {
     let outbox: Outbox
 
     @AppStorage("server") var server = ""
+    /// A new pairing never inherits an older pairing's queued content (2026-11-12).
+    private var pairingID = UserDefaults.standard.string(forKey: "outboxPairingID")
+    private var pairAttempt = UUID()
+    var outboxOwner: String? { pairingID.map { $0 + "|" + server } }
     private(set) var token: String?
     private var stream: Task<Void, Never>?
     private var probe: Task<Void, Never>?
@@ -74,13 +78,18 @@ final class Model: ObservableObject {
             UserDefaults.standard.set(s, forKey: "server")
         }
         phase = Vault.hasToken ? .locked : .pairing
+        if phase != .pairing, pairingID == nil {
+            pairingID = UUID().uuidString
+            UserDefaults.standard.set(pairingID, forKey: "outboxPairingID")
+        }
+        if phase == .pairing { pairingID = nil }
         uploads.model = self
         outbox.model = self
+        outbox.bindingChanged()
         RecorderLeftovers.remove(in: FileManager.default.temporaryDirectory.appending(path: "outbox"))
-        // Takes that were uploading when the app quit: never send them twice.
-        uploads.session.getAllTasks { [outbox] tasks in
-            let ids = tasks.compactMap { $0.taskDescription.flatMap(UUID.init(uuidString:)) }
-            Task { @MainActor in outbox.inFlight(ids) }
+        // Resume only uploads proven to belong to this pairing.
+        uploads.session.getAllTasks { [weak self] tasks in
+            Task { @MainActor in self?.uploads.restoreOutbox(tasks) }
         }
         // The list from last time, so the app opens on it while it asks the Mac for a fresh one.
         if phase != .pairing { sessions = withLocal(Cache.load([Session].self, "sessions") ?? []) }
@@ -88,19 +97,25 @@ final class Model: ObservableObject {
 
 #if DEBUG
     /// Opens only the delivery lane for an app-target test; no keychain or network setup.
-    func prepareOutboxTest() {
+    func prepareOutboxTest(owner: String = UUID().uuidString) {
+        pairingID = owner
+        outbox.bindingChanged()
         token = "test"
         phase = .open
-        connected = true
         outbox.inFlight([])
+        connected = true
     }
 #endif
 
     // MARK: Pair and unlock
 
     func pair() async {
+        let attempt = UUID()
+        pairAttempt = attempt
+        let address = server
+        func current() -> Bool { pairAttempt == attempt && server == address && !Task.isCancelled }
         error = nil
-        guard let serverURL = ServerAddress.url(server) else {
+        guard let serverURL = ServerAddress.url(address) else {
             error = "Enter a valid Mac address."
             return
         }
@@ -108,12 +123,18 @@ final class Model: ObservableObject {
         do {
             try await pairingAPI.ping()
         } catch {
-            self.error = "Can't reach the Mac at \(server). Is Tailscale on, and Takes open? (\(error.localizedDescription))"
+            guard current() else { return }
+            self.error = "Can't reach the Mac at \(address). Is Tailscale on, and Takes open? (\(error.localizedDescription))"
             return
         }
+        guard current() else { return }
         do {
             let t = try await pairingAPI.pair(name: UIDevice.current.name)
+            guard current() else { return }
             try Vault.save(t)
+            pairingID = UUID().uuidString
+            UserDefaults.standard.set(pairingID, forKey: "outboxPairingID")
+            outbox.bindingChanged()
             token = t
             phase = .open
             opened = true
@@ -121,6 +142,7 @@ final class Model: ObservableObject {
             listen()
             await refresh()
         } catch {
+            guard current() else { return }
             self.error = error.localizedDescription
         }
     }
@@ -138,6 +160,11 @@ final class Model: ObservableObject {
     }
 
     func unpair() {
+        pairAttempt = UUID()
+        pairingID = nil
+        UserDefaults.standard.removeObject(forKey: "outboxPairingID")
+        outbox.bindingChanged()
+        connected = false
         Vault.delete()
         Cache.clear()
         UserDefaults.standard.removeObject(forKey: "prefetchedAt")
@@ -176,8 +203,11 @@ final class Model: ObservableObject {
     // MARK: Data
 
     func refresh() async {
+        let attempt = pairAttempt, address = server, identity = outboxOwner
+        func current() -> Bool { attempt == pairAttempt && address == server && identity == outboxOwner }
         do {
             let fresh = try await api.sessions()
+            guard current() else { return }
             Task.detached { Cache.save(fresh, "sessions") }
             let all = withLocal(fresh)
             if all != sessions {
@@ -186,11 +216,14 @@ final class Model: ObservableObject {
             if !connected { connected = true }
             if error != nil { error = nil }
             await outbox.flush()
+            guard current() else { return }
             Task { await prefetch() }
         } catch let e as APIError where e.status == 401 {
+            guard current() else { return }
             unpair()
-            error = "The Mac forgot this phone. Pair it again."
+            if phase == .pairing { error = "The Mac forgot this phone. Pair it again." }
         } catch {
+            guard current() else { return }
             connected = false
             self.error = error.localizedDescription
         }
@@ -364,6 +397,7 @@ final class Model: ObservableObject {
     /// Without it the Mac adds them to every message, as before 2026-10-05.
     /// `mentions`: the ids of the styles, effects and skills picked with @ (MentionItem).
     func say(_ text: String, in id: String, from: String? = nil, voice: Bool = false, tokens: Bool = false, mentions: [String] = []) async -> Bool {
+        let owner = outboxOwner, attempt = pairAttempt
         var json: [String: Any] = ["text": text]
         if let from { json["from"] = from }
         if voice { json["voice"] = "1" }
@@ -404,6 +438,7 @@ final class Model: ObservableObject {
             if chatID == id { await loadChat(id) }
             return true
         } catch {
+            guard owner == outboxOwner, attempt == pairAttempt else { return false }
             // Never back into the text box (asked for every week until 2026-11-02): the message
             // waits in the outbox. A weak link's error (a 5xx, a lost answer) goes again on its
             // own; a real no from the Mac waits with Send again in the list of waiting changes.
@@ -905,7 +940,7 @@ final class Uploads: NSObject, ObservableObject {
 
     /// A take from the outbox. The file stays where it is: the outbox deletes it once the Mac has it.
     func start(_ op: Outbox.Op, file: URL) {
-        guard let model else { return }
+        guard let model, model.outbox.ownsUpload(op.id) else { return }
         var r = model.outbox.request(op)
         r.timeoutInterval = 600
         let task = session.uploadTask(with: r, fromFile: file)
@@ -916,6 +951,38 @@ final class Uploads: NSObject, ObservableObject {
                           asTake: op.query["as"] == "take", total: size, op: op.id))
         task.resume()
     }
+
+    /// Restored UUID tasks are outbox takes; cancel any that the current pairing does not own.
+    func restoreOutbox(_ tasks: [URLSessionTask]) {
+        guard let model else { return }
+        var active: [UUID] = []
+        for task in tasks {
+            guard let id = task.taskDescription.flatMap(UUID.init(uuidString:)) else { continue }
+            if model.outbox.ownsUpload(id) { active.append(id) }
+            else { task.cancel() }
+        }
+        model.outbox.inFlight(active)
+    }
+
+    /// Capture the old IDs so a delayed task-list callback cannot cancel a later pairing's work.
+    func cancelOutbox(_ ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
+#if DEBUG
+        cancelOutboxForTesting?(ids)
+#endif
+        items.removeAll { $0.op.map(ids.contains) ?? false }
+        session.getAllTasks { tasks in
+            for task in tasks {
+                if let id = task.taskDescription.flatMap(UUID.init(uuidString:)), ids.contains(id) {
+                    task.cancel()
+                }
+            }
+        }
+    }
+
+#if DEBUG
+    var cancelOutboxForTesting: ((Set<UUID>) -> Void)?
+#endif
 
     func clearDone() { items.removeAll { $0.done && $0.failed == nil } }
 
@@ -956,6 +1023,10 @@ extension Uploads: URLSessionDataDelegate {
             let body = answers.removeValue(forKey: id) ?? Data()
             let json = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
             if let op {
+                guard model?.outbox.ownsUpload(op) == true else {
+                    items.removeAll { $0.id == id }
+                    return
+                }
                 model?.outbox.uploaded(op, status: error == nil ? status : 0,
                                        error: (json?["error"] as? String) ?? error?.localizedDescription)
                 // No Mac: the take waits on the phone (the bar says so), no red error.

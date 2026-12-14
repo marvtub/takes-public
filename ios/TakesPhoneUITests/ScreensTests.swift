@@ -478,6 +478,46 @@ final class ScreensTests: XCTestCase {
         shot(app, "chat-5-sent-from-history")
     }
 
+    /// Loading the older page keeps the first message from the current page in view.
+    func testEarlierMessagesKeepReadingPlace() throws {
+        let server = ProcessInfo.processInfo.environment["TAKES_SERVER"] ?? "http://127.0.0.1:8797"
+        let fixture = expectation(description: "pagination fixture")
+        var status: Int?
+        URLSession.shared.dataTask(with: URL(string: server + "/test/chat/pagination")!) { _, response, _ in
+            status = (response as? HTTPURLResponse)?.statusCode
+            fixture.fulfill()
+        }.resume()
+        wait(for: [fixture], timeout: 10)
+        XCTAssertEqual(status, 200)
+
+        let app = XCUIApplication()
+        app.launchEnvironment["TAKES_SERVER"] = server
+        app.launch()
+        if app.buttons["Connect"].waitForExistence(timeout: 5) { app.buttons["Connect"].tap() }
+        XCTAssertTrue(app.buttons.matching(identifier: "session-row").firstMatch.waitForExistence(timeout: 15))
+        let row = app.buttons.matching(NSPredicate(format: "label CONTAINS 'Offline video'")).firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 15))
+        row.tap()
+
+        let transcript = app.scrollViews["chat-transcript"]
+        XCTAssertTrue(transcript.waitForExistence(timeout: 15))
+        let earlier = app.buttons["Show earlier messages"]
+        XCTAssertTrue(earlier.waitForExistence(timeout: 10))
+        for _ in 0..<20 {
+            if earlier.isHittable { break }
+            transcript.swipeDown()
+        }
+        XCTAssertTrue(earlier.isHittable)
+        let kept = app.staticTexts["Pagination message 80"]
+        XCTAssertTrue(kept.exists)
+
+        earlier.tap()
+        XCTAssertTrue(earlier.waitForNonExistence(timeout: 5))
+        app.settle(timeout: 2)
+        XCTAssertTrue(kept.isHittable, "Loading older messages moved the current page away")
+        XCTAssertLessThan(kept.frame.minY, transcript.frame.minY + 100)
+    }
+
     /// Turns on a stand-in fixture, e.g. /test/screens.
     private func standin(_ path: String) throws {
         let server = ProcessInfo.processInfo.environment["TAKES_SERVER"] ?? "http://127.0.0.1:8797"

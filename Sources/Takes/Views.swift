@@ -4,15 +4,26 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 @main
+enum TakesMain {
+    @MainActor static func main() {
+        Setup.restoreHome()
+        TakesApp.main()
+    }
+}
+
 struct TakesApp: App {
     /// The Plugins board can turn a plugin off: draw again without it.
     @AppStorage(Plugins.removedKey) private var pluginsRemoved = ""
     /// Public view hides admin menu items: draw the menus again when it flips (2026-10-22).
     @AppStorage(PublicView.key) private var publicViewStored = false
     @NSApplicationDelegateAdaptor private var delegate: AppDelegate
-    @State private var app = AppModel()
+    @State private var app = AppModel(library: Library(startAtHome: true))
 
-    init() { Theme.registerFonts(); LaunchProbe.step("fonts") }
+    init() {
+        UserDefaults.standard.removeObject(forKey: "openPublished")
+        SessionMode.set(.record)
+        Theme.registerFonts(); LaunchProbe.step("fonts")
+    }
 
     var body: some Scene {
         Window("Takes", id: "main") {
@@ -34,8 +45,6 @@ struct TakesApp: App {
                 .task {
                     Onboarding.bigWindowOnce()
                     Onboarding.shared.startIfNew(app.library)
-                    // After the welcome's check: the demo makes the library not empty.
-                    Demo.shared.addIfNew(app.library)
                     FirstTake.shared.settle(app.library)
                     Usage.shared.start(app.library)
                     // ✦ and Assets pick Replicate once its token is in (VideoMaker).
@@ -76,7 +85,7 @@ struct TakesApp: App {
                 Button("Toggle Sidebar") { app.toggleSidebars() }.keyboardShortcut("b")
                 Divider()
                 ForEach(SessionMode.allCases) { m in
-                    Button(m.title) { SessionMode.set(m) }
+                    Button(m.title) { app.chooseMode(m) }
                         .keyboardShortcut(KeyEquivalent(m.shortcut), modifiers: .command)
                         .disabled(app.isRecording)
                 }
@@ -96,11 +105,10 @@ struct TakesApp: App {
                 HelpButton(title: "Keyboard Shortcuts", page: .shortcuts).keyboardShortcut("/", modifiers: .command)
                 Link("What’s New in Takes", destination: HelpCenter.releases)
                 Divider()
-                Button("Take the Quick Tour") { SessionMode.set(.record); NotchPanel.shared.tour(app) }
-                    .disabled(app.isRecording)
                 Button("Show Welcome Again") { Onboarding.shared.show() }
+                    .disabled(app.captureFenced || Onboarding.shared.shown || FirstTake.shared.shown)
                 Button("Add the Demo Session") { Task { await Demo.shared.add(app.library) } }
-                    .disabled(Demo.shared.working || app.isRecording)
+                    .disabled(Demo.shared.working || app.isRecording || Onboarding.shared.shown)
                 Button("Show First Take Again") { if let doc = app.library.current { FirstTake.shared.show(doc) } }
                     .disabled(app.library.current?.meta.takes.isEmpty ?? true || app.isRecording)
                 Divider()
@@ -108,8 +116,8 @@ struct TakesApp: App {
                 Link("Send Feedback…", destination: HelpCenter.newIssue)
             }
             CommandGroup(replacing: .newItem) {
-                Button("New Session") { app.library.createSession() }.keyboardShortcut("n")
-                    .disabled(Onboarding.shared.shown)
+                Button("New Session") { app.showHome() }.keyboardShortcut("n")
+                    .disabled(Onboarding.shared.shown || app.captureFenced)
                 Button("Search…") { MediaSearch.shared.shown.toggle() }.keyboardShortcut("k")
                     .disabled(Onboarding.shared.shown || app.isRecording)
             }
@@ -248,6 +256,7 @@ struct ContentView: View {
 
     var body: some View {
         let _ = Perf.body("ContentView")
+        @Bindable var bindings = app
         // ⌘B: the content takes its new width at once and only the sidebar slides. Animating the
         // width made every board lay out again on each frame, which looked jumpy.
         // Since 2026-10-11 the page slides with the sidebar's edge (an offset, no new layout), and
@@ -269,6 +278,15 @@ struct ContentView: View {
                 .frame(maxHeight: .infinity, alignment: .top)
             if sidebarMounted {
                 Group { if let side = Plugins.slot("sidebar") { side } else { Sidebar(library: library) } }
+                    .sheet(item: $bindings.projectTrash) { request in
+                        let p = request.project
+                        let n = library.grouped[p.url]?.count ?? 0
+                        TakesConfirm(title: "Move \u{201C}\(p.name)\u{201D} to the Trash?",
+                                     message: n == 0 ? "The project is empty." : "Its \(n == 1 ? "session goes" : "\(n) sessions go") with it. You can put it back from the Trash in Finder.",
+                                     confirm: "Move to Trash", danger: true,
+                                     onConfirm: { app.confirmProjectTrash(request) },
+                                     onCancel: { app.cancelProjectTrash(request) })
+                    }
                     .padding(.top, Chrome.bar)
                     .frame(width: sidebarWidth)
                     .frame(maxHeight: .infinity)
@@ -297,8 +315,6 @@ struct ContentView: View {
         .ignoresSafeArea(.container, edges: .top)
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEnterFullScreenNotification)) { _ in fullScreen = true }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didExitFullScreenNotification)) { _ in fullScreen = false }
-        .overlay { ZStack { if app.notchTour { NotchTourShade().transition(.opacity) } }.allowsHitTesting(app.notchTour) }
-        .animation(Theme.motion, value: app.notchTour)
         .onReceive(NotificationCenter.default.publisher(for: .takesToggleSidebar)) { _ in
             let opening = !showsSidebar
             if opening { sidebarMounted = true }
@@ -313,7 +329,11 @@ struct ContentView: View {
             app.board = nil  // ⌘N, a link
         }
         .onChange(of: app.board) { app.noteSpot() }
-        .onChange(of: library.current?.url) { app.noteSpot() }
+        .onChange(of: library.current?.url) {
+            // Wait for selection and preview to settle together. Continue must not start the camera.
+            app.holdCamera()
+            app.noteSpot()
+        }
         .onChange(of: tab) { app.noteSpot() }
         .onAppear {
             LaunchProbe.step("window")
@@ -555,13 +575,9 @@ struct SessionList: View {
     @AppStorage("openPublished") private var openPublished = ""
     @State private var showNewProject = false
     @State private var newProject = ""
-    /// The project waiting for "Move to Trash" in the confirm (2026-10-22: one click trashed it).
-    @State private var trashing: Project?
 
     var body: some View {
         let _ = Perf.body("SessionList")
-        // Highlight the session only while it is on screen: a board covers it.
-        let sel = app.board == nil ? library.selectedSessions : []
         let ready = Set(queue.posts.filter { $0.content.status != .draft }.map(\.session.standardizedFileURL))
         let booked = Dictionary(grouping: queue.posts.filter { $0.content.status == .scheduled },
                                 by: \.session.standardizedFileURL)
@@ -572,7 +588,7 @@ struct SessionList: View {
                     ForEach(library.projects) { p in
                         let shown = matching(p.url)
                         if (filter.isEmpty && !Self.hidden(p, library.grouped[p.url] ?? [])) || !shown.isEmpty {
-                            section(p, shown, sel, ready: ready, booked: booked)
+                            section(p, shown, ready: ready, booked: booked)
                         }
                     }
                     if filter.isEmpty && !library.projects.isEmpty {
@@ -616,14 +632,6 @@ struct SessionList: View {
                          onConfirm: { showNewProject = false; library.createProject(newProject) },
                          onCancel: { showNewProject = false })
         }
-        .sheet(item: $trashing) { p in
-            let n = library.grouped[p.url]?.count ?? 0
-            TakesConfirm(title: "Move \u{201C}\(p.name)\u{201D} to the Trash?",
-                         message: n == 0 ? "The project is empty." : "Its \(n == 1 ? "session goes" : "\(n) sessions go") with it. You can put it back from the Trash in Finder.",
-                         confirm: "Move to Trash", danger: true,
-                         onConfirm: { trashing = nil; library.trashProject(p.url) },
-                         onCancel: { trashing = nil })
-        }
         .overlay {
             if library.projects.isEmpty {
                 ContentUnavailableView("No sessions", systemImage: "video",
@@ -666,7 +674,7 @@ struct SessionList: View {
     }
 
     @ViewBuilder
-    private func section(_ p: Project, _ shown: [SessionSummary], _ sel: Set<URL>,
+    private func section(_ p: Project, _ shown: [SessionSummary],
                          ready: Set<URL>, booked: [URL: [QueuedPost]]) -> some View {
         let fold = isFolded(p.url)
         header(p, count: shown.count, folded: fold)
@@ -676,8 +684,8 @@ struct SessionList: View {
             let scheduled = shown.filter { !$0.done && booked[$0.url.standardizedFileURL] != nil }
                 .sorted { Self.next(booked[$0.url.standardizedFileURL]) < Self.next(booked[$1.url.standardizedFileURL]) }
             let published = shown.filter(\.done)
-            ForEach(live) { row($0, sel, ready: ready.contains($0.url.standardizedFileURL)) }
-            ForEach(scheduled) { row($0, sel, ready: true, booked: booked[$0.url.standardizedFileURL] ?? []) }
+            ForEach(live) { row($0, ready: ready.contains($0.url.standardizedFileURL)) }
+            ForEach(scheduled) { row($0, ready: true, booked: booked[$0.url.standardizedFileURL] ?? []) }
             if !published.isEmpty {
                 let open = publishedOpen(p.url)
                 Button { withAnimation(Theme.motion) { toggle(&openPublished, p.name) } } label: {
@@ -694,7 +702,7 @@ struct SessionList: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                if open { ForEach(published) { row($0, sel, ready: false) } }
+                if open { ForEach(published) { row($0, ready: false) } }
             }
             if shown.isEmpty {
                 Button { library.createSession(in: p.url) } label: {
@@ -733,14 +741,14 @@ struct SessionList: View {
                                                        draggingSession: $dragging, over: $dropProject,
                                                        reorder: { library.moveProject($0, to: $1) },
                                                        moveIn: { moveIn($0, to: p.url) }))
-            .takesContextMenu { [library, recording = app.isRecording] in
+            .takesContextMenu { [library, recording = app.captureFenced] in
                 MenuButton("New session", icon: "plus") { library.createSession(in: p.url) }
                 // While a chat works here, the new name shows at once and the folder moves after.
                 MenuButton("Rename\u{2026}", icon: "pencil") { startRename(p) }
                 MenuButton("Reveal in Finder", icon: "folder") { library.reveal(p.url) }
                 MenuDivider()
                 MenuButton("Move project to Trash\u{2026}", icon: "trash", enabled: !(busy || recording), danger: true) {
-                    trashing = p
+                    app.askToTrashProject(p)
                 }
             }
             .simultaneousGesture(TapGesture(count: 2).onEnded { startRename(p) })
@@ -756,8 +764,8 @@ struct SessionList: View {
         let moving = urls.filter { $0.deletingLastPathComponent().standardizedFileURL != project.standardizedFileURL }
         guard !moving.isEmpty else { return }
         let busy = moving.contains { u in app.chats.all.contains { $0.running && $0.session?.standardizedFileURL == u.standardizedFileURL } }
-        if app.isRecording || busy {
-            app.show(toast: app.isRecording ? "Stop the take first, then move the session" : "Takes is working in it. Move it when it is done.")
+        if app.captureFenced || busy {
+            app.show(toast: app.captureFenced ? "Stop the take first, then move the session" : "Takes is working in it. Move it when it is done.")
             return
         }
         let name = library.projects.first { $0.url.standardizedFileURL == project.standardizedFileURL }?.name ?? project.lastPathComponent
@@ -807,42 +815,69 @@ struct SessionList: View {
     /// One line per session (2026-10-03): a status dot only when there is something to say, the
     /// title, and on the right Claude's activity, the post's platforms or the day. The rest is in
     /// the tooltip.
-    private func row(_ s: SessionSummary, _ sel: Set<URL>, ready: Bool, booked: [QueuedPost] = []) -> some View {
-        let picked = sel.contains(s.url)
-        return SideRow(selected: picked) {
-            HStack(spacing: 8) {
-                Group {
-                    if s.published { SessionDot(kind: .live) }
-                    else if !booked.isEmpty { SessionDot(kind: .scheduled) }
-                    else if ready { SessionDot(kind: .ready) }
-                    else { Color.clear }
-                }
-                .frame(width: 8)
-                Text(s.title).font(Theme.sans(13, picked ? .semibold : .regular)).lineLimit(1)
-                    .foregroundStyle(s.published && !picked ? Theme.muted : Theme.ink)
-                Spacer(minLength: 6)
-                ClaudeActivity(chat: app.chats.existing(s.url),
-                               waiting: app.notices.contains { $0.session == s.url.standardizedFileURL },
-                               job: app.jobs.running(s.url))
-                Group {
-                    if !booked.isEmpty {
-                        let at = Self.next(booked)
-                        HStack(spacing: 4) {
-                            ForEach(booked.map(\.platform.name), id: \.self) { PlatformLogo(platform: $0, size: 11) }
-                            Text(at == .distantFuture ? "No time" : Self.short(at))
-                        }
-                    } else if s.published {
-                        PlatformLogos(posts: s.posts, size: 11)
-                    } else {
-                        Text(Self.age(s.createdAt))
+    private struct SessionLabel: View {
+        @Environment(AppModel.self) private var app
+        let s: SessionSummary
+        let picked: Bool
+        let ready: Bool
+        let booked: [QueuedPost]
+        let minute: Int // Relative ages and date labels can change even when the session didn't.
+
+        var body: some View {
+            SideRow(selected: picked) {
+                HStack(spacing: 8) {
+                    Group {
+                        if s.published { SessionDot(kind: .live) }
+                        else if !booked.isEmpty { SessionDot(kind: .scheduled) }
+                        else if ready { SessionDot(kind: .ready) }
+                        else { Color.clear }
                     }
+                    .frame(width: 8)
+                    Text(s.title).font(Theme.sans(13, picked ? .semibold : .regular)).lineLimit(1)
+                        .foregroundStyle(s.published && !picked ? Theme.muted : Theme.ink)
+                    Spacer(minLength: 6)
+                    ClaudeActivity(chat: app.chats.existing(s.url),
+                                   waiting: app.notices.contains { $0.session == s.url.standardizedFileURL },
+                                   job: app.jobs.running(s.url))
+                    Group {
+                        if !booked.isEmpty {
+                            let at = SessionList.next(booked)
+                            HStack(spacing: 4) {
+                                ForEach(booked.map(\.platform.name), id: \.self) { PlatformLogo(platform: $0, size: 11) }
+                                Text(at == .distantFuture ? "No time" : SessionList.short(at))
+                            }
+                        } else if s.published {
+                            PlatformLogos(posts: s.posts, size: 11)
+                        } else {
+                            Text(SessionList.age(s.createdAt))
+                        }
+                    }
+                    .font(Theme.sans(11)).monospacedDigit().foregroundStyle(Theme.faint).lineLimit(1)
+                    .fixedSize()
                 }
-                .font(Theme.sans(11)).monospacedDigit().foregroundStyle(Theme.faint).lineLimit(1)
-                .fixedSize()
+                .frame(height: 18)
             }
-            .frame(height: 18)
+            .help(SessionList.tip(s, ready: ready, booked: booked))
         }
-        .help(Self.tip(s, ready: ready, booked: booked))
+    }
+
+    // A click changes the highlight, not the sections, ordering, menus or drag targets.
+    private struct SessionHighlight: View {
+        @Environment(AppModel.self) private var app
+        let library: Library
+        let session: SessionSummary
+        let ready: Bool
+        let booked: [QueuedPost]
+
+        var body: some View {
+            let picked = app.board == nil && library.selectedSessions.contains(session.url)
+            SessionLabel(s: session, picked: picked, ready: ready, booked: booked,
+                         minute: Int(Date.now.timeIntervalSince1970 / 60))
+        }
+    }
+
+    private func row(_ s: SessionSummary, ready: Bool, booked: [QueuedPost] = []) -> some View {
+        SessionHighlight(library: library, session: s, ready: ready, booked: booked)
         .id(s.url)
         .onTapGesture { click(s.url); focused = true }
         .onDrag {
@@ -1025,6 +1060,7 @@ struct DetailView: View {
     @ObservedObject var camera: CameraRecorder
     @ObservedObject var screen: ScreenRecorder
     @AppStorage("rightTab") private var rightTab = "script"
+    @Environment(\.titleInset) private var titleInset
     @Environment(\.colorScheme) private var scheme
     /// The full-window tabs opened in this session so far. They stay mounted.
     @State private var opened = KeptTabs()
@@ -1034,9 +1070,6 @@ struct DetailView: View {
     /// are built a moment after the switch, not in the click: out of sight they cost a session
     /// switch 25-75 ms (2026-11-07). Record itself builds them at once.
     @State private var recordColumn: URL?
-    @State private var stageSize = CGSize.zero
-    /// How far the notch prompter reaches down into the stage.
-    @State private var notchReach: CGFloat = 0
 
     /// The post tab takes the whole window. The camera and takes only distract while you write.
     private var postMode: Bool {
@@ -1049,25 +1082,6 @@ struct DetailView: View {
     private var stageCovered: Bool { cover != nil }
 
     private var writing: Bool { rightTab == "write" }
-
-    /// The Plugins board can turn a plugin off: draw again without it.
-    @AppStorage(Plugins.removedKey) private var pluginsRemoved = ""
-
-    /// How a plugin's stage starts ("React to a video"), in the camera's caption on Record.
-    private var stageButtons: AnyView? {
-        _ = pluginsRemoved
-        guard let doc = library.current, recordOnly, !Plugins.recordHooks.isEmpty else { return nil }
-        return AnyView(HStack(spacing: 12) {
-            ForEach(Array(Plugins.recordHooks.enumerated()), id: \.offset) { _, h in h.button(app, doc.url) }
-        })
-    }
-
-    /// A plugin that has the Record stage for this session (Reactions: the clip you react to).
-    private var stageHook: RecordHook? {
-        _ = pluginsRemoved
-        guard app.preview == nil, recordOnly || app.isRecording else { return nil }
-        return Plugins.recordStage(library.current?.url)
-    }
 
     /// Record: the docked chat does not take the script and takes column (2026-10-06). It shows
     /// on the Script tab instead.
@@ -1133,7 +1147,18 @@ struct DetailView: View {
                 SessionHeader(doc: doc)
                     .sheet(isPresented: Bindable(app).cleaningUp) { CleanupSheet(doc: doc) }
             } else {
-                Color.clear.frame(height: Chrome.bar)
+                HStack(spacing: DS.Space.s12) {
+                    Text("Home").font(Theme.sans(DS.FontSize.lg, .semibold))
+                    if let project = library.selectedProject {
+                        Text(project.lastPathComponent).foregroundStyle(Theme.muted).lineLimit(1)
+                    }
+                    Spacer()
+                    ModeSwitcher(tab: Binding(get: { SessionMode.record.rawValue }, set: {
+                        if let mode = SessionMode(rawValue: $0) { app.chooseMode(mode) }
+                    }))
+                }
+                .padding(.leading, DS.Space.s20 + titleInset).padding(.trailing, DS.Space.s12)
+                .frame(height: Chrome.bar).gesture(WindowDragGesture())
             }
             ZStack {
                 // The recorder stays mounted under the cover: removing the camera preview
@@ -1191,7 +1216,7 @@ struct DetailView: View {
         }
         // A file opened in Assets or Sound must not cover the camera in Record.
         .onChange(of: rightTab) { _, tab in
-            if tab == "script" && !app.isRecording { app.preview = nil }
+            if tab == "script" && !app.isRecording && app.pendingSeek == nil { app.preview = nil }
             if tab != "script" { app.chats.onRecord = false }
             // A hidden tab keeps its views: typing must not go on in its text field.
             NSApp.keyWindow?.makeFirstResponder(nil)
@@ -1207,12 +1232,6 @@ struct DetailView: View {
         .onChange(of: library.current?.url) { opened = KeptTabs(session: library.current?.url, tabs: cover.map { [$0] } ?? []) }
         // Nothing extra stays mounted while a take records.
         .onChange(of: app.isRecording) { _, on in if on { opened = KeptTabs() } }
-    }
-
-    /// A plugin's clip and the camera beside it, as one group under the notch prompter.
-    private var plugged: StageLayout? {
-        guard stageHook != nil else { return nil }
-        return StageLayout(size: stageSize, top: notchReach, clip: app.stageAspect, vertical: camera.orientation == .vertical)
     }
 
     private func pane(_ k: String, _ doc: SessionDoc) -> some View {
@@ -1235,84 +1254,12 @@ struct DetailView: View {
 
     private var split: some View {
             PersistentSplit(minLeft: 380, minRight: 320) {
-                VStack(spacing: 0) {
-                    ZStack {
-                        // A plugin's stage (a clip to react to): under the camera, which moves to
-                        // its corner.
-                        if let doc = library.current, let hook = stageHook, let f = plugged {
-                            hook.stage(app, doc.url)
-                                .frame(width: f.clip.width, height: f.clip.height)
-                                .position(x: f.clip.midX, y: f.clip.midY)
-                                .transition(.opacity)
-                        }
-                        // The live preview stays mounted, even under the player or while paused.
-                        // Removing its layer while the session stops or starts deadlocks AVFoundation.
-                        CameraCard(camera: camera, doc: library.current, corner: plugged?.camera, accessory: stageButtons)
-                        if app.preview != nil {
-                            // Dark at once under a file: the player fades in on the stage, not
-                            // over the daylight Record page and the camera (2026-10-04).
-                            Theme.stage.transition(.asymmetric(insertion: .identity, removal: .opacity))
-                        }
-                        if let url = app.preview {
-                            // Comments live in the library a file sits in, else in the session.
-                            let commentRoot = StyleLib.root(containing: url) ?? library.current?.url
-                            Group {
-                                if Asset.kind(of: url) == .image, let commentRoot {
-                                    StillReview(url: url, session: commentRoot).id(url)
-                                } else if Asset.kind(of: url) == .image {
-                                    StillView(url: url)
-                                } else if Asset.kind(of: url) == .video, let commentRoot {
-                                    ReviewPlayer(url: url, session: commentRoot).id(url)
-                                } else if PDFStage.handles(url) {
-                                    PDFStage(url: url).id(url)
-                                } else if DocReview.handles(url), let commentRoot {
-                                    DocReview(url: url, root: commentRoot).id(url)
-                                } else {
-                                    PlayerView(url: url) { app.player = $0 }.id(url)
-                                }
-                            }
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .background(Theme.stage)
-                        } else {
-                            overlay
-                        }
-                    }
-                    .frame(minWidth: 380, maxWidth: .infinity, minHeight: 240, maxHeight: .infinity)
-                    .onGeometryChange(for: CGSize.self) { $0.size } action: { stageSize = $0 }
-                    .background(NotchReach(reach: $notchReach, open: app.notchOpen))
-                    .animation(Theme.motion, value: plugged)
-                    // Daylight while you prepare, dark from the countdown on (AppModel.lightsDown).
-                    .background(app.lightsDown ? Theme.stage : Theme.canvas)
-                    .animation(.easeInOut(duration: 0.45), value: app.lightsDown)
-                    .modifier(StageHoverBar(url: app.preview, session: library.current != nil, paused: camera.paused))
-                    // Their own views: a toast or a notice redraws only itself (2026-10-02).
-                    .overlay(alignment: .bottom) { StageToast() }
-                    .overlay(alignment: .top) { StageNotice(session: library.current?.url) }
-                    .animation(Theme.motion, value: stageHook != nil)
-                    .overlay(alignment: .topLeading) {
-                        // Assets and Sound: back to the whole list.
-                        if app.preview != nil, !app.isRecording, rightTab == "assets" || rightTab == "sounds" {
-                            Button { app.preview = nil } label: {
-                                StagePill(text: rightTab == "assets" ? "All assets" : "All sounds", icon: "chevron.left")
-                            }
-                            .buttonStyle(.plain)
-                            .help("Close the file and show the whole list")
-                            .padding(12)
-                            .transition(.opacity)
-                        }
-                    }
-                    .overlay(alignment: .bottom) {
-                        if app.preview == nil || app.isRecording {
-                            RecordPill(camera: camera, screen: screen)
-                                .padding(.bottom, 18)
-                                .transition(.opacity.combined(with: .offset(y: 10)))
-                        }
-                    }
-                    .animation(Theme.motion, value: app.preview)
+                ZStack {
+                    // Keep the camera layer attached while the capture session powers down.
+                    RecordStage(library: library, camera: camera, screen: screen, rightTab: rightTab, visible: cover == nil && !app.atHome)
+                        .liveLayer(!app.atHome).accessibilityHidden(app.atHome)
+                    if app.atHome { EmptySessionView(library: library) }
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                // The stage, the pill and its popover all follow the lights.
-                .environment(\.colorScheme, app.lightsDown ? .dark : scheme)
             } right: {
                 // Not under a full-window tab: that tab shows the chat, and a second copy out of
                 // sight drew every streamed word twice.
@@ -1330,329 +1277,18 @@ struct DetailView: View {
                             } else if !Self.recordColumnBuilt(covered: cover != nil, built: recordColumn, session: doc.url) {
                                 Theme.paper
                             } else {
-                                ScriptPane(doc: doc)
-                                Rule()
-                                TakesList(doc: doc).fixedSize(horizontal: false, vertical: true)
-                                // Room for the chat button and its job pill (the overlay below): they
-                                // sat on the last takes' trash buttons (2026-10-14).
-                                if !app.isRecording { Color.clear.frame(height: 72) }
+                                RecordColumn(doc: doc, visible: cover == nil && app.board == nil)
                             }
                         }
                         .environment(\.colorScheme, app.lightsDown ? .dark : scheme)
                     } else {
-                        EmptySessionView(library: library)
+                        HomeScript()
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
     }
 
-    @ViewBuilder private var overlay: some View {
-        switch app.phase {
-        case .warming:
-            // The camera comes on (it was off on the Storyboard): the picture shows, then the count.
-            Text(app.warmedUp ? "Get ready" : "Camera starting…")
-                .font(Theme.sans(15, .semibold)).foregroundStyle(.white)
-                .padding(.horizontal, 16).padding(.vertical, 9)
-                .background(.black.opacity(0.45), in: .capsule)
-                .transition(.opacity)
-        case .countdown(let n):
-            Text("\(n)")
-                .font(Theme.sans(140, .bold))
-                .foregroundStyle(.white)
-                .shadow(radius: 12)
-        case .recording:
-            // REC and the screen sit in the camera card's caption.
-            EmptyView()
-        case .starting, .finishing:
-            ProgressView().controlSize(.large).tint(.white)
-        case .idle:
-            if let p = camera.permissionProblem {
-                Text(p).foregroundStyle(.white).padding().background(Theme.stage.opacity(0.9), in: .rect(cornerRadius: Theme.radius))
-            } else if let e = app.error {
-                Text(e).foregroundStyle(.white).padding().background(Theme.accent, in: .rect(cornerRadius: Theme.radius))
-                    .onTapGesture { app.error = nil }
-            }
-        }
-    }
-}
-
-/// The camera as a framed card on the stage, the way a viewfinder sits on a desk: the live picture
-/// with soft corner marks, or a resting card while the light is off. Above it, which take is next.
-/// (2026-10-03: the stage was a full-bleed navy slab and felt like another app.)
-struct CameraCard: View {
-    @Environment(AppModel.self) var app
-    @ObservedObject var camera: CameraRecorder
-    var doc: SessionDoc?
-    /// Small, beside a plugin's clip (a reaction: the clip has the stage). Where, on the stage.
-    var corner: CGRect?
-    private var inCorner: Bool { corner != nil }
-    /// Plugin buttons in the caption ("React to a video").
-    var accessory: AnyView? = nil
-    @AppStorage("rightTab") private var rightTab = "script"
-
-    private static let corner: CGFloat = 18
-    private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: Self.corner, style: .continuous) }
-    private var ratio: CGFloat { camera.orientation == .vertical ? 9.0 / 16.0 : 16.0 / 9.0 }
-    private var next: Int { (doc?.meta.takes.map(\.number).max() ?? 0) + 1 }
-    private var rolling: Bool { if case .recording = app.phase { return true }; return false }
-
-    var body: some View {
-        ZStack {
-                CameraPreview(session: camera.session, fill: true, rotation: camera.previewRotation, corner: Self.corner)
-                if camera.paused {
-                    resting.transition(.opacity)
-                } else if !app.lightsDown {
-                    FrameMarks().stroke(.white.opacity(0.6), style: StrokeStyle(lineWidth: 2, lineCap: .round))
-                        .padding(16).allowsHitTesting(false).transition(.opacity)
-                }
-            }
-            .clipShape(shape)
-            .background(shape.fill(Theme.stage).shadow(color: app.lightsDown ? .black.opacity(0.5) : Theme.shadow.opacity(camera.paused ? 0 : 2.2),
-                                                       radius: app.lightsDown ? 30 : 22, y: app.lightsDown ? 0 : 10))
-            .overlay(shape.strokeBorder(rolling ? Theme.danger.opacity(0.7) : Theme.border.opacity(app.lightsDown ? 0 : 1),
-                                        lineWidth: rolling ? 2 : 1))
-            // The caption rides on the card's top edge, so the two stay together at any size.
-            .overlay(alignment: .topLeading) { if !inCorner { caption.offset(y: -36).transition(.opacity) } }
-            .aspectRatio(ratio, contentMode: .fit)
-            .modifier(Placed(rect: corner))
-            .animation(Theme.motion, value: corner)
-        .animation(Theme.motion, value: camera.paused)
-        .animation(Theme.motion, value: rolling)
-    }
-
-    private var caption: some View {
-        HStack(spacing: 8) {
-            if rolling { LivePill() }
-            Text("Take \(String(format: "%02d", next))").font(Theme.sans(13, .semibold)).foregroundStyle(Theme.ink)
-            Text(rolling ? "rolling" : app.lightsDown ? "about to roll" : "up next")
-                .font(Theme.sans(13)).foregroundStyle(Theme.muted)
-                .contentTransition(.opacity)
-            Spacer(minLength: 8)
-            if let accessory, !rolling, !app.lightsDown { accessory.transition(.opacity) }
-            if app.mode.hasScreen {
-                Label(app.mode.hasCamera ? "Screen too" : "Screen only", systemImage: "display").font(Theme.sans(11.5, .medium)).foregroundStyle(Theme.muted)
-            }
-            if !camera.formatDescription.isEmpty && !camera.paused {
-                Text(camera.formatDescription).font(Theme.mono(11)).foregroundStyle(Theme.faint).lineLimit(1)
-            }
-        }
-        .frame(height: 24)
-        .padding(.horizontal, 2)
-    }
-
-    /// The light is off: a calm, flat card. One line and one quiet button.
-    private var resting: some View {
-        ZStack {
-            Theme.paper.overlay(Theme.accentSoft.opacity(0.55))
-            VStack(spacing: 14) {
-                ViewThatFits(in: .vertical) {
-                    LiveMascot(mood: .idle, size: 44)
-                    Color.clear.frame(height: 0)
-                }
-                Text("Camera off").font(Theme.sans(15, .semibold)).foregroundStyle(Theme.ink)
-                    .lineLimit(1).minimumScaleFactor(0.8)
-                // A narrow card drops the icon before the words wrap.
-                ViewThatFits(in: .horizontal) {
-                    turnOn(Label("Turn on", systemImage: "video"))
-                    turnOn(Text("Turn on"))
-                }
-            }
-            .padding(.vertical, 20).padding(.horizontal, 12)
-        }
-    }
-
-    private func turnOn(_ label: some View) -> some View {
-        Button { camera.setPaused(false) } label: { label.lineLimit(1).fixedSize() }
-            .buttonStyle(AccentButtonStyle(kind: .quiet))
-    }
-}
-
-/// Four soft corner marks, like a viewfinder.
-struct FrameMarks: Shape {
-    var length: CGFloat = 22
-    func path(in r: CGRect) -> Path {
-        var p = Path()
-        let l = min(length, r.width / 4, r.height / 4)
-        for (x, y, dx, dy) in [(r.minX, r.minY, 1.0, 1.0), (r.maxX, r.minY, -1.0, 1.0),
-                               (r.minX, r.maxY, 1.0, -1.0), (r.maxX, r.maxY, -1.0, -1.0)] {
-            p.move(to: CGPoint(x: x, y: y + dy * l))
-            p.addLine(to: CGPoint(x: x, y: y))
-            p.addLine(to: CGPoint(x: x + dx * l, y: y))
-        }
-        return p
-    }
-}
-
-/// The toast over the stage ("Saved stills/…").
-private struct StageToast: View {
-    @Environment(AppModel.self) var app
-    var body: some View {
-        ZStack {
-            if let t = app.toast {
-                StagePill(text: t, icon: app.toastIcon, accent: true)
-                    .padding(.bottom, 64)
-                    .transition(.opacity.combined(with: .move(edge: .bottom)))
-            }
-        }
-        .animation(Theme.motion, value: app.toast)
-    }
-}
-
-/// A file a chat wants to show, when no session is open. With one open, the header shows it
-/// (HeaderNotice).
-private struct StageNotice: View {
-    @Environment(AppModel.self) var app
-    let session: URL?
-    var body: some View {
-        ZStack {
-            if session == nil, let n = app.notice(for: nil), !app.isRecording { NoticePill(notice: n).padding(.top, 12) }
-        }
-        .animation(Theme.motion, value: app.notices)
-    }
-}
-
-/// An audio file on the stage shows its name and the way back while the pointer is over it.
-/// The hover lives here: before, it was state of the whole detail view, and each time the
-/// pointer crossed the stage edge the whole window built its views again (2026-10-02).
-private struct StageHoverBar: ViewModifier {
-    @Environment(AppModel.self) var app
-    let url: URL?
-    let session: Bool
-    let paused: Bool
-    @State private var hover = false
-
-    private var wanted: Bool {
-        guard let url else { return false }
-        return Asset.kind(of: url) == .audio || !session
-    }
-
-    func body(content: Content) -> some View {
-        content
-            .onHover { h in
-                guard wanted || hover else { return }
-                withAnimation(Theme.motion) { hover = h }
-            }
-            .overlay {
-                if let url, wanted, hover {
-                    VStack {
-                        HStack(spacing: 8) {
-                            StagePill(text: url.lastPathComponent, icon: nil)
-                            Spacer()
-                            if app.canSaveFrame {
-                                Button { app.saveFrame() } label: {
-                                    StagePill(text: "Save frame", icon: "camera.viewfinder", accent: true)
-                                }
-                                .buttonStyle(.plain)
-                                .help("Save the frame you see as a PNG in stills/ (S)")
-                            }
-                            Button { app.preview = nil } label: {
-                                StagePill(text: paused ? "Back" : "Live camera",
-                                          icon: paused ? "xmark" : "video.fill")
-                            }
-                            .buttonStyle(.plain)
-                        }
-                        Spacer()
-                    }
-                    .padding(12)
-                    .transition(.opacity)
-                }
-            }
-    }
-}
-
-/// Floats on the stage: the time, the record button, the shape, the screen and the devices.
-struct RecordPill: View {
-    @Environment(AppModel.self) var app
-    @ObservedObject var camera: CameraRecorder
-    @ObservedObject var screen: ScreenRecorder
-    @State private var devices = false
-    @State private var hover = false
-
-    private var recording: Bool { if case .recording = app.phase { return true }; return false }
-    private var stoppable: Bool {
-        if case .countdown = app.phase { return true }
-        if case .warming = app.phase { return true }
-        return recording
-    }
-
-    var body: some View {
-        let _ = Perf.body("RecordPill")
-        HStack(spacing: 12) {
-            clock
-            Button(action: app.toggleRecord) {
-                ZStack {
-                    Circle().strokeBorder(Theme.danger.opacity(recording ? 0.9 : 0.3), lineWidth: 2.5)
-                    RoundedRectangle(cornerRadius: recording ? 4 : 15)
-                        .fill(Theme.danger)
-                        .frame(width: recording ? 16 : 30, height: recording ? 16 : 30)
-                }
-                .frame(width: 44, height: 44)
-                .scaleEffect(hover ? 1.06 : 1)
-                .contentShape(Circle())
-            }
-            .buttonStyle(.plain)
-            .onHover { hover = $0 }
-            .disabled(!(app.phase == .idle || stoppable))
-            .help(recording ? "Stop (⌘R)" : "Record (⌘R)")
-            HStack(spacing: 2) {
-                ghost(camera.orientation == .vertical ? "Vertical" : "Horizontal",
-                      help: "Switch between vertical and horizontal. \(camera.formatDescription)") {
-                    camera.orientation = camera.orientation == .vertical ? .horizontal : .vertical
-                }
-                // The screen is recorded from the pill (2026-10-14): Takes steps aside while it is up.
-                ghost("Screen", help: "Record your screen: a small record bar over every app (⌥⌘R)") { ScreenPill.shared.show(app) }
-                Button { devices.toggle() } label: {
-                    Image(systemName: "slider.horizontal.3").font(.system(size: 12, weight: .medium))
-                        .frame(width: 28, height: 28)
-                }
-                .buttonStyle(PillGhostStyle())
-                .help("Camera, microphone and screen")
-                .takesMenu(isPresented: $devices, width: 270) { [app, camera, screen] in
-                    DevicePanel.rows(mode: app.mode, camera: camera, screen: screen)
-                }
-            }
-            .disabled(app.isRecording)
-            .opacity(app.isRecording ? 0.35 : 1)
-        }
-        .padding(.leading, 18).padding(.trailing, 10).padding(.vertical, 8)
-        // Paper on the daylight stage; it follows the stage into the dark while you record.
-        .background(Capsule().fill(Theme.paper).shadow(color: Theme.shadow.opacity(1.8), radius: 18, y: 6))
-        .overlay(Capsule().strokeBorder(Theme.border, lineWidth: 1))
-        .foregroundStyle(Theme.ink)
-        .animation(Theme.spring, value: recording)
-        .animation(Theme.spring, value: hover)
-    }
-
-    /// The time since you started; the mic level while you wait.
-    @ViewBuilder private var clock: some View {
-        if case .recording(let start) = app.phase {
-            TimelineView(.periodic(from: start, by: 1)) { ctx in
-                Text(SessionDoc.clock(ctx.date.timeIntervalSince(start)))
-                    .font(Theme.sans(13, .medium).monospacedDigit())
-                    .frame(minWidth: 44, alignment: .leading)
-            }
-        } else {
-            VStack(alignment: .leading, spacing: 5) {
-                Text("0:00").font(Theme.sans(13).monospacedDigit()).foregroundStyle(Theme.muted)
-                LevelMeter(meter: camera.meter, track: Theme.border, fill: Theme.live)
-                    .frame(width: 36, height: 3)
-                    .clipShape(Capsule())
-                    .help("Microphone level")
-            }
-            .frame(minWidth: 44, alignment: .leading)
-        }
-    }
-
-    private func ghost(_ text: String, help: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(text).font(Theme.sans(12, .medium))
-                .contentTransition(.opacity)
-                .padding(.horizontal, 10).frame(height: 28)
-        }
-        .buttonStyle(PillGhostStyle())
-        .help(help)
-    }
 }
 
 /// A quiet button in the record pill: muted, ink on a soft well when the pointer is over it.
@@ -1669,25 +1305,14 @@ struct PillGhostStyle: ButtonStyle {
     }
 }
 
-/// PillGhostStyle's look for a label that is not its own button (a Takes menu's label, 2026-10-11).
-private struct PillGhostLook: ViewModifier {
-    @State private var hover = false
-    func body(content: Content) -> some View {
-        content
-            .foregroundStyle(hover ? Theme.ink : Theme.muted)
-            .background(Capsule().fill(hover ? Theme.hover : .clear))
-            .contentShape(Capsule())
-            .onHover { hover = $0 }
-            .animation(Theme.motion, value: hover)
-    }
-}
-
 /// Shows while you record: a red pill with a slow pulse.
 struct LivePill: View {
+    var quiet = false
     var body: some View {
         HStack(spacing: 7) {
             // A layer animation: a SwiftUI one re-rendered the window every frame while recording.
-            LayerPulse(color: .white, low: 0.35).frame(width: 7, height: 7)
+            if quiet { Circle().fill(.white).frame(width: 7, height: 7) }
+            else { LayerPulse(color: .white, low: 0.35).frame(width: 7, height: 7) }
             Text("REC").font(Theme.sans(12, .semibold))
         }
         .padding(.leading, 8).padding(.trailing, 10).padding(.vertical, 4)
@@ -1773,74 +1398,203 @@ struct LevelMeter: View {
     }
 }
 
-struct TakesList: View {
+/// The Record tab's right column: the script, then the takes (board "record"). Its own view
+/// (2026-11-15) so the board's picture draws the same code as the window.
+struct RecordColumn: View {
     var doc: SessionDoc
+    var visible = true
+    var shotPreview: URL? = nil
+    var shotTranscripts: [String: String] = [:]
+
+    var body: some View {
+        // Board "record" (2026-11-11): the script column is a native section.
+        BoardSections(board: "record", available: ["record.script"], region: "column",
+                      snapshots: { ["record.script": ["session": doc.url.path, "draft": doc.activeDraft]] }) { _ in ScriptPane(doc: doc) }
+        // The rule over the takes and the room under them for the chat button are the board's
+        // chrome now (BoardChromeTable, 2026-11-15): they go when a layout hides the takes. With
+        // no takes there is neither, and the controls bar ends the column (2026-11-14).
+        TakesList(doc: doc, visible: visible, shotPreview: shotPreview, shotTranscripts: shotTranscripts)
+            .id(ObjectIdentifier(doc))
+            .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+struct TakesList: View {
+    @Environment(AppModel.self) private var app
+    @Environment(\.boardShot) private var shot
+    @Environment(\.takeRowsShotAnchor) private var shotAnchor
+    var doc: SessionDoc
+    var visible = true
+    var shotPreview: URL? = nil
+    var shotTranscripts: [String: String] = [:]
     @State private var dragging: Int?
+    @State private var owner = UUID()
+    @State private var editing: Int?
+    @State private var editingRevision: UInt64 = 0
+    @State private var nameEditor = TakeNameEditor()
     /// The right column can be about 270 pt wide (2026-10-14): rows then show icons, no transcript.
     @State private var compact = false
 
     var body: some View {
         let _ = Perf.body("TakesList")
-        if doc.meta.takes.isEmpty {
-            Text("No takes yet. Files land in the session folder as take-01-camera.mov, take-01-screen.mov, …")
-                .font(Theme.sans(11.5)).foregroundStyle(Theme.muted)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(10)
-        } else {
-            // As tall as the takes, up to 150; then it scrolls. A row is about 35 pt, so four fit.
-            // Picked by the count: ViewThatFits built every row twice, with and without the scroll
-            // view, on each session switch (2026-10-11).
-            Group {
-                if doc.takeGroups.count <= 4 {
-                    rows
-                } else {
-                    ScrollView { rows }.frame(height: 150)
+        let ids = Self.sectionIDs(takes: !doc.meta.takes.isEmpty)
+        let scope = scope()
+        let source = BoardSnapshotSource(scope: scope, available: ids)
+        BoardSections(board: "record", available: ids, region: "column", snapshotSource: source) { id in
+            if let edit = app.resumedEdit, !app.captureFenced {
+                // Keep the cut within reach after checking a source take.
+                VStack(spacing: DS.Space.s4) {
+                    if id == "record.takes" { list(.shipped) }
+                    Button { app.jump(to: edit, at: 0) } label: {
+                        HStack(spacing: DS.Space.s10) {
+                            Image(systemName: "film")
+                            Text(edit.deletingPathExtension().lastPathComponent).lineLimit(1)
+                            Spacer()
+                            Text("Edit").foregroundStyle(Theme.muted)
+                        }
+                        .font(Theme.sans(DS.FontSize.body, .medium))
+                        .padding(DS.Space.s10)
+                        .background(app.preview == edit ? Theme.accentSoft : Theme.paper, in: RoundedRectangle(cornerRadius: DS.Radius.r8))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain).padding(.horizontal, DS.Space.s16).padding(.bottom, DS.Space.s12)
                 }
-            }
-            .background(Theme.paper)
-            .onGeometryChange(for: Bool.self) { $0.size.width < 470 } action: { compact = $0 }
+            } else if id == "record.takes" { list(.shipped) }
         }
     }
 
-    private var rows: some View {
+    nonisolated static let emptyLine = "No takes yet. Files land in the session folder as take-01-camera.mov, take-01-screen.mov, …"
+    nonisolated static func sectionIDs(takes: Bool) -> [String] { [takes ? "record.takes" : "record.takes_empty"] }
+
+    private func scope() -> TakeRowsScope {
+        let active = visible && app.library.current === doc && app.board == nil
+        let input = TakeRowsScope.Input(owner: owner, session: doc.url, metadata: doc.takeRevision,
+                                        preview: shot == nil ? app.preview : shotPreview, epoch: app.captureEpoch, active: active)
+        return TakeRowsScope(input: input, editing: {
+                _ = editingRevision
+                return editing != nil || nameEditor.hasFocus
+            },
+            current: {
+                active && self.app.library.current === self.doc && self.app.board == nil
+                    && self.doc.url == input.session && self.doc.takeRevision == input.metadata
+                    && self.app.preview == input.preview && self.app.captureEpoch == input.epoch
+            },
+            snapshot: { Self.snapshot($0, doc: doc, preview: input.preview, recording: app.captureFenced) },
+            original: { layout, allowed in AnyView(list(layout, allowed: allowed)) },
+            parts: { keys, allowed in
+                guard !keys.isEmpty else { return [:] }
+                let groups = Dictionary(uniqueKeysWithValues: doc.takeGroups.prefix(50).map { ($0.number, $0.takes) })
+                var views: [TakePartKey: AnyView] = [:]
+                for key in keys {
+                    guard let takes = groups[key.number], TakeRowIdentity(number: key.number, takes: takes) != nil else { continue }
+                    let controls = TakeRowControls(app: app, doc: doc, number: key.number, takes: takes,
+                                                   compact: compact, shot: shot != nil, shotPreview: shotPreview,
+                                                   allowed: allowed)
+                    let view: AnyView
+                    switch key.part {
+                    case .play:
+                        guard let take = takes.first(where: { $0.kind == key.kind }) else { continue }
+                        view = AnyView(controls.play(take))
+                    case .star: view = AnyView(controls.star)
+                    case .trash: view = AnyView(controls.trashButton)
+                    }
+                    views[key] = AnyView(view.buttonStyle(.borderless))
+                }
+                return views
+            },
+            measured: { compact = $0 < 470 })
+    }
+
+    /// What a mod reads as data.section, built only when that section is requested.
+    static func snapshot(_ id: String, doc: SessionDoc, preview: URL?, recording: Bool) -> [String: Any]? {
+        if id == "record.takes_empty" { return ["text": emptyLine, "session": doc.url.path] }
+        guard id == "record.takes" else { return nil }
+        Perf.body("TakeRows.snapshot")
+        let groups = doc.takeGroups
+        let rows = groups.prefix(50).map { g -> [String: Any] in
+            let t = g.takes.first
+            return ["number": g.number, "name": t?.name ?? NSNull(), "duration": t?.duration ?? NSNull(), "keeper": t?.keeper == true,
+                    "script": t?.script ?? NSNull(), "hook": t?.hook ?? NSNull(), "shot": t?.shot ?? NSNull(),
+                    "files": g.takes.map {
+                        ["kind": $0.kind.rawValue, "file": $0.file, "path": doc.fileURL($0).path, "selected": doc.fileURL($0) == preview]
+                    }]
+        }
+        return ["rows": rows, "count": groups.count, "session": doc.url.path, "recording": recording]
+    }
+
+    private func list(_ layout: TakeRowLayout, allowed: @escaping () -> Bool = { true }) -> some View {
+        let groups = doc.takeGroups
+        let hasScreen = doc.meta.takes.contains { $0.kind == .screen }
+        let scrolls = groups.count > 4
+        return Group {
+            if scrolls {
+                ScrollView { rows(groups, layout: layout, hasScreen: hasScreen, scrolls: true, allowed: allowed) }
+                    .defaultScrollAnchor(shot == nil ? nil : shotAnchor, for: .initialOffset)
+                    .frame(height: 150)
+                    .modifier(BoardMark(kind: "part_viewport", id: "record.takes", board: "record"))
+            } else {
+                rows(groups, layout: layout, hasScreen: hasScreen, scrolls: false, allowed: allowed)
+            }
+        }
+        .background(Theme.paper)
+        .background {
+            if shot == nil { TakeNameEditor.Anchor(editor: nameEditor) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSControl.textDidEndEditingNotification)) { event in
+            if nameEditor.owns(event.object) { editingRevision &+= 1 }
+        }
+        .onGeometryChange(for: Bool.self) { $0.size.width < 470 } action: { compact = $0 }
+    }
+
+    private func rows(_ groups: [(number: Int, takes: [Take])], layout: TakeRowLayout, hasScreen: Bool,
+                      scrolls: Bool, allowed: @escaping () -> Bool) -> some View {
         VStack(spacing: 0) {
-            ForEach(Array(doc.takeGroups.enumerated()), id: \.element.number) { i, g in
+            ForEach(Array(groups.enumerated()), id: \.element.number) { i, g in
                 if i > 0 { Rule() }
-                row(g.number, g.takes)
+                TakeRow(doc: doc, number: g.number, takes: g.takes, compact: compact, layout: layout, hasScreen: hasScreen,
+                        scrolls: scrolls, shotPreview: shotPreview, shotTranscripts: shotTranscripts,
+                        allowed: allowed,
+                        focus: { focused in
+                            if focused { editing = g.number }
+                            else if editing == g.number { editing = nil }
+                        })
+                    .reorderable(g.number, dragging: $dragging) { if shot == nil { doc.moveTake($0, to: $1) } }
             }
         }
-    }
-
-    private func row(_ number: Int, _ takes: [Take]) -> some View {
-        TakeRow(doc: doc, number: number, takes: takes, compact: compact)
-            .reorderable(number, dragging: $dragging) { doc.moveTake($0, to: $1) }
     }
 }
 
 struct TakeRow: View {
     @Environment(AppModel.self) var app
+    @Environment(\.boardShot) private var shot
     var doc: SessionDoc
     let number: Int
     let takes: [Take]
     var compact = false
+    var layout = TakeRowLayout.shipped
+    var hasScreen = false
+    var scrolls = false
+    var shotPreview: URL? = nil
+    var shotTranscripts: [String: String] = [:]
+    var allowed: () -> Bool = { true }
+    var focus: (Bool) -> Void = { _ in }
     @State private var name = ""
     @State private var hooks: [Hook] = []
     /// What the take says, from its transcript (Transcripts.swift).
     @State private var said: String?
     @FocusState private var editing: Bool
 
+    private var stillOwnsName: Bool {
+        TakeRowIdentity(number: number, takes: takes)?.matches(doc.meta.takes) == true
+    }
+
     private var voiceFile: URL? {
         Transcripts.voiceTakes(takes).first.map(doc.fileURL)
     }
 
-    private func trash() {
-        if takes.contains(where: { doc.fileURL($0) == app.preview }) { app.preview = nil }
-        doc.trashTake(number)
-    }
-
-    /// The take's Trash row, last in each of its right-click menus.
-    private var trashRow: [MenuItem] {
-        MenuButton("Move take to Trash", icon: "trash", enabled: !app.isRecording, danger: true, action: trash).items
+    private var controls: TakeRowControls {
+        TakeRowControls(app: app, doc: doc, number: number, takes: takes, compact: compact, shot: shot != nil,
+                        shotPreview: shotPreview, clipped: scrolls, allowed: allowed)
     }
 
     /// "Hook 2" while that hook is still in hooks.json, else "hook".
@@ -1850,12 +1604,10 @@ struct TakeRow: View {
 
     var body: some View {
         let _ = Perf.body("TakeRow")
-        let keeper = takes.first?.keeper == true
+        let controls = controls
+        let shownTranscript = shot == nil ? said : voiceFile.flatMap { shotTranscripts[$0.lastPathComponent] }
         HStack(spacing: compact ? 8 : 10) {
-            Button { doc.toggleKeeper(number) } label: {
-                Image(systemName: keeper ? "star.fill" : "star").foregroundStyle(keeper ? Theme.accent : Theme.muted)
-            }
-            .help("Mark as keeper")
+            parts(layout.leading, controls: controls)
             Text(String(format: "%02d", number)).font(Theme.mono(12, .medium)).foregroundStyle(Theme.accentInk)
                 .fixedSize()
             TextField("Take \(number)", text: $name)
@@ -1864,15 +1616,19 @@ struct TakeRow: View {
                 .frame(minWidth: compact ? 36 : 64, maxWidth: 200)
                 .layoutPriority(1)
                 .focused($editing)
-                .onSubmit { doc.renameTake(number, to: name) }
+                .onSubmit { commitName() }
+                .onChange(of: editing) { _, focused in
+                    if !focused && !app.isRecording { commitName() }
+                    focus(focused)
+                }
                 // Typing saves the name; leaving the field renames the files too.
                 .task(id: name) {
+                    guard shot == nil else { return }
                     try? await Task.sleep(for: .milliseconds(600))
-                    if !Task.isCancelled { doc.nameTake(number, name) }
+                    if !Task.isCancelled && stillOwnsName { doc.nameTake(number, name) }
                 }
-                .onChange(of: editing) { _, now in
-                    if !now && !app.isRecording { doc.renameTake(number, to: name) }
-                }
+                .modifier(BoardMark(kind: "part", id: "take.name", board: "record", owner: "record.takes",
+                                    key: "\(number)", clipped: scrolls))
                 .disabled(app.isRecording)
                 .help("Type a name. It saves as you type; the files get it when you leave the field.")
             Text((takes.first?.duration).map(SessionDoc.clock) ?? "–")
@@ -1886,39 +1642,8 @@ struct TakeRow: View {
                 Tag(text: hookLabel(hook), accent: false)
                     .help("Opened with: \(hook)")
             }
-            ForEach(takes) { t in
-                let url = doc.fileURL(t)
-                Button { app.preview = url } label: {
-                    if compact {
-                        Image(systemName: t.kind == .screen ? "display" : app.preview == url ? "video.fill" : "video")
-                    } else {
-                        Label(t.kind == .camera ? "Camera" : "Screen", systemImage: app.preview == url ? "play.fill" : "play")
-                            .labelStyle(.titleAndIcon)
-                            .lineLimit(1)
-                    }
-                }
-                .buttonStyle(BracketButtonStyle(active: app.preview == url))
-                // In a narrow column "Camera" broke into "Camer / a" (2026-10-14): the transcript
-                // gives way first.
-                .fixedSize()
-                .disabled(app.isRecording)
-                .help("Play the \(t.kind == .camera ? "camera" : "screen") video: \(t.file)")
-                .takesContextMenu { [trashRow] in
-                    MenuButton("Open in QuickTime", icon: "play.rectangle") { NSWorkspace.shared.openSoon(url) }
-                    MenuButton("Reveal in Finder", icon: "folder") { NSWorkspace.shared.revealSoon([url]) }
-                    MenuDivider()
-                    trashRow
-                }
-            }
-            // A camera-only take in a session with screen takes keeps the screen button's place,
-            // so the columns line up.
-            if !takes.contains(where: { $0.kind == .screen }), doc.meta.takes.contains(where: { $0.kind == .screen }) {
-                Button {} label: {
-                    if compact { Image(systemName: "display") } else { Label("Screen", systemImage: "play").lineLimit(1) }
-                }
-                .buttonStyle(BracketButtonStyle()).fixedSize().hidden()
-            }
-            if !compact, let said, !said.isEmpty {
+            parts(layout.media, controls: controls, alignPlay: true)
+            if !compact, let said = shownTranscript, !said.isEmpty {
                 Text(said)
                     .font(Theme.sans(12)).foregroundStyle(Theme.muted)
                     .lineLimit(1).truncationMode(.tail)
@@ -1930,44 +1655,247 @@ struct TakeRow: View {
                             NSPasteboard.general.setString(said, forType: .string)
                         }
                     }
-            } else if !compact, let v = voiceFile, Transcripts.shared.waiting(v) {
+            } else if shot == nil, !compact, let v = voiceFile, Transcripts.shared.waiting(v) {
                 Text(Transcripts.shared.current == v.standardizedFileURL ? "Transcribing…" : "Waiting to transcribe")
                     .font(Theme.sans(12)).foregroundStyle(Theme.muted.opacity(0.7))
             }
             Spacer(minLength: 4)
-            Button(action: trash) { Image(systemName: "trash").foregroundStyle(Theme.muted) }
-                .help("Move take to Trash")
-                .disabled(app.isRecording)
+            parts(layout.trailing, controls: controls)
         }
         .buttonStyle(.borderless)
         .padding(.horizontal, 10).padding(.vertical, 6)
         .contentShape(Rectangle())
-        .takesContextMenu { [trashRow] in trashRow }
+        .takesContextMenu { [controls] in controls.trashRow }
         .onAppear { name = takes.first?.name ?? "" }
-        .onDisappear { if name != (takes.first?.name ?? "") { doc.nameTake(number, name) } }
+        .onDisappear {
+            guard shot == nil else { return }
+            if name != (takes.first?.name ?? "") && stillOwnsName { doc.nameTake(number, name) }
+            if editing { focus(false) }
+        }
         .onAppear { hooks = HookStore.read(doc.url).hooks }
         .onChange(of: takes.first?.name) { _, n in name = n ?? "" }
-        .task(id: "\(Transcripts.shared.version) \(voiceFile?.path ?? "")") {
-            guard let v = voiceFile else { said = nil; return }
+        .task(id: shot == nil ? "\(Transcripts.shared.version) \(voiceFile?.path ?? "")" : "") {
+            guard shot == nil, let v = voiceFile else { said = nil; return }
             said = await Task.detached(priority: .utility) { Transcript.text(for: v) }.value
+        }
+    }
+
+    private func commitName() {
+        if shot == nil && stillOwnsName { doc.renameTake(number, to: name) }
+    }
+
+    @ViewBuilder private func parts(_ parts: [TakeRowPart], controls: TakeRowControls,
+                                    alignPlay: Bool = false) -> some View {
+        ForEach(parts, id: \.self) { part in
+            switch part {
+            case .star: controls.star
+            case .trash: controls.trashButton
+            case .play:
+                ForEach(takes) { controls.play($0) }
+                // The native media lane keeps the screen button's place for alignment.
+                if alignPlay, hasScreen, !takes.contains(where: { $0.kind == .screen }) {
+                    Button {} label: {
+                        if compact { Image(systemName: "display") } else { Label("Screen", systemImage: "play").lineLimit(1) }
+                    }
+                    .buttonStyle(BracketButtonStyle()).fixedSize().hidden()
+                }
+            }
         }
     }
 }
 
+/// The native controls used by a take row.
+@MainActor struct TakeRowControls {
+    let app: AppModel
+    let doc: SessionDoc
+    let number: Int
+    let takes: [Take]
+    let compact: Bool
+
+    let shot: Bool
+    let shotPreview: URL?
+    var clipped = false
+    let allowed: () -> Bool
+    private let identity: TakeRowIdentity?
+    private let revision: UInt64
+    private let epoch: UInt64
+    private let session: URL
+
+    init(app: AppModel, doc: SessionDoc, number: Int, takes: [Take], compact: Bool,
+         shot: Bool = false, shotPreview: URL? = nil, clipped: Bool = false, allowed: @escaping () -> Bool = { true }) {
+        self.app = app
+        self.doc = doc
+        self.number = number
+        self.takes = takes
+        self.compact = compact
+        self.shot = shot
+        self.shotPreview = shotPreview
+        self.clipped = clipped
+        self.allowed = allowed
+        identity = TakeRowIdentity(number: number, takes: takes)
+        revision = doc.takeRevision
+        epoch = app.captureEpoch
+        session = doc.url
+    }
+
+    private func eligible(captureSensitive: Bool) -> Bool {
+        !shot && allowed() && app.library.current === doc && doc.url == session
+            && (!captureSensitive || (!app.captureFenced && app.captureEpoch == epoch))
+    }
+
+    func trash() { trash { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) } }
+
+    func trash(move: (URL) throws -> Void) {
+        guard eligible(captureSensitive: true), let identity else { return }
+        let moved = doc.trashTake(identity, revision: revision, move: move)
+        if let preview = app.preview, moved.contains(preview) { app.preview = nil }
+    }
+
+    func toggleStar() {
+        guard eligible(captureSensitive: false), let identity else { return }
+        _ = doc.withCurrentTake(identity, revision: revision) { doc.toggleKeeper(number) }
+    }
+
+    func select(_ take: Take) { withFile(take) { app.preview = $0 } }
+
+    private func withFile(_ take: Take, _ action: (URL) -> Void) {
+        guard eligible(captureSensitive: true), let identity, takes.contains(take) else { return }
+        _ = doc.withCurrentTake(identity, revision: revision) {
+            let file = doc.fileURL(take)
+            if FileManager.default.fileExists(atPath: file.path) { action(file) }
+        }
+    }
+
+    private var preview: URL? { shot ? shotPreview : app.preview }
+
+    private func mark(_ part: TakeRowPart, kind: TakeKind? = nil) -> BoardMark {
+        BoardMark(kind: "part", id: part.rawValue, board: "record", owner: "record.takes",
+                  key: kind.map { "\(number):\($0.rawValue)" } ?? "\(number)", clipped: clipped)
+    }
+
+    /// The take's Trash row, last in each of its right-click menus.
+    var trashRow: [MenuItem] {
+        MenuButton("Move take to Trash", icon: "trash", enabled: !app.captureFenced, danger: true, action: trash).items
+    }
+
+    var star: some View {
+        let keeper = takes.first?.keeper == true
+        return Button(action: toggleStar) {
+            Image(systemName: keeper ? "star.fill" : "star").foregroundStyle(keeper ? Theme.accent : Theme.muted)
+        }
+        .help("Mark as keeper")
+        .modifier(mark(.star))
+    }
+
+    func play(_ t: Take) -> some View {
+        let url = doc.fileURL(t)
+        return Button { select(t) } label: {
+            if compact {
+                Image(systemName: t.kind == .screen ? "display" : preview == url ? "video.fill" : "video")
+            } else {
+                Label(t.kind == .camera ? "Camera" : "Screen", systemImage: preview == url ? "play.fill" : "play")
+                    .labelStyle(.titleAndIcon)
+                    .lineLimit(1)
+            }
+        }
+        .buttonStyle(BracketButtonStyle(active: preview == url))
+        // In a narrow column "Camera" broke into "Camer / a" (2026-10-14): the transcript
+        // gives way first.
+        .fixedSize()
+        .disabled(app.captureFenced)
+        .help("Play the \(t.kind == .camera ? "camera" : "screen") video: \(t.file)")
+        .takesContextMenu { [trashRow] in
+            MenuButton("Open in QuickTime", icon: "play.rectangle") {
+                withFile(t) { NSWorkspace.shared.openSoon($0) }
+            }
+            MenuButton("Reveal in Finder", icon: "folder") {
+                withFile(t) { NSWorkspace.shared.revealSoon([$0]) }
+            }
+            MenuDivider()
+            trashRow
+        }
+        .modifier(mark(.play, kind: t.kind))
+    }
+
+    var trashButton: some View {
+        Button(action: trash) { Image(systemName: "trash").foregroundStyle(Theme.muted) }
+            .help("Move take to Trash")
+            .disabled(app.captureFenced)
+            .modifier(mark(.trash))
+    }
+}
+
 /// Shown in the script pane when no session is open.
+struct HomeScript: View {
+    @Environment(AppModel.self) private var app
+    @State private var draft = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text("Main").font(Theme.sans(DS.FontSize.body, .semibold)).foregroundStyle(Theme.accentInk)
+                .padding(.horizontal, DS.Space.s12).padding(.vertical, DS.Space.s6)
+                .background(Theme.accentSoft, in: Capsule()).padding(DS.Space.s12)
+            ZStack(alignment: .topLeading) {
+                TextEditor(text: $draft)
+                    .font(Theme.sans(DS.FontSize.displayMd)).scrollContentBackground(.hidden)
+                    .onChange(of: draft) { _, value in app.startFromHome(text: value) }
+                if draft.isEmpty {
+                    VStack(alignment: .leading, spacing: DS.Space.s16) {
+                        Text("Paste your script here…").font(Theme.sans(DS.FontSize.displayMd))
+                            .foregroundStyle(Theme.muted).allowsHitTesting(false)
+                        Button { app.startFromHome(ask: true) } label: {
+                            Label("Ask Takes to draft it", systemImage: "text.bubble")
+                        }
+                        .buttonStyle(.plain).font(Theme.sans(DS.FontSize.body, .medium)).foregroundStyle(Theme.accentInk)
+                    }
+                    .padding(DS.Space.s6)
+                }
+            }
+            .padding(.horizontal, DS.Space.s24).padding(.top, DS.Space.s20)
+            Divider()
+            ScriptControls(onRecord: nil)
+                .overlay(alignment: .trailing) {
+                    Button { app.startFromHome(ask: true) } label: {
+                        Mascot(size: DS.Space.s32).padding(DS.Space.s4).background(Theme.accent, in: Circle())
+                    }.buttonStyle(.plain).help("Ask Takes").padding(.trailing, DS.Space.s12)
+                }
+        }
+        .background(Theme.paper)
+        .disabled(app.captureFenced)
+    }
+}
+
 struct EmptySessionView: View {
     @Environment(AppModel.self) var app
     var library: Library
+    @State private var last: SessionView.Draft?
+    private var flow: Onboarding { .shared }
+    @AppStorage(Plugins.removedKey) private var removed = ""
+
+    private var checkIn: AnyView? {
+        _ = removed
+        guard Plugins.isInstalled("consistency") else { return nil }
+        let camp = Basecamp.shared(library.root)
+        guard camp.round?.dismissed == false else { return nil }
+        return AnyView(BasecampView(camp: camp, library: library, home: true))
+    }
 
     var body: some View {
         let _ = Perf.body("EmptySessionView")
-        let last = library.sessions.first
-        StartPanel(last: last?.title, lastPath: last?.url.path,
+        let sessions = library.projects.flatMap { library.grouped[$0.url] ?? [] }
+        StartPanel(last: last?.session.title, lastPath: last?.session.url.path,
+                   video: last?.video, time: last?.time, importing: flow.importing, importError: flow.importError,
                    // A plugin's part at the top (2026-11-06, the admin Mods slot "home").
-                   top: Plugins.slot("home", open: { app.follow($0) }),
-                   record: { app.toggleRecord() },
-                   new: { library.createSession() },
-                   open: { if let u = last?.url { library.selectedSessions = [u] } })
+                   top: Plugins.slot("home", open: { app.follow($0) }), checkIn: checkIn,
+                   record: { app.chooseMode(.record) },
+                   importFootage: { flow.chooseVideo(app: app, fromHome: true) },
+                   open: { if let last { app.continueEditing(last) } },
+                   mascot: Mascot(size: DS.Space.s32 * 3, artwork: flow.mascot))
+            .task(id: sessions) {
+                let work = Task.detached(priority: .userInitiated) { SessionView.latest(sessions) }
+                let result = await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
+                if !Task.isCancelled { last = result }
+            }
     }
 }
 
@@ -1977,87 +1905,133 @@ struct StartPanel: View {
     var last: String?
     /// The last session's folder, for a mod's open_session.
     var lastPath: String? = nil
+    var video: URL?
+    var time: Double?
+    var importing = false
+    var importError: String?
+    @State private var thumbnail: NSImage?
     var top: AnyView? = nil
+    var checkIn: AnyView? = nil
     var record: () -> Void = {}
-    var new: () -> Void = {}
+    var importFootage: () -> Void = {}
     var open: () -> Void = {}
+    var mascot = Mascot(size: DS.Space.s32 * 3)
 
     static let title = "Ready when you are."
+    static let sample = Bundle.main.resourceURL.flatMap { NSImage(contentsOf: $0.appending(path: "Onboarding/svalbard.jpg")) }
     /// The sections on screen, in Takes's order: the middle group, then the foot.
     nonisolated static func sectionIDs(last: Bool) -> (middle: [String], foot: [String]) {
         (["start.hero", "start.actions"], last ? ["start.continue"] : [])
     }
-    private var snapshots: [String: [String: Any]] {
+    private func snapshots(for ids: [String]) -> [String: [String: Any]] {
         let session: [String: Any] = ["title": last ?? NSNull(), "path": lastPath ?? NSNull()]
-        return ["start.hero": ["title": Self.title, "last": session],
-                "start.actions": ["record_key": "⌘R", "new_key": "⌘N", "last": session],
-                "start.continue": ["label": "Continue", "title": last ?? NSNull(), "path": lastPath ?? NSNull()]]
+        return Dictionary(uniqueKeysWithValues: ids.map { id in
+            switch id {
+            case "start.hero": (id, ["title": Self.title, "last": session])
+            case "start.actions": (id, ["record_key": "⌘R", "new_key": "⌘N", "last": session])
+            default: (id, ["label": "Continue editing", "title": last ?? NSNull(), "path": lastPath ?? NSNull()])
+            }
+        })
     }
+
+    @Environment(\.boardLayouts) private var layouts
+    @Environment(\.boardShot) private var shot
 
     var body: some View {
         let ids = Self.sectionIDs(last: last != nil)
+        let routing = BoardRouting.start
+        let plan = routing.resolve(board: "start", offered: ids.middle + ids.foot,
+                                   active: Set(routing.hosts), layout: layouts.of("start"))
+        let _ = shot?.offer("start", plan.offered)
+        let _ = shot?.plans.updateValue(plan, forKey: "start")
         VStack(spacing: 24) {
             if let top { top.frame(maxWidth: .infinity, alignment: .leading) }
             Spacer(minLength: 0)
-            VStack(spacing: 24) {
-                BoardSections(board: "start", available: ids.middle, snapshots: { snapshots }) { section($0) }
-            }
+            host("middle", plan: plan)
             Spacer(minLength: 0)
-            if !ids.foot.isEmpty {
-                BoardSections(board: "start", available: ids.foot, snapshots: { snapshots }) { section($0) }
+            host("foot", plan: plan)
+        }
+        .environment(\.boardPlan, plan)
+        .frame(maxWidth: 380)
+        .padding(DS.Space.s24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(RadialGradient(colors: [Theme.accentSoft, Theme.canvas], center: .center, startRadius: 0, endRadius: 340))
+        .task(id: video) {
+            thumbnail = nil
+            guard let video else { return }
+            let image = await Thumbs.shared.frame(waitingFor: video, tries: 1)
+            if !Task.isCancelled { thumbnail = image }
+        }
+    }
+
+    private func host(_ name: String, plan: BoardPlan) -> some View {
+        let ids = plan.children[name] ?? []
+        let spacing = BoardChrome.boards["start"]?.regions[name]?.spacing.first ?? 0
+        return BoardRegion(board: "start", name: name, resolved: !ids.isEmpty) {
+            VStack(spacing: spacing) {
+                BoardSections(board: "start", available: ids,
+                              snapshotSource: BoardSnapshotSource { snapshots(for: ids) }) { section($0) }
             }
         }
-        .frame(maxWidth: 380)
-        .padding(36)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Theme.surface)
     }
 
     @ViewBuilder private func section(_ id: String) -> some View {
         switch id {
         case "start.hero":
-            VStack(spacing: 24) {
-                Mascot(size: 96)
-                Text(Self.title)
-                    .font(Theme.display(32)).foregroundStyle(Theme.ink)
-                    .multilineTextAlignment(.center)
+            if let checkIn { checkIn }
+            else {
+                VStack(spacing: DS.Space.s20) {
+                    HStack(spacing: 0) {
+                        if let art = thumbnail ?? Self.sample {
+                            Image(nsImage: art).resizable().scaledToFill()
+                                .frame(width: DS.Space.s32, height: DS.Space.s24 * 2).clipped()
+                                .padding(DS.Space.s4).padding(.bottom, DS.Space.s4)
+                                .background(Theme.paper, in: RoundedRectangle(cornerRadius: DS.Radius.r6))
+                                .rotationEffect(.degrees(-14)).offset(y: -DS.Space.s14)
+                        }
+                        mascot
+                        Image(systemName: "movieclapper.fill").font(.system(size: DS.Space.s24 * 2))
+                            .foregroundStyle(Theme.accent).rotationEffect(.degrees(12)).offset(y: -DS.Space.s14)
+                    }
+                    .overlay(alignment: .topTrailing) {
+                        Image(systemName: "sparkle").foregroundStyle(Theme.warn).offset(x: -DS.Space.s32, y: -DS.Space.s6)
+                    }
+                    .accessibilityHidden(true)
+                    Text(Self.title)
+                        .font(Theme.display(DS.FontSize.displayLg)).foregroundStyle(Theme.ink)
+                        .multilineTextAlignment(.center)
+                }
             }
         case "start.actions":
-            VStack(spacing: 4) {
-                Button(action: record) {
-                    HStack(spacing: 8) {
-                        Circle().fill(Theme.danger).frame(width: 9, height: 9)
-                        Text("Record")
-                        Text("⌘R").font(Theme.sans(11.5, .medium)).opacity(0.75)
-                    }
-                    .padding(.horizontal, 6).frame(minHeight: 40)
-                }
-                .buttonStyle(AccentButtonStyle(kind: .solid))
-                Button(action: new) {
-                    HStack(spacing: 6) {
-                        Text("or write first").font(Theme.sans(13, .medium))
-                        Text("⌘N").font(Theme.sans(11.5))
-                    }
-                    .foregroundStyle(Theme.muted)
-                    .padding(.horizontal, 12).frame(minHeight: 36)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
+            VStack(spacing: DS.Space.s8) {
+                HStack(spacing: DS.Space.s10) {
+                    Button(action: record) { Label("Record", systemImage: "video") }
+                        .buttonStyle(AccentButtonStyle(kind: .accent)).help("Set up a take")
+                    Button(action: importFootage) {
+                        Label(importing ? "Copying video…" : "Import footage", systemImage: "arrow.down.to.line")
+                    }.buttonStyle(AccentButtonStyle(kind: .quiet))
+                }.disabled(importing)
+                if let importError { Text(importError).font(Theme.sans(DS.FontSize.sm)).foregroundStyle(Theme.muted) }
             }
         case "start.continue":
             Button(action: open) {
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("Continue").font(Theme.sans(12, .medium)).foregroundStyle(Theme.muted)
-                        Text(last ?? "").font(Theme.sans(13, .semibold)).foregroundStyle(Theme.ink).lineLimit(1)
+                HStack(spacing: DS.Space.s12) {
+                    if let thumbnail {
+                        Image(nsImage: thumbnail).resizable().scaledToFill()
+                            .frame(width: DS.Space.s20 * 2, height: DS.Space.s20 * 2)
+                            .clipShape(RoundedRectangle(cornerRadius: DS.Radius.r8))
+                    }
+                    VStack(alignment: .leading, spacing: DS.Space.s2) {
+                        Text("Continue editing").font(Theme.sans(DS.FontSize.sm, .medium)).foregroundStyle(Theme.accentInk)
+                        Text(last ?? "").font(Theme.sans(DS.FontSize.body, .semibold)).foregroundStyle(Theme.ink).lineLimit(1)
                     }
                     Spacer(minLength: 0)
-                    Image(systemName: "arrow.up.right")
-                        .font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.accentInk)
-                        .frame(width: 36, height: 36)
-                        .background(Theme.accentSoft, in: Circle())
+                    if let time { Text(SessionDoc.clock(time)).font(Theme.sans(DS.FontSize.sm)).foregroundStyle(Theme.muted) }
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: DS.FontSize.sm, weight: .semibold)).foregroundStyle(Theme.muted)
+                        .padding(.trailing, DS.Space.s8)
                 }
-                .padding(.leading, 16).padding(.trailing, 8).frame(minHeight: 56)
+                .padding(.leading, DS.Space.s16).padding(.trailing, DS.Space.s8).frame(minHeight: 56)
                 .contentShape(Rectangle())
             }
             .buttonStyle(StartCardStyle())
@@ -2104,14 +2078,58 @@ struct BulkView: View {
         let others = library.projects.filter { $0.url != library.selectedProject }
         ScrollView {
                 VStack(alignment: .leading, spacing: 24) {
-                    header(picked)
-                    if stats.empty.count == picked.count && !picked.isEmpty {
-                        emptyBanner(picked.count)
+                    // Named sections (2026-11-11, board "bulk"); the two cards share the row between.
+                    let ids = Self.sectionIDs(empty: stats.empty.count == picked.count && !picked.isEmpty)
+                    let snap = { sectionSnapshots(picked, others) }
+                    BoardSections(board: "bulk", available: ids.top, region: "top", snapshots: snap) { section($0, picked, others) }
+                    // Not built when a layout hides both cards: the empty row took a spacing (2026-11-15).
+                    BoardRegion(board: "bulk", name: "cards") {
+                        HStack(alignment: .top, spacing: 16) {
+                            BoardSections(board: "bulk", available: ids.cards, snapshots: snap) { section($0, picked, others) }
+                        }
                     }
-                    HStack(alignment: .top, spacing: 16) {
+                    BoardSections(board: "bulk", available: ids.foot, region: "foot", snapshots: snap) { section($0, picked, others) }
+                }
+                .frame(maxWidth: 760, alignment: .leading)
+                .padding(.horizontal, 36).padding(.vertical, 40)
+                .frame(maxWidth: .infinity)
+        }
+        .background(Theme.surface)
+        .task(id: urls) { await refresh() }
+    }
+
+    nonisolated static func sectionIDs(empty: Bool) -> (top: [String], cards: [String], foot: [String]) {
+        (empty ? ["bulk.header", "bulk.empty"] : ["bulk.header"], ["bulk.selected", "bulk.actions"], ["bulk.note"])
+    }
+
+    nonisolated static let noteLine = "Everything goes to the macOS Trash, so you can get it back."
+
+    /// What a mod reads as data.section, built only when a mod asks for it.
+    private func sectionSnapshots(_ picked: [SessionSummary], _ others: [Project]) -> [String: [String: Any]] {
+        let paths = picked.map(\.url.path)
+        let rows = picked.prefix(50).map { s -> [String: Any] in
+            ["title": s.title, "path": s.url.path, "created": ISO8601DateFormatter().string(from: s.createdAt), "takes": s.takeCount]
+        }
+        return [
+            "bulk.header": ["count": picked.count, "summary": summary(picked), "takes": stats.takes, "starred": stats.starred, "bytes": stats.bytes],
+            "bulk.empty": ["count": picked.count, "empty": stats.empty.map(\.path).sorted()],
+            "bulk.selected": ["rows": rows, "count": picked.count],
+            "bulk.actions": ["paths": paths, "projects": others.map { ["name": $0.name, "path": $0.url.path] },
+                             "unstarred": stats.unstarred, "count": picked.count],
+            "bulk.note": ["text": note ?? Self.noteLine],
+        ]
+    }
+
+    @ViewBuilder private func section(_ id: String, _ picked: [SessionSummary], _ others: [Project]) -> some View {
+        let urls = library.selectedSessions
+        switch id {
+        case "bulk.header": header(picked)
+        case "bulk.empty": emptyBanner(picked.count)
+        case "bulk.selected":
                         card("01", "selected") {
                             ForEach(picked) { s in sessionRow(s) }
                         }
+        case "bulk.actions":
                         card("02", "actions") {
                             TakesMenuButton {
                                 actionLabel("folder", "Move to Project",
@@ -2136,17 +2154,12 @@ struct BulkView: View {
                             }
                             .keyboardShortcut(.delete, modifiers: .command)
                         }
-                    }
-                    Text(note ?? "Everything goes to the macOS Trash, so you can get it back.")
+        case "bulk.note":
+                    Text(note ?? Self.noteLine)
                         .font(Theme.sans(12)).foregroundStyle(Theme.muted)
                         .builderBorder()
-                }
-                .frame(maxWidth: 760, alignment: .leading)
-                .padding(.horizontal, 36).padding(.vertical, 40)
-                .frame(maxWidth: .infinity)
+        default: EmptyView()
         }
-        .background(Theme.surface)
-        .task(id: urls) { await refresh() }
     }
 
     private func header(_ picked: [SessionSummary]) -> some View {
@@ -2328,14 +2341,25 @@ struct NoticePill: View {
             app.library.sessions.first { $0.url.standardizedFileURL == s }?.title ?? Store.readMeta(s)?.title
         }
         let more = app.notices.count - 1
+        NoticePillFace(text: (title.map { "\($0) · " } ?? "") + notice.path.lastPathComponent
+                      + (more > 0 ? "  +\(more)" : ""), show: { app.show(notice) },
+                       dismiss: { app.notices.removeAll() })
+    }
+}
+
+struct NoticePillFace: View {
+    let text: String
+    var show: () -> Void = {}
+    var dismiss: () -> Void = {}
+
+    var body: some View {
         HStack(spacing: 2) {
-            Button { app.show(notice) } label: {
-                StagePill(text: (title.map { "\($0) · " } ?? "") + notice.path.lastPathComponent
-                          + (more > 0 ? "  +\(more)" : ""), icon: "sparkle", accent: true)
+            Button(action: show) {
+                StagePill(text: text, icon: "sparkle", accent: true)
             }
             .buttonStyle(.plain)
             .help("Takes wants to show you this. Click to go there.")
-            Button { app.notices.removeAll() } label: {
+            Button(action: dismiss) {
                 Image(systemName: "xmark").font(.system(size: 9, weight: .bold)).foregroundStyle(.white)
                     .frame(width: 22, height: 22)
                     .background(Color.black.opacity(0.45), in: Circle())
@@ -2550,21 +2574,73 @@ struct ScriptPane: View {
     var body: some View {
         let _ = Perf.body("ScriptPane")
         VStack(spacing: 0) {
-            if let shot = app.shot {
-                ShotBanner(shot: shot)
-            } else {
-                DraftBar(doc: doc, showHistory: $showHistory)
-                HookPicker(doc: doc)
+            // Named sections (2026-11-11, board "script"), here and in Record's script column.
+            BoardSections(board: "script", available: Self.sectionIDs(shot: app.shot != nil, notch: inNotch, recording: app.isRecording), region: "pane",
+                          snapshots: { sectionSnapshots }) { section($0) }
+        }
+        .background(Theme.paper)
+        // Daylight while you prepare; the prompter goes dark from the countdown on.
+        .environment(\.colorScheme, app.lightsDown ? .dark : scheme)
+        .animation(.easeInOut(duration: 0.45), value: app.lightsDown)
+        .sheet(isPresented: $showHistory) { HistorySheet(doc: doc) }
+        .onAppear { comments.load(doc.url) }
+        .onChange(of: doc.url) { comments.load(doc.url); draft = nil; focused = nil }
+        .onChange(of: doc.activeDraft) { draft = nil; focused = nil }
+        .onFilesChanged(in: doc.url) { if !app.isRecording { comments.load(doc.url) } }
+    }
+
+    /// The sections on screen, in Takes's order (2026-11-11).
+    nonisolated static func sectionIDs(shot: Bool, notch: Bool, recording: Bool) -> [String] {
+        var ids = shot ? ["script.shot"] : ["script.drafts", "script.hooks"]
+        if notch { return ids + ["script.notch"] }
+        if !recording { ids.append("script.comments") }
+        return ids + ["script.editor", "script.controls"]
+    }
+
+    @ViewBuilder private func section(_ id: String) -> some View {
+        switch id {
+        case "script.shot": if let shot = app.shot { ShotBanner(shot: shot) }
+        case "script.drafts": DraftBar(doc: doc, showHistory: $showHistory)
+        case "script.hooks": HookPicker(doc: doc)
+        case "script.notch": NotchStandIn()
+        case "script.comments":
+            ScriptCommentList(comments: scriptComments, focused: focused) { c in
+                withAnimation(Theme.motion) { draft = nil; focused = c.id }
+                if let q = c.quote { reveal = (q, (reveal?.token ?? 0) + 1) }
             }
-            if inNotch {
-                NotchStandIn()
-            } else {
-            if !app.isRecording {
-                ScriptCommentList(comments: scriptComments, focused: focused) { c in
-                    withAnimation(Theme.motion) { draft = nil; focused = c.id }
-                    if let q = c.quote { reveal = (q, (reveal?.token ?? 0) + 1) }
-                }
-            }
+        case "script.editor": editor
+        case "script.controls": ScriptControls(onRecord: onRecord)
+        default: EmptyView()
+        }
+    }
+
+    /// What a mod reads as data.section, built only when a mod asks for a Script section.
+    private var sectionSnapshots: [String: [String: Any]] {
+        let place = onRecord == nil ? "record" : "script"
+        let text = doc.activeText
+        let drafts: [[String: Any]] = [["slug": "main", "name": "Main", "author": "", "note": "The main script"]] + doc.variants.map {
+            ["slug": $0.slug, "name": $0.name, "author": $0.author, "note": $0.note]
+        }
+        let open = scriptComments.filter(\.open).count
+        return [
+            "script.shot": ["shot": app.shot.map { ["id": $0.id, "kind": $0.kind, "say": $0.say, "do": $0.how] as [String: Any] } ?? NSNull(), "place": place],
+            "script.drafts": ["drafts": drafts.map { d in d.merging(["on": doc.activeDraft == d["slug"] as? String,
+                                                                    "favorite": doc.meta.favorite == d["slug"] as? String]) { $1 } },
+                              "active": doc.activeDraft, "history": doc.historyCount, "recording": app.isRecording, "place": place],
+            "script.hooks": ["file": HookStore.file(doc.url).path, "recording": app.isRecording, "place": place],
+            "script.notch": ["recording": app.isRecording, "scrolling": app.scrolling, "following": app.following],
+            "script.comments": ["comments": scriptComments.prefix(50).map { c -> [String: Any] in
+                ["id": c.id, "text": c.text, "quote": c.quote ?? NSNull(), "open": c.open, "reply": c.replies?.last?.text ?? NSNull()]
+            }, "count": scriptComments.count, "open": open, "file": scriptFile, "place": place],
+            "script.editor": ["file": scriptFile, "text": String(text.prefix(4000)), "length": text.count, "empty": text.isEmpty,
+                              "draft": doc.activeDraft, "place": place],
+            "script.controls": ["scrolling": app.scrolling, "following": app.following, "speed": app.speed, "font_size": app.fontSize,
+                                "follow_voice": app.followVoice, "auto_scroll": app.autoScroll, "countdown": app.countdownOn,
+                                "record_button": onRecord != nil, "place": place],
+        ]
+    }
+
+    private var editor: some View {
             ZStack(alignment: .topLeading) {
                 // A storyboard shot shows only its own lines.
                 Prompter(text: app.shot.map { s in .constant(s.say) } ?? Binding(get: { doc.activeText }, set: { doc.activeText = $0 }),
@@ -2576,11 +2652,16 @@ struct ScriptPane: View {
                          reveal: reveal,
                          onSelect: { selection = $0 },
                          onComment: startComment,
-                         voice: app.following && !app.notchOpen ? app.voice : nil)
+                         voice: app.following && !app.notchOpen ? app.voice : nil,
+                         claimFocus: {
+                             guard app.focusHomeScript == doc.url else { return false }
+                             app.focusHomeScript = nil
+                             return true
+                         })
                 if doc.activeText.isEmpty {
                     // In the script's own font, size and place, so the cursor sits just before it.
                     // The text view starts at its inset (40, 36) plus 5 pt of line padding on each side.
-                    Text("Paste your script here.\nOr have Takes write script.md into the session folder.")
+                    Text("Paste your script here…")
                         .font(Font(Theme.prompter(app.fontSize))).lineSpacing(app.fontSize * 0.35)
                         .foregroundStyle(Theme.faint)
                         .padding(.horizontal, 45).padding(.top, 36)
@@ -2607,7 +2688,16 @@ struct ScriptPane: View {
             }
             .overlay(alignment: .bottomLeading) { commentCard.padding(12) }
             .animation(Theme.motion, value: selection.isEmpty)
-            Rule()
+    }
+
+}
+
+private struct ScriptControls: View {
+    @Environment(AppModel.self) private var app
+    let onRecord: (() -> Void)?
+
+    var body: some View {
+            // The line over the bar is the board's (BoardChromeTable, 2026-11-15).
             // The full bar when it fits; half a screen wide, the two options go in a menu
             // (2026-10-02: the bar overflowed beside the chat, under a floating camera pill).
             ViewThatFits(in: .horizontal) {
@@ -2621,17 +2711,6 @@ struct ScriptPane: View {
             // The round chat button sits over the bar's right end, except beside the chat.
             .padding(.trailing, 64)
             .background(Theme.paper)
-            }
-        }
-        .background(Theme.paper)
-        // Daylight while you prepare; the prompter goes dark from the countdown on.
-        .environment(\.colorScheme, app.lightsDown ? .dark : scheme)
-        .animation(.easeInOut(duration: 0.45), value: app.lightsDown)
-        .sheet(isPresented: $showHistory) { HistorySheet(doc: doc) }
-        .onAppear { comments.load(doc.url) }
-        .onChange(of: doc.url) { comments.load(doc.url); draft = nil; focused = nil }
-        .onChange(of: doc.activeDraft) { draft = nil; focused = nil }
-        .onFilesChanged(in: doc.url) { if !app.isRecording { comments.load(doc.url) } }
     }
 
     private func controls(compact: Bool) -> some View {
@@ -2712,6 +2791,9 @@ struct ScriptPane: View {
         .fixedSize(horizontal: false, vertical: true)
     }
 
+}
+
+extension ScriptPane {
     private func startComment() {
         guard !selection.isEmpty, !app.isRecording else { return }
         withAnimation(Theme.motion) { focused = nil; draft = ReviewPlayer.Draft(quote: selection, timed: false) }
@@ -2744,37 +2826,6 @@ struct ScriptPane: View {
 
 /// Two more places for the script (2026-10-07): the notch, under the camera, and a window of its
 /// own that can be mirrored.
-/// The main window while the notch's quick tour runs: dark, with a pointer up to the notch.
-struct NotchTourShade: View {
-    @Environment(AppModel.self) private var app
-
-    /// Ends the tour here: the shade goes at once, even when the notch panel is off screen (another
-    /// Space, a full-screen window) and never hears the step change (2026-10-15).
-    static func skip(_ app: AppModel) {
-        UserDefaults.standard.set(NotchView.intro.count, forKey: NotchView.introKey)
-        app.notchTour = false
-    }
-
-    var body: some View {
-        ZStack(alignment: .top) {
-            Color.black.opacity(0.6).contentShape(Rectangle()).onTapGesture {}
-            HStack(spacing: 10) {
-                Image(systemName: "arrow.up").font(.system(size: 12, weight: .bold))
-                Text("The quick tour is in the notch, at the top of your screen").font(Theme.sans(13, .medium))
-                Button("Skip tour") { Self.skip(app) }
-                    .keyboardShortcut(.cancelAction)
-                    .buttonStyle(.plain).font(Theme.sans(12.5, .semibold)).foregroundStyle(Theme.accent)
-            }
-            .foregroundStyle(.white)
-            .padding(.horizontal, 16).frame(height: 36)
-            .background(.black.opacity(0.75), in: Capsule())
-            .overlay(Capsule().strokeBorder(.white.opacity(0.15), lineWidth: 0.5))
-            .padding(.top, 44)
-        }
-        .ignoresSafeArea()
-    }
-}
-
 /// Record while the script is in the notch (2026-10-07): the notch is the prompter, so this
 /// column is a simple recorder, with no second copy of the script scrolling along.
 struct NotchStandIn: View {
@@ -3276,6 +3327,7 @@ struct Prompter: NSViewRepresentable {
     /// With voice follow: lines read go dim, the words said on this line go bright, and the
     /// rest waits a little dim (the notch, 2026-10-29). Off: only the words said go dim.
     var focusLine = false
+    var claimFocus: (() -> Bool)? = nil
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -3308,6 +3360,14 @@ struct Prompter: NSViewRepresentable {
         let tv = scroll.documentView as! NSTextView
         let c = context.coordinator
         c.parent = self
+        if claimFocus?() == true {
+            // Continue typing at the end of the text that created the session, not before it.
+            DispatchQueue.main.async { [weak tv] in
+                guard let tv, let window = tv.window else { return }
+                window.makeFirstResponder(tv)
+                tv.setSelectedRange(NSRange(location: tv.string.utf16.count, length: 0))
+            }
+        }
         if c.lastKey != contentKey {
             // Switched session or variant: always replace, even while the text view has focus.
             c.lastKey = contentKey
@@ -3463,16 +3523,18 @@ struct Prompter: NSViewRepresentable {
         @MainActor
         func follow(_ tv: NSTextView) {
             guard let lm = tv.layoutManager else { return }
-            let said = parent.voice?.next ?? 0
+            // Browsing sets a bookmark for Play, not words already spoken (2026-12-13).
+            let voice = parent.editable && !parent.scrolling ? nil : parent.voice
+            let said = voice?.next ?? 0
             let width = parent.focusLine ? tv.textContainer?.size.width ?? 0 : 0
             guard dimmed == nil || dimmed!.0 != tv.string || dimmed!.1 != said || dimmed!.2 != width else { return }
             // The first time, the view jumps to its place; after that it glides.
             let first = dimmed == nil
             dimmed = (tv.string, said, width)
-            if parent.voice != nil { DispatchQueue.main.async { self.place(tv, word: said, animated: !first) } }
+            if voice != nil { DispatchQueue.main.async { self.place(tv, word: said, animated: !first) } }
             let all = NSRange(location: 0, length: (tv.string as NSString).length)
             lm.removeTemporaryAttribute(.foregroundColor, forCharacterRange: all)
-            guard parent.voice != nil else { return }
+            guard voice != nil else { return }
             if words.text != tv.string { words = ScriptFollower(tv.string) }
             if parent.focusLine { return focus(tv, lm, said: said) }
             guard said > 0, said <= words.ranges.count else { return }
@@ -3636,44 +3698,6 @@ struct Prompter: NSViewRepresentable {
             offset = min(maxY, offset + CGFloat(speed / 60))
             clip.scroll(to: NSPoint(x: 0, y: offset))
             scroll.reflectScrolledClipView(clip)
-        }
-    }
-}
-
-/// A plugin's clip on the Record stage with the camera beside it: one group, centred, under the
-/// notch prompter and above the record pill. 2026-10-09: the camera sat in the top corner under
-/// the prompter, then in a column of its own that left a wide clip small and low.
-struct StageLayout: Equatable {
-    var clip: CGRect
-    var camera: CGRect
-
-    /// `top`: how far the notch prompter reaches into the stage. `clip`: its width over height.
-    init(size: CGSize, top: CGFloat, clip a: CGFloat, vertical: Bool) {
-        let side: CGFloat = 28, gap: CGFloat = 20, caption: CGFloat = 40
-        let top = max(56, top + caption), bottom: CGFloat = 96
-        let w = max(1, size.width - 2 * side), h = max(1, size.height - top - bottom)
-        let camW: CGFloat = vertical ? 130 : 220
-        let camH = camW / (vertical ? 9.0 / 16.0 : 16.0 / 9.0)
-        let a = max(0.2, a)
-        let clipW = max(1, min(w - camW - gap, h * a))
-        let clipH = clipW / a
-        let x = side + (w - clipW - gap - camW) / 2
-        // Centred on the whole stage, and lower only as far as the prompter needs.
-        let y = max(top, 56 + max(0, size.height - 56 - bottom - clipH) / 2)
-        self.clip = CGRect(x: x, y: y, width: clipW, height: clipH)
-        self.camera = CGRect(x: x + clipW + gap, y: y, width: camW, height: camH)
-    }
-}
-
-/// The camera card: full stage, or at a place a plugin's layout gave it.
-private struct Placed: ViewModifier {
-    let rect: CGRect?
-    func body(content: Content) -> some View {
-        if let r = rect {
-            content.frame(width: r.width, height: r.height).position(x: r.midX, y: r.midY)
-        } else {
-            content.frame(maxWidth: .infinity, maxHeight: .infinity)
-                .padding(.horizontal, 28).padding(.top, 56).padding(.bottom, 96)  // the record pill sits below
         }
     }
 }

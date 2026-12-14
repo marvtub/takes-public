@@ -1,7 +1,7 @@
 import SwiftUI
 
 // How the published posts do (2026-09-29). Each post in session.json "published" keeps its
-// numbers over time in "stats"; Claude adds a reading with set_post_stats. This board shows the
+// numbers over time in "stats"; Claude adds a reading with set_post_status action=stats. This board shows the
 // latest reading of every post, across all projects.
 
 struct PerfItem: Identifiable, Hashable {
@@ -25,25 +25,34 @@ final class PerfBoard: ObservableObject {
     /// session.json as its session folder (two levels under the root). Folders deeper in _library
     /// (Site work, comments, rules) are other boards' files: each one read every session.json again.
     static func matters(_ paths: [String], root: URL) -> Bool {
-        let r = root.standardizedFileURL.pathComponents
-        return paths.count > 20 || paths.contains { p in
-            let c = URL(fileURLWithPath: p).standardizedFileURL.pathComponents
-            guard c.count >= r.count, Array(c.prefix(r.count)) == r else { return false }
-            let rest = c.dropFirst(r.count)
-            return rest.isEmpty || Array(rest) == ["_library"] || (rest.count == 2 && !rest.first!.hasPrefix("_"))
+        FileWatch.relativeFolders(paths, root: root).contains { parts in
+            guard let project = parts.first else { return true }
+            if project == "_library" { return parts.count == 1 }
+            return parts.count <= 2 && !project.hasPrefix("_") && !project.hasPrefix(".")
         }
     }
 
     private var generation = 0
 
-    /// Every published post in the library. One read of session.json per session, off the main
-    /// thread: agents write session files often, and reading them all on the main thread made
-    /// the board stutter while scrolling (2026-10-03).
-    func scan(_ root: URL) {
+    /// The sidebar already read every published post. Use its snapshot after file events;
+    /// keep the independent disk read for opening the board and for snapshots.
+    static func published(_ grouped: [URL: [SessionSummary]]) -> [PerfItem] {
+        var items: [PerfItem] = []
+        for (project, sessions) in grouped {
+            for session in sessions where session.published {
+                for post in session.posts {
+                    items.append(PerfItem(session: session.url, project: project.lastPathComponent, title: session.title, post: post))
+                }
+            }
+        }
+        return items.sorted { $0.post.at > $1.post.at }
+    }
+
+    func scan(_ root: URL, grouped: [URL: [SessionSummary]]? = nil) {
         generation += 1
         let mine = generation, lastStamp = socialStamp
         DispatchQueue.global(qos: .userInitiated).async {
-            let found = Self.find(root)
+            let found = grouped.map(Self.published) ?? Self.find(root)
             let stamp = Store.modified(SocialData.file(root))
             let social = stamp != lastStamp ? SocialData.read(root) : nil
             DispatchQueue.main.async { [weak self] in
@@ -77,7 +86,7 @@ final class PerfBoard: ObservableObject {
             for s in (try? fm.contentsOfDirectory(at: project, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)) ?? [] {
                 guard let meta = Store.readMeta(s) else { continue }
                 for p in meta.published ?? [] {
-                    found.append(PerfItem(session: s, project: project.lastPathComponent, title: meta.title, post: p))
+                    found.append(PerfItem(session: Store.dir(s), project: project.lastPathComponent, title: meta.title, post: p))
                 }
             }
         }
@@ -112,35 +121,6 @@ enum Num {
     static func rate(_ s: PostStat?) -> String {
         guard let s, let reach = s.reach, reach > 0 else { return "–" }
         return String(format: "%.1f%%", Double(s.engagement) / Double(reach) * 100)
-    }
-}
-
-/// The sidebar way into the board, with the total reach.
-struct PerformanceRow: View {
-    @Environment(AppModel.self) var app
-    @ObservedObject var board: PerfBoard
-    let selected: Bool
-    let open: () -> Void
-
-    var body: some View {
-        // The same label as Comments and Styles under it (2026-10-03).
-        SideRow(selected: selected) {
-            NavLabel(icon: "chart.bar.xaxis", title: "Performance", key: "⇧⌘J", active: selected) {
-                let reach = board.items.compactMap(\.post.latest?.reach).reduce(0, +)
-                if reach > 0 {
-                    Text(Num.short(reach)).font(Theme.mono(10.5)).foregroundStyle(Theme.muted)
-                        .help("Impressions and views of all your posts")
-                }
-            }
-        }
-        .onTapGesture(perform: open)
-        .help("How your published posts do (⇧⌘J)")
-        .onAppear { board.scan(app.library.root) }
-        .onReceive(NotificationCenter.default.publisher(for: .takesFilesChanged)) { n in
-            if let paths = n.object as? [String], PerfBoard.matters(paths, root: app.library.root) {
-                board.scan(app.library.root)
-            }
-        }
     }
 }
 

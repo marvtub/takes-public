@@ -87,13 +87,16 @@ struct Reveal<Key: Equatable>: ViewModifier {
     @State private var shown = false
     /// The latest reveal; an older one that is still waiting does nothing.
     @State private var turn = 0
+    /// A board's picture (BoardShot.swift) shows at once, like revealAtOnce, without the global.
+    @Environment(\.boardShot) private var shot
 
     func body(content: Content) -> some View {
-        content
+        let now = shown || revealAtOnce || shot != nil
+        return content
             .animation(.page) {
-                $0.opacity(shown || revealAtOnce ? 1 : 0)
-                    .blur(radius: shown || revealAtOnce || reduceMotion ? 0 : 10)
-                    .offset(y: shown || revealAtOnce || reduceMotion ? 0 : 8)
+                $0.opacity(now ? 1 : 0)
+                    .blur(radius: now || reduceMotion ? 0 : 10)
+                    .offset(y: now || reduceMotion ? 0 : 8)
             }
             .onAppear(perform: show)
             .onChange(of: ready, show)
@@ -126,10 +129,11 @@ struct ArriveOnShow: ViewModifier {
     @Environment(\.accessibilityReduceMotion) var still
     let index: Int
     @State private var on = false
+    @Environment(\.boardShot) private var shot
 
     func body(content: Content) -> some View {
         // One run loop first: the hidden state must draw before it animates.
-        let shown = on || revealAtOnce
+        let shown = on || revealAtOnce || shot != nil
         content
             .animation(.smooth(duration: 0.6 * Onboarding.pace).delay(Double(index) * 0.06 * Onboarding.pace)) {
                 $0.opacity(shown ? 1 : 0)

@@ -15,8 +15,8 @@ enum GeminiKey {
     /// What uses the key, and what happens without it.
     static let uses: [(icon: String, title: String, without: String)] = [
         ("pencil.and.scribble", "Storyboard sketches", "Without it, GPT Image draws them with an OpenAI key, or Nano Banana with a Replicate token. Else the chat can draw them itself."),
-        ("film.stack", "B-roll names and descriptions", "Gemini watches each clip you save, so Takes can find it later. Without it, a clip keeps its file name."),
-        ("scissors", "Best cut of a storyboard take", "Gemini finds the clean part of each take. Without it, Takes finds it when it edits."),
+        ("film.stack", "B-roll names and descriptions", "Gemini watches each clip you save, so Takes can find it later. With Antigravity (agy) installed, it watches them on your Google plan first and the key is the fallback. Without either, a clip keeps its file name."),
+        ("scissors", "Best cut of a storyboard take", "Gemini finds the clean part of each take, through Antigravity (agy) first when it is installed. Without either, Takes finds it when it edits."),
         ("textformat", "Session names", "Faster names for new sessions. Without it, your agent names them."),
     ]
 

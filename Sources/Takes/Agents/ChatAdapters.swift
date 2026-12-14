@@ -25,9 +25,13 @@ struct ChatTurn {
     var mcpConfig: String? = nil
     /// Claude Code: the process stays open and reads message after message (ChatWarm).
     var warm = false
+    /// A model-aware board needs a concrete default for its worker stamp (2026-11-12).
+    var resolveDefaultModel = false
 }
 
 protocol ChatAdapter: AgentAdapter {
+    /// Resolve the Settings default before the same model goes into arguments and the server environment.
+    func resolveModel(_ model: String, folder: URL) throws -> String
     func chatArguments(_ t: ChatTurn) -> [String]
     /// One output line, already read as JSON, into the parser.
     func consume(_ type: String, _ o: [String: Any], into p: inout ChatParser)
@@ -39,6 +43,10 @@ protocol ChatAdapter: AgentAdapter {
     func lost(_ stderr: String) -> Bool
     /// A turn that ends cleanly with no text is a failure. Claude Code: no (a /compact turn has none).
     var answersEveryTurn: Bool { get }
+}
+
+extension ChatAdapter {
+    func resolveModel(_ model: String, folder: URL) throws -> String { model }
 }
 
 // MARK: Claude Code
@@ -185,6 +193,8 @@ extension CodexAdapter: ChatAdapter {
               "-c", "developer_instructions=" + toml(context)]
         if takesInCodex {
             a += ["-c", "mcp_servers.takes.env.TAKES_CHAT=\"1\"", "-c", "mcp_servers.takes.env.TAKES_CHAT_ID=" + toml(chat)]
+            a += ["-c", "mcp_servers.takes.env.TAKES_AGENT=\"codex\"",
+                  "-c", "mcp_servers.takes.env.TAKES_MODEL=" + toml(model)]
             if let board { a += ["-c", "mcp_servers.takes.env.TAKES_BOARD=" + toml(board)] }
             if publicView { a += ["-c", "mcp_servers.takes.env.TAKES_PUBLIC_VIEW=\"1\""] }
             // Codex hands its MCP servers only the env it is told: the repo's gtm/, as Chat.environment sets it.
@@ -340,6 +350,8 @@ extension PiAdapter: ChatAdapter {
     var compacts: Bool { false }
     var answersEveryTurn: Bool { true }
     func lost(_ stderr: String) -> Bool { false }
+
+    func resolveModel(_ model: String, folder: URL) throws -> String { try PiModels.resolve(model, folder: folder) }
 
     func chatArguments(_ t: ChatTurn) -> [String] {
         var a = ["-p", "--mode", "json", "--session-id", t.conversation, "--append-system-prompt", t.context]

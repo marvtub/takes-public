@@ -3,7 +3,7 @@ import Testing
 @testable import Takes
 
 /// A save in the app keeps what Claude's MCP wrote to session.json since the app read it
-/// (set_published, set_keeper, rename_take, …): the app wrote its old copy over it (2026-11-06).
+/// (set_post_status action=published, update_take action=keeper, update_take action=name, …): the app wrote its old copy over it (2026-11-06).
 @MainActor
 @Suite struct SessionSaveTests {
     let created = Date(timeIntervalSince1970: 1_790_000_000)
@@ -19,8 +19,8 @@ import Testing
     @Test func eachSideKeepsWhatItChanged() {
         let base = meta([take(1), take(2)])
         var disk = base
-        disk.takes[0].keeper = true  // set_keeper
-        disk.published = [Post(platform: "X", at: created)]  // set_published
+        disk.takes[0].keeper = true  // update_take action=keeper
+        disk.published = [Post(platform: "X", at: created)]  // set_post_status action=published
         var mine = base
         mine.takes[1].name = "Hook"
         mine.takes.append(take(3))  // just recorded
@@ -35,7 +35,7 @@ import Testing
     @Test func takesAddedOrRemovedOnDiskStayThatWay() {
         let base = meta([take(1), take(2)])
         var disk = base
-        disk.takes = [take(1), take(4)]  // trash_takes 2, import_take 4
+        disk.takes = [take(1), take(4)]  // trash action=takes 2, import_take 4
         var mine = base
         mine.title = "New title"
         let m = SessionMeta.merge(base: base, mine: mine, disk: disk)
@@ -50,7 +50,7 @@ import Testing
         let file = dir.appending(path: "session.json")
         try Store.encoder.encode(meta([take(1), take(2)])).write(to: file)
         let doc = SessionDoc(url: dir)
-        // The MCP's set_keeper and set_published, before the app reloads.
+        // The MCP's update_take action=keeper and set_post_status action=published, before the app reloads.
         var mcp = meta([take(1, keeper: true), take(2)])
         mcp.published = [Post(platform: "LinkedIn", at: created)]
         try Store.encoder.encode(mcp).write(to: file)

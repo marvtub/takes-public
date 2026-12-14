@@ -79,6 +79,13 @@ class ChatStandinTests(unittest.TestCase):
             self.assertEqual(event["tail"][0]["role"], "user")
             self.assertEqual(event["tail"][0]["text"], "A message from history")
 
+    def test_pagination_fixture_has_two_full_pages(self):
+        self.get("/test/chat/pagination")
+        messages = self.get("/api/chat")["messages"]
+        self.assertEqual(len(messages), 160)
+        self.assertEqual(messages[80]["text"], "Pagination message 80")
+        self.assertEqual(len({message["id"] for message in messages}), 160)
+
 
 if __name__ == "__main__":
     unittest.main()

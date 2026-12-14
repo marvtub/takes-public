@@ -185,3 +185,37 @@ class FirstComment(unittest.TestCase):
         # Empty string removes it.
         t.t_set_post({"session": self.s, "first_comment": ""})
         self.assertIsNone(t.read_post(self.s)["first_comment"])
+
+    def test_get_session_counts_history_without_reading_files(self):
+        from unittest import mock
+
+        t.t_update_session({"session": self.s, "script": "Draft 1"})
+        t.t_update_session({"session": self.s, "script": "Draft 2"})
+        t.t_set_post({"session": self.s, "text": "Post v1"})
+        t.t_set_post({"session": self.s, "text": "Post v2"})
+        # Non-markdown files in history folders are ignored, matching history() / post_history().
+        with open(os.path.join(self.s, "history", ".DS_Store"), "w") as f:
+            f.write("x")
+        with open(os.path.join(self.s, "posts", "history", "notes.txt"), "w") as f:
+            f.write("x")
+
+        want_script = len(t.history(self.s))
+        want_post = len(t.post_history(self.s))
+        self.assertGreater(want_script, 0)
+        self.assertGreater(want_post, 0)
+
+        real_read = t.read_text
+        history_reads = []
+
+        def spy_read(path):
+            if os.sep + "history" + os.sep in path:
+                history_reads.append(path)
+            return real_read(path)
+
+        with mock.patch.object(t, "read_text", side_effect=spy_read):
+            got = t.t_get_session({"session": self.s})
+        self.assertEqual(got["history_versions"], want_script)
+        self.assertEqual(got["post"]["history_versions"], want_post)
+        self.assertEqual(history_reads, [])
+        # Missing history folder counts as 0.
+        self.assertEqual(t.post_history_count(self.s, "x"), 0)

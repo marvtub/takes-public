@@ -188,6 +188,7 @@ struct Storyboard: Decodable, Equatable {
               var shots = d["shots"] as? [[String: Any]] else { return false }
         // A shot from before ids is numbered by its place in the file, as read() does.
         guard let i = shots.indices.first(where: { (shots[$0]["id"] as? String ?? "s\($0 + 1)") == id }) else { return false }
+        if let gen = shots[i]["generating"] as? String, !gen.isEmpty { return false }
         shots[i]["video"] = path
         d["shots"] = shots
         d["updated"] = ISO8601DateFormatter().string(from: Date())
@@ -258,6 +259,8 @@ struct NoSketchKeyCard: View {
 struct StoryboardPane: View {
     @Environment(AppModel.self) var app
     @Environment(\.paneShown) private var shown
+    /// Re-evaluate when a plugin (such as Shot history) is toggled on Plugins.
+    @AppStorage(Plugins.removedKey) private var pluginsRemoved = ""
     var doc: SessionDoc
     @State private var board: Storyboard?
     @State private var stamp: Date?
@@ -291,28 +294,13 @@ struct StoryboardPane: View {
             if let board, !board.shots.isEmpty {
                 let shot = current(board)
                 VStack(alignment: .leading, spacing: 0) {
-                    header(board)
-                    if board.nokey == true {
-                        NoSketchKeyCard(session: doc.url).transition(.blurReplace)
-                    }
-                    strip(board, shot: shot)
-                    if let shot {
-                        let i = board.shots.firstIndex(of: shot) ?? 0
-                        ShotDetail(doc: doc, shot: shot, number: i + 1, count: board.shots.count,
-                                   start: board.starts[i], ratio: board.ratio, image: shot.image.flatMap { images[$0] },
-                                   takes: takes[shot.id] ?? [],
-                                   comments: comments.all.filter { $0.shot == shot.id }, store: comments,
-                                   trying: trying[shot.id],
-                                   onTry: { p in withAnimation(Theme.motion) { trying[shot.id] = p }; stripFocus = true },
-                                   onPick: { Task { await reload() } },
-                                   step: { step(board, $0) })
-                            .id(shot.id)
-                            // A new shot blurs in, the old one blurs out (a picked shot animates).
-                            .transition(.blurReplace)
-                    }
+                    // Named sections (2026-11-11, board "storyboard"): a mod can hide, move or replace each one.
+                    BoardSections(board: "storyboard", available: Self.sectionIDs(shots: true, nokey: board.nokey == true, shot: shot != nil),
+                                  snapshots: { sectionSnapshots(board, shot: shot) }) { section($0, board, shot: shot) }
                 }
             } else {
-                empty
+                BoardSections(board: "storyboard", available: Self.sectionIDs(shots: false, nokey: false, shot: false),
+                              snapshots: { sectionSnapshots(nil, shot: nil) }) { _ in empty }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -332,6 +320,89 @@ struct StoryboardPane: View {
         }
         .onFilesChanged(in: doc.url) { Task { await reload(); comments.load(doc.url) } }
         .onChange(of: shown) { _, on in if on && !still { Task { await reload(); comments.load(doc.url) } } }
+    }
+
+    /// The sections on screen, in Takes's order (2026-11-11). The empty state stands alone.
+    nonisolated static func sectionIDs(shots: Bool, nokey: Bool, shot: Bool) -> [String] {
+        guard shots else { return ["storyboard.empty"] }
+        var ids = ["storyboard.header"]
+        if nokey { ids.append("storyboard.nokey") }
+        ids.append("storyboard.strip")
+        if shot { ids.append("storyboard.shot") }
+        return ids
+    }
+
+    nonisolated static let storyboardAsk = "Storyboard this video. Use the storyboard skill."
+
+    @ViewBuilder private func section(_ id: String, _ board: Storyboard, shot: StoryShot?) -> some View {
+        switch id {
+        case "storyboard.header": header(board)
+        case "storyboard.nokey": NoSketchKeyCard(session: doc.url).transition(.blurReplace)
+        case "storyboard.strip": strip(board, shot: shot)
+        case "storyboard.shot":
+            if let shot {
+                let i = board.shots.firstIndex(of: shot) ?? 0
+                VStack(alignment: .leading, spacing: 0) {
+                    ShotDetail(doc: doc, shot: shot, number: i + 1, count: board.shots.count,
+                               start: board.starts[i], ratio: board.ratio, image: shot.image.flatMap { images[$0] },
+                               takes: takes[shot.id] ?? [],
+                               comments: comments.all.filter { $0.shot == shot.id }, store: comments,
+                               trying: trying[shot.id],
+                               onTry: { p in withAnimation(Theme.motion) { trying[shot.id] = p }; stripFocus = true },
+                               onPick: { Task { await reload() } },
+                               step: { step(board, $0) })
+                        .id(shot.id)
+                        // A new shot blurs in, the old one blurs out (a picked shot animates).
+                        .transition(.blurReplace)
+                    if let history = Plugins.storyboardHistory {
+                        let _ = pluginsRemoved
+                        history(StoryboardHistoryContext(
+                            doc: doc, shot: shot,
+                            selectedPath: trying[shot.id] ?? shot.video,
+                            ratio: board.ratio,
+                            onPreview: { p in withAnimation(Theme.motion) { trying[shot.id] = p }; stripFocus = true },
+                            onPick: { Task { await reload() } },
+                            app: app
+                        ))
+                        .id("history-\(shot.id)")
+                    }
+                }
+            }
+        default: EmptyView()
+        }
+    }
+
+    /// What a mod reads as data.section, built only when a mod asks for a Storyboard section.
+    func sectionSnapshots(_ b: Storyboard?, shot: StoryShot?) -> [String: [String: Any]] {
+        let folder = Storyboard.folder(doc.url)
+        var out: [String: [String: Any]] = [
+            "storyboard.empty": ["session": doc.url.path, "title": doc.meta.title, "ask": Self.storyboardAsk],
+            "storyboard.nokey": ["session": doc.url.path],
+        ]
+        guard let b else { return out }
+        let t = takes
+        let starts = b.starts
+        let open = Set(comments.all.filter(\.open).compactMap(\.shot))
+        out["storyboard.header"] = ["shots": b.shots.count, "seconds": b.total, "length": Storyboard.clock(b.total),
+                                    "recorded": b.shots.filter { t[$0.id] != nil }.count,
+                                    "drawing": b.shots.filter { $0.image == nil && $0.video == nil && $0.error == nil }.count,
+                                    "folder": folder.path]
+        out["storyboard.strip"] = ["shots": b.shots.prefix(50).enumerated().map { i, s -> [String: Any] in
+            ["id": s.id, "section": s.section.rawValue, "kind": s.kind, "say": s.say, "seconds": s.length,
+             "start": starts.indices.contains(i) ? starts[i] : 0,
+             "image": s.image.map { folder.appending(path: $0).path } ?? NSNull(),
+             "recorded": t[s.id] != nil, "noted": open.contains(s.id), "on": s.id == shot?.id]
+        }, "count": b.shots.count, "picked": shot?.id ?? NSNull(), "ratio": Double(b.ratio)]
+        if let shot, let i = b.shots.firstIndex(of: shot) {
+            out["storyboard.shot"] = ["shot": ["id": shot.id, "number": i + 1, "count": b.shots.count, "section": shot.section.rawValue,
+                                               "kind": shot.kind, "say": shot.say, "do": shot.how, "sketch": shot.sketch,
+                                               "start": starts.indices.contains(i) ? starts[i] : 0, "seconds": shot.length,
+                                               "image": shot.image.map { folder.appending(path: $0).path } ?? NSNull(),
+                                               "video": shot.video ?? NSNull(), "options": shot.options,
+                                               "trying": trying[shot.id] ?? NSNull()] as [String: Any],
+                                      "takes": (t[shot.id] ?? []).map { doc.fileURL($0).path }]
+        }
+        return out
     }
 
     /// A sketch still drawing.
@@ -454,7 +525,7 @@ struct StoryboardPane: View {
             Text("Takes writes the script and sketches each shot,\nso you see how to film it before you start.")
                 .font(Theme.sans(12.5)).foregroundStyle(Theme.muted).multilineTextAlignment(.center)
             Button("Storyboard this video") {
-                app.chats.chat(doc.url).send("Storyboard this video. Use the storyboard skill.",
+                app.chats.chat(doc.url).send(Self.storyboardAsk,
                                              title: doc.meta.title, onStage: nil)
                 app.chats.open = true
             }
@@ -738,12 +809,19 @@ private struct ShotDetail: View {
     @AppStorage("storyboardSound") private var sound = false
     @FocusState private var typing: Bool
 
-    /// What the frame shows: the variant being tried, else the one in the video.
+    /// What the frame shows: the variant (or history attempt) being tried, else the one in the video.
     private var shownPath: String? {
-        if let trying, shot.options.contains(trying) { return trying }
+        if let trying {
+            if shot.options.contains(trying) { return trying }
+            if Plugins.storyboardHistory != nil,
+               FileManager.default.fileExists(atPath: doc.url.appending(path: trying).path) {
+                return trying
+            }
+        }
         return shot.video
     }
     private var isTrying: Bool { shownPath != nil && shownPath != shot.video }
+    private var isTryingVariant: Bool { isTrying && shownPath.map { shot.options.contains($0) } == true }
     /// The frame shows a GPT Image still: a draft, with Make Final under the line.
     private var isDraft: Bool { media.map { StoryShot.isStill($0.path) && Higgsfield.isDraft($0) } ?? false }
     private var media: URL? { shownPath.map { doc.url.appending(path: $0) } }
@@ -789,7 +867,7 @@ private struct ShotDetail: View {
                             .lineSpacing(3).fixedSize(horizontal: false, vertical: true)
                             .textSelection(.enabled)
                     }
-                    if isTrying || isDraft { tryingButtons }
+                    if isTryingVariant || isDraft { tryingButtons }
                     if !shot.how.isEmpty { how }
                     if let e = shot.clipError, shot.generating == nil {
                         Label("The clip failed: \(e)", systemImage: "exclamationmark.triangle")
@@ -805,7 +883,7 @@ private struct ShotDetail: View {
             }
             .scrollIndicators(.never)
         }
-        .padding(.horizontal, 28).padding(.top, 24).padding(.bottom, 28)
+        .padding(.horizontal, 28).padding(.top, 24).padding(.bottom, Plugins.storyboardHistory == nil ? 28 : 14)
         .takesContextMenu { menu(app) }
     }
 
@@ -935,7 +1013,7 @@ private struct ShotDetail: View {
             .overlay(shape.strokeBorder(Theme.border))
             .cardShadow(shape, fill: Theme.paper, radius: 18, y: 8)
             .overlay(alignment: .topLeading) {
-                if isTrying {
+                if isTryingVariant {
                     Text("Trying \(letter(shownPath)). The video uses \(letter(shot.video)).")
                         .font(Theme.sans(11.5, .medium)).foregroundStyle(.white)
                         .padding(.horizontal, 11).padding(.vertical, 7)
@@ -1013,7 +1091,7 @@ private struct ShotDetail: View {
     /// draft still also gets Make Final (2026-10-09): Takes redraws it with Nano Banana 2.1 at 4K.
     private var tryingButtons: some View {
         HStack(spacing: 10) {
-            if isTrying {
+            if isTryingVariant && shot.generating == nil {
                 Button("Use \(letter(shownPath)) in the video") {
                     guard let p = shownPath else { return }
                     if Storyboard.pick(doc.url, shot: shot.id, p) { onPick() }
@@ -1022,13 +1100,16 @@ private struct ShotDetail: View {
             }
             if isDraft, let p = shownPath {
                 Button("Make Final") {
-                    app.chats.chat(doc.url).send(Higgsfield.finalAsk(p, shot: shot.id), title: doc.meta.title, onStage: nil)
+                    let ask = isTryingVariant || p == shot.video
+                        ? Higgsfield.finalAsk(p, shot: shot.id)
+                        : "Make the final version of \(p) for storyboard shot \(shot.id) with make_image from=\"\(p)\" shot=\"\(shot.id)\". Do NOT call set_storyboard or change whichever video is currently in the cut for shot \(shot.id)."
+                    app.chats.chat(doc.url).send(ask, title: doc.meta.title, onStage: nil)
                     app.chats.open = true
                 }
                 .buttonStyle(.bordered).controlSize(.large)
                 .help("A GPT Image draft. Takes redraws it sharp with Nano Banana 2.1 at 4K.")
             }
-            if isTrying {
+            if isTryingVariant {
                 Button("Back to \(letter(shot.video))") { onTry(nil) }
                     .buttonStyle(.plain).font(Theme.sans(13)).foregroundStyle(Theme.muted)
             }
@@ -1309,7 +1390,7 @@ extension TakeThumb {
 
 /// The clean delivery in a shot's take (<session>/cuts.json, keyed by take number). Gemini's
 /// --take-cut run writes a first suggestion (by "gemini", or "transcript" without a key); the editing agent checks it and writes
-/// the range it uses with set_best_cut (by "agent").
+/// the range it uses with update_take action=best_cut (by "agent").
 struct TakeCut: Decodable, Equatable {
     var state: String
     var start: Double?

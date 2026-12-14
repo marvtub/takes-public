@@ -5,8 +5,8 @@ import SwiftUI
 
 /// Replicate in Takes (2026-10-09): the same video models as Higgsfield (Seedance 2.5, Kling, Veo)
 /// at Replicate's price per second, with no plan. The user moved to it because his Higgsfield plan
-/// cost about a third more per clip. The takes MCP does the work (tools replicate, replicate_model,
-/// replicate_status), for the chat and for this page alike (`takes_mcp.py --replicate <call> <json>`).
+/// cost about a third more per clip. The takes MCP does the work (tools replicate, replicate action=model,
+/// replicate action=status), for the chat and for this page alike (`takes_mcp.py --replicate <call> <json>`).
 /// The token sits in the login Keychain ("Takes Replicate"). This page only holds the token and a
 /// short list of default models; the chat sets the rest per clip from each model's own inputs.
 @MainActor @Observable
@@ -164,7 +164,6 @@ struct ReplicatePage: View {
     private var rep = Replicate.shared
     @State private var key = ""
     @State private var changingKey = false
-    @State private var adding = ""
     @State private var open: VideoModel?
 
     static let plugin = TakesPlugin(
@@ -184,14 +183,6 @@ struct ReplicatePage: View {
                     card {
                         VStack(alignment: .leading, spacing: 6) {
                             ForEach(Array(rep.models.enumerated()), id: \.element) { i, m in modelRow(m, first: i == 0) }
-                            HStack(spacing: 8) {
-                                TextField("owner/name, or paste the model's replicate.com link", text: $adding)
-                                    .textFieldStyle(.roundedBorder)
-                                    .onSubmit(add)
-                                Button(rep.busy ?? "Add", action: add)
-                                    .disabled(Replicate.clean(adding).isEmpty || rep.busy != nil)
-                            }
-                            .padding(.top, 6)
                             if let p = rep.problem {
                                 Text(p).font(Theme.sans(12)).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
                             }
@@ -299,14 +290,6 @@ struct ReplicatePage: View {
         key = ""
         changingKey = false
         Task { await rep.saveKey(k) }
-    }
-
-    private func add() {
-        let m = adding
-        Task {
-            await rep.add(m)
-            if rep.problem == nil { adding = "" }
-        }
     }
 
     private func modelRow(_ m: String, first: Bool) -> some View {

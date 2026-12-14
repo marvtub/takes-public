@@ -50,6 +50,24 @@ struct SettingsView: View {
     var body: some View {
         let current = SettingsPage(rawValue: page).flatMap { SettingsPage.shown.contains($0) ? $0 : nil } ?? .appearance
         HStack(spacing: 0) {
+            // Mod sections (board settings, 2026-11-11): the page list and the open page; each page has a board of its own.
+            BoardSections(board: "settings", available: Self.sectionIDs, snapshots: { Self.snapshots(current) }) { id in
+                if id == "settings.nav" { nav(current) } else { pageView(current) }
+            }
+        }
+        .frame(width: 760, height: 560)
+    }
+
+    nonisolated static let sectionIDs = ["settings.nav", "settings.page"]
+
+    static func snapshots(_ current: SettingsPage) -> [String: [String: Any]] {
+        ["settings.nav": ["title": "Settings", "page": current.rawValue,
+                          "pages": SettingsPage.shown.map { ["id": $0.rawValue, "name": $0.name, "icon": $0.icon, "on": $0 == current] }],
+         "settings.page": ["page": current.rawValue, "board": "settings.\(current.rawValue)"]]
+    }
+
+    /// The page list, with the line on its right.
+    @ViewBuilder private func nav(_ current: SettingsPage) -> some View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Settings").font(Theme.display(17)).foregroundStyle(Theme.ink)
                     .padding(.horizontal, 10).padding(.bottom, 12)
@@ -73,6 +91,9 @@ struct SettingsView: View {
             .frame(width: 180)
             .background(Theme.surface)
             Rule(vertical: true)
+    }
+
+    private func pageView(_ current: SettingsPage) -> some View {
             Group {
                 switch current {
                 case .appearance: AppearancePage()
@@ -86,13 +107,11 @@ struct SettingsView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Theme.canvas)
-        }
-        .frame(width: 760, height: 560)
     }
 }
 
 /// The archived sessions: out of the sidebar, still on disk.
-private struct ArchivedPage: View {
+struct ArchivedPage: View {
     @Environment(AppModel.self) var app
     @Environment(\.openWindow) private var openWindow
     var library: Library
@@ -102,6 +121,26 @@ private struct ArchivedPage: View {
             (library.grouped[p.url] ?? []).filter(\.archived).map { (project: p.name, session: $0) }
         }
         VStack(alignment: .leading, spacing: 0) {
+            BoardSections(board: "settings.archived", available: Self.sectionIDs(empty: archived.isEmpty), region: "page",
+                          snapshots: { Self.snapshots(archived) }) { section($0, archived) }
+        }
+    }
+
+    /// Mod sections (2026-11-11): heading, then the list or its empty line. The rows' buttons stay native.
+    nonisolated static func sectionIDs(empty: Bool) -> [String] {
+        ["settings.archived.heading", empty ? "settings.archived.empty" : "settings.archived.list"]
+    }
+
+    private static func snapshots(_ archived: [(project: String, session: SessionSummary)]) -> [String: [String: Any]] {
+        ["settings.archived.heading": ["title": "Archived", "line": "Out of the sidebar, still on disk. Unarchive one to bring it back."],
+         "settings.archived.empty": ["line": "Nothing archived."],
+         "settings.archived.list": ["count": archived.count, "rows": archived.prefix(50).map {
+             ["project": $0.project, "title": $0.session.title, "path": $0.session.url.path, "takes": $0.session.takeCount] as [String: Any] }]]
+    }
+
+    @ViewBuilder private func section(_ id: String, _ archived: [(project: String, session: SessionSummary)]) -> some View {
+        switch id {
+        case "settings.archived.heading":
             // The same large title as Appearance, Agents, Search and Gemini (2026-11-08).
             VStack(alignment: .leading, spacing: 6) {
                 Text("Archived").font(Theme.display(26)).foregroundStyle(Theme.ink)
@@ -110,11 +149,10 @@ private struct ArchivedPage: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 32).padding(.top, 28).padding(.bottom, 20)
-            Rule()
-            if archived.isEmpty {
+        case "settings.archived.empty":
                 Text("Nothing archived.").font(Theme.sans(12.5)).foregroundStyle(Theme.faint)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
+        case "settings.archived.list":
                 ScrollView {
                     VStack(spacing: 1) {
                         ForEach(archived, id: \.session.url) { item in
@@ -127,7 +165,7 @@ private struct ArchivedPage: View {
                     }
                     .padding(.horizontal, 20).padding(.vertical, 10)
                 }
-            }
+        default: EmptyView()
         }
     }
 }
@@ -174,6 +212,28 @@ struct PrivatePage: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            BoardSections(board: "settings.privacy", available: Self.sectionIDs(publicView: view.isOn), region: "page",
+                          snapshots: { snapshots }) { section($0) }
+            Spacer(minLength: 0)
+        }
+    }
+
+    /// Mod sections (2026-11-11). In Public view only the switch shows: the list names the admin parts (2026-10-22).
+    nonisolated static func sectionIDs(publicView: Bool) -> [String] {
+        ["settings.privacy.heading", "settings.privacy.public_view"] + (publicView ? [] : ["settings.privacy.features"])
+    }
+
+    private var snapshots: [String: [String: Any]] {
+        ["settings.privacy.heading": ["title": "Private and public", "line": "This build has everything. The public copy on GitHub has only what is public."],
+         "settings.privacy.public_view": ["on": view.isOn],
+         "settings.privacy.features": ["count": features.count, "groups": FeatureEntry.Kind.allCases.map { kind in
+             ["kind": kind.rawValue, "rows": features.filter { $0.kind == kind }.map {
+                 ["name": $0.name, "icon": $0.icon, "what": $0.what, "code": $0.code] as [String: Any] }] as [String: Any] }]]
+    }
+
+    @ViewBuilder private func section(_ id: String) -> some View {
+        switch id {
+        case "settings.privacy.heading":
             VStack(alignment: .leading, spacing: 6) {
                 Text("Private and public").font(Theme.display(26)).foregroundStyle(Theme.ink)
                 Text("This build has everything. The public copy on GitHub has only what is public.")
@@ -181,12 +241,10 @@ struct PrivatePage: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 32).padding(.top, 28).padding(.bottom, 20)
-            Rule()
-            publicViewRow
-            Rule()
-            // In Public view only the switch shows: the list names the admin parts (2026-10-22).
-            if !view.isOn { list }
-            Spacer(minLength: 0)
+        case "settings.privacy.public_view":
+            publicViewRow  // its line is the board's (BoardChromeTable)
+        case "settings.privacy.features": list
+        default: EmptyView()
         }
     }
 
@@ -260,15 +318,41 @@ struct PrivatePage: View {
 // MARK: - Appearance
 
 /// Mode, palette, accent and text size, each with a small preview (2026-10-04, after Codex's page).
-private struct AppearancePage: View {
+struct AppearancePage: View {
     @Environment(\.colorScheme) private var scheme
     private var look: Look { Look.shared }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
-                Text("Appearance").font(Theme.display(26)).foregroundStyle(Theme.ink)
+                BoardSections(board: "settings.appearance", available: Self.sectionIDs, snapshots: { snapshots }) { section($0) }
+            }
+            .padding(.horizontal, 32).padding(.vertical, 28)
+            .animation(Theme.motion, value: look.palette)
+            .animation(Theme.motion, value: look.accent)
+            .animation(Theme.motion, value: look.mode)
+        }
+    }
 
+    /// Mod sections (2026-11-11): the heading is a mod's to redraw; the pickers stay native.
+    nonisolated static let sectionIDs = ["settings.appearance.heading", "settings.appearance.mode", "settings.appearance.theme",
+                                         "settings.appearance.accent", "settings.appearance.text_size", "settings.appearance.reset"]
+
+    private var snapshots: [String: [String: Any]] {
+        ["settings.appearance.heading": ["title": "Appearance"],
+         "settings.appearance.mode": ["mode": look.mode.rawValue, "modes": Look.Mode.allCases.map { ["id": $0.rawValue, "name": $0.name] }],
+         "settings.appearance.theme": ["palette": look.palette.rawValue, "palettes": ThemePalette.allCases.map { ["id": $0.rawValue, "name": $0.name, "blurb": $0.blurb] }],
+         "settings.appearance.accent": ["accent": look.accent?.rawValue ?? NSNull(), "name": look.accent?.name ?? "From the theme",
+                                        "accents": ThemeAccent.allCases.map { ["id": $0.rawValue, "name": $0.name] }],
+         "settings.appearance.text_size": ["step": TextSize.shared.step, "name": TextSize.shared.name, "keys": "⌘+ ⌘−"],
+         "settings.appearance.reset": ["is_default": look.isDefault]]
+    }
+
+    @ViewBuilder private func section(_ id: String) -> some View {
+        switch id {
+        case "settings.appearance.heading":
+                Text("Appearance").font(Theme.display(26)).foregroundStyle(Theme.ink)
+        case "settings.appearance.mode":
                 group("Mode") {
                     HStack(spacing: 14) {
                         ForEach(Look.Mode.allCases) { m in
@@ -287,7 +371,7 @@ private struct AppearancePage: View {
                         }
                     }
                 }
-
+        case "settings.appearance.theme":
                 group("Theme") {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 14)], spacing: 16) {
                         ForEach(ThemePalette.allCases) { p in
@@ -297,7 +381,7 @@ private struct AppearancePage: View {
                         }
                     }
                 }
-
+        case "settings.appearance.accent":
                 group("Accent") {
                     HStack(spacing: 12) {
                         swatch(nil)
@@ -308,25 +392,21 @@ private struct AppearancePage: View {
                             .contentTransition(.opacity)
                     }
                 }
-
+        case "settings.appearance.text_size":
                 group("Text size") {
                     TakesSwitch(selection: Binding(get: { TextSize.shared.step }, set: { TextSize.shared.step = $0 }),
                                 options: TextSize.factors.indices.map { ($0, ["Normal", "Large", "Larger"][$0]) }, fill: true)
                         .frame(width: 260)
                     .help("Also ⌘+ and ⌘−")
                 }
-
+        case "settings.appearance.reset":
                 HStack {
                     Spacer()
                     Button("Reset to default") { withAnimation(Theme.motion) { look.reset() } }
                         .buttonStyle(BracketButtonStyle())
                         .disabled(look.isDefault)
                 }
-            }
-            .padding(.horizontal, 32).padding(.vertical, 28)
-            .animation(Theme.motion, value: look.palette)
-            .animation(Theme.motion, value: look.accent)
-            .animation(Theme.motion, value: look.mode)
+        default: EmptyView()
         }
     }
 

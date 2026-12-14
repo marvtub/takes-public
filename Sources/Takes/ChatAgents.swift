@@ -534,11 +534,35 @@ struct AgentsPage: View {
         let _ = (claudeModel, codexModel, piModel, piModels)
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
+                BoardSections(board: "settings.agents", available: Self.sectionIDs, snapshots: { snapshots }) { section($0) }
+            }
+            .padding(.horizontal, 32).padding(.vertical, 28)
+        }
+        .onAppear { status.check() }
+    }
+
+    /// Mod sections of Settings › Agents (2026-11-11): the picks, the switch and Connect stay native.
+    nonisolated static let sectionIDs = ["settings.agents.heading", "settings.agents.runner", "settings.agents.mcp", "settings.agents.library"]
+
+    private var snapshots: [String: [String: Any]] {
+        let on = ChatAgent(rawValue: agentRaw) ?? .claude
+        return ["settings.agents.heading": ["title": "Agents"],
+                "settings.agents.runner": ["agent": on.rawValue, "agents": ChatAgent.allCases.map {
+                    ["id": $0.rawValue, "name": $0.name, "model": $0.model.name, "there": status.has($0), "on": $0 == on] as [String: Any] }],
+                "settings.agents.mcp": ["all": allMCP],
+                "settings.agents.library": ["checking": status.checking, "agents": status.library.map {
+                    ["name": $0.name, "found": $0.found, "connected": $0.connected, "note": Self.notes[$0.name] ?? NSNull()] as [String: Any] }]]
+    }
+
+    @ViewBuilder private func section(_ id: String) -> some View {
+        switch id {
+        case "settings.agents.heading":
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Agents").font(Theme.display(26)).foregroundStyle(Theme.ink)
                     Text("One agent runs the chat in Takes, on your own plan. Every agent below can also open your library, from its own app or terminal.")
                         .font(Theme.sans(12.5)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
                 }
+        case "settings.agents.runner":
                 VStack(alignment: .leading, spacing: 10) {
                     Text("Runs the chat").font(Theme.sans(13, .semibold)).foregroundStyle(Theme.ink)
                     card {
@@ -552,6 +576,7 @@ struct AgentsPage: View {
                     Text("A new pick counts from the next new conversation. A conversation keeps the agent it started on.")
                         .font(Theme.sans(12)).foregroundStyle(Theme.faint).fixedSize(horizontal: false, vertical: true)
                 }
+        case "settings.agents.mcp":
                 VStack(alignment: .leading, spacing: 10) {
                     Text("MCP servers in the chat").font(Theme.sans(13, .semibold)).foregroundStyle(Theme.ink)
                     card {
@@ -572,6 +597,7 @@ struct AgentsPage: View {
                     Text("Claude Code only. Claude in Chrome stays on either way. Counts from the next message.")
                         .font(Theme.sans(12)).foregroundStyle(Theme.faint).fixedSize(horizontal: false, vertical: true)
                 }
+        case "settings.agents.library":
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
                         Text("Can open your library").font(Theme.sans(13, .semibold)).foregroundStyle(Theme.ink)
@@ -594,10 +620,8 @@ struct AgentsPage: View {
                         }
                     }
                 }
-            }
-            .padding(.horizontal, 32).padding(.vertical, 28)
+        default: EmptyView()
         }
-        .onAppear { status.check() }
     }
 
     private func runner(_ a: ChatAgent) -> some View {

@@ -116,6 +116,18 @@ final class FileWatch {
         })
     }
 
+    /// Match the root, not the whole path: after deletion macOS no longer standardizes
+    /// /private/var/.../gone to /var/.../gone. The root still exists.
+    static func relativeFolders(_ paths: [String], root: URL) -> [[Substring]] {
+        let base = root.standardizedFileURL.path.split(separator: "/")
+        return paths.compactMap { path in
+            var parts = path.split(separator: "/")[...]
+            if parts.first == "private", base.first == "var" || base.first == "tmp" { parts = parts.dropFirst() }
+            guard parts.starts(with: base) else { return nil }
+            return Array(parts.dropFirst(base.count))
+        }
+    }
+
     /// True if a change in `note` is inside `folder`.
     static func touches(_ note: Notification, _ folder: URL?) -> Bool {
         guard let folder, let paths = note.object as? [String] else { return false }

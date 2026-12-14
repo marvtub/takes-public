@@ -219,6 +219,7 @@ enum ChatRefs {
 /// No AppModel here: every change to it redrew and reparsed every reply of the chat. The
 /// panel around the replies opens their links (ChatReply.links).
 struct ChatReply: View {
+    @Environment(\.chatFrozen) private var frozen
     let text: String
 
     var body: some View {
@@ -231,8 +232,12 @@ struct ChatReply: View {
                             self.block(block).padding(.top, i > 0 ? Self.room(above: block) : 0)
                         }
                     }
-                case .file(let url): FileRefCard(url: url).padding(.vertical, 4)
-                case .post(let url): PostRefCard(url: url).padding(.vertical, 4)
+                case .file(let url):
+                    if frozen { Text(url.lastPathComponent).font(Theme.body) }
+                    else { FileRefCard(url: url).padding(.vertical, 4) }
+                case .post(let url):
+                    if frozen { Text(url.lastPathComponent).font(Theme.body) }
+                    else { PostRefCard(url: url).padding(.vertical, 4) }
                 }
             }
         }
@@ -778,7 +783,7 @@ struct PostRefCard: View {
     private func lookup() -> Found? {
         let k = ChatRefs.key(url.absoluteString)
         let root = app.library.root
-        if app.performance.items.isEmpty { app.performance.scan(root) }
+        if app.performance.items.isEmpty { app.performance.scan(root, grouped: app.library.grouped) }
         if let item = app.performance.items.first(where: { $0.post.url.map(ChatRefs.key) == k }) {
             let p = PostPlatform.allCases.first { $0.name == item.post.platform } ?? .linkedin
             let text = PostFile.read(item.session, p).map { ChatRefs.compact($0.text) }

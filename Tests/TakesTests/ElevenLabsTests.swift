@@ -16,7 +16,7 @@ struct ElevenLabsTests {
     }
 
     @Test func theChatAsksNameTheFileAndTheTool() {
-        #expect(ElevenLabs.fixDraft("take-01-camera.mov").contains("fix_words"))
+        #expect(ElevenLabs.fixDraft("take-01-camera.mov").contains("voiceover action=fix"))
         #expect(ElevenLabs.voiceDraft("edits/a-v1.mp4").hasPrefix("Say edits/a-v1.mp4 again"))
     }
 }

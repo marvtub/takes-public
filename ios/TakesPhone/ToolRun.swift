@@ -58,23 +58,27 @@ struct ChatItems: View {
     var body: some View {
         let all = ChatItem.group(messages)
         let items = all.count > shown ? Array(all.suffix(shown)) : all
-        if items.count < all.count, let top = items.first?.id {
-            ScrollViewReader { proxy in
+        ScrollViewReader { proxy in
+            if items.count < all.count {
                 Button {
                     shown += Self.page
-                    // Keep the message that was on top where it was.
-                    DispatchQueue.main.async { proxy.scrollTo(top, anchor: .top) }
                 } label: {
                     Text("Show earlier messages").font(.inter(.footnote, .medium)).foregroundStyle(Palette.accent)
                         .frame(maxWidth: .infinity).padding(.vertical, 6)
                 }
                 .buttonStyle(.press)
             }
-        }
-        ForEach(items) { item in
-            switch item {
-            case .message(let m): bubble(m).equatable().id(m.id)
-            case .tools(let t): ToolRun(tools: t, active: running && item.id == items.last?.id).id(item.id)
+            ForEach(items) { item in
+                switch item {
+                case .message(let m): bubble(m).equatable().id(m.id)
+                    case .tools(let t): ToolRun(tools: t, active: running && item.id == items.last?.id).id(item.id)
+                }
+            }
+            .onChange(of: shown) { oldShown, _ in
+                let previous = all.count > oldShown ? Array(all.suffix(oldShown)) : all
+                guard let top = previous.first?.id else { return }
+                // Keep the old first message on top after the new page joins the layout.
+                DispatchQueue.main.async { proxy.scrollTo(top, anchor: .top) }
             }
         }
     }

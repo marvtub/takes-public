@@ -142,6 +142,7 @@ enum Store {
 
     /// Saved order first; items not in it go before (`newFirst`) or after, in their default order.
     static func arrange<T>(_ items: [T], saved: [String], name: (T) -> String, newFirst: Bool) -> [T] {
+        guard !saved.isEmpty else { return items }
         let rank = Dictionary(saved.enumerated().map { ($1, $0) }, uniquingKeysWith: { a, _ in a })
         let known = items.filter { rank[name($0)] != nil }.sorted { rank[name($0)]! < rank[name($1)]! }
         let fresh = items.filter { rank[name($0)] == nil }
@@ -287,7 +288,13 @@ enum Store {
 @Observable
 final class SessionDoc {
     private(set) var url: URL
-    var meta: SessionMeta { didSet { onMeta?(meta) } }
+    var meta: SessionMeta {
+        didSet {
+            if meta.takes != oldValue.takes || meta.order != oldValue.order { takeRevision &+= 1 }
+            onMeta?(meta)
+        }
+    }
+    private(set) var takeRevision: UInt64 = 0
     /// Called after each change of `meta` (the sound effects follow it).
     @ObservationIgnored var onMeta: ((SessionMeta) -> Void)?
     var script: String {
@@ -320,6 +327,7 @@ final class SessionDoc {
     /// session.json as this doc last read or wrote it: what `save` merges against.
     @ObservationIgnored private var diskMeta: SessionMeta?
     @ObservationIgnored private var scriptStamp: Date?
+    @ObservationIgnored private(set) var scriptReloadPending = false
     @ObservationIgnored private var loadingFromDisk = false
 
     init(url: URL) {
@@ -361,7 +369,7 @@ final class SessionDoc {
 
     func save() {
         let file = url.appending(path: "session.json")
-        // Claude's MCP wrote session.json since this doc read it (set_published, set_keeper, …), and
+        // Claude's MCP wrote session.json since this doc read it (set_post_status action=published, update_take action=keeper, …), and
         // reload() skips the open session while recording. Put this doc's changes on that copy, or
         // the write drops the MCP's change for good.
         if Store.modified(file) != metaStamp, let base = diskMeta, let disk = Store.readMeta(url) {
@@ -394,10 +402,10 @@ final class SessionDoc {
     }
 
     /// Pick up edits made outside the app (Claude via MCP, or an editor). Returns false if the folder is gone.
-    func reloadFromDiskIfChanged() -> Bool {
+    func reloadFromDiskIfChanged(forceMeta: Bool = false) -> Bool {
         guard FileManager.default.fileExists(atPath: url.path) else { return false }
         let ms = Store.modified(url.appending(path: "session.json"))
-        if ms != metaStamp, var m = Store.readMeta(url) {
+        if forceMeta || ms != metaStamp, var m = Store.readMeta(url) {
             diskMeta = m
             if m.id == nil { m.id = meta.id }
             // The same content again (Claude's MCP writes it often) redraws nothing.
@@ -405,12 +413,14 @@ final class SessionDoc {
             metaStamp = ms
         }
         let ss = Store.modified(url.appending(path: "script.md"))
-        if ss != scriptStamp, Date().timeIntervalSince(lastEdit) > 5, saveTask == nil || saveTask!.isCancelled,
+        scriptReloadPending = ss != scriptStamp && ss != nil
+        if scriptReloadPending, Date().timeIntervalSince(lastEdit) > 5, saveTask == nil || saveTask!.isCancelled,
            let s = try? String(contentsOf: url.appending(path: "script.md"), encoding: .utf8) {
             loadingFromDisk = true
             script = s
             loadingFromDisk = false
             scriptStamp = ss
+            scriptReloadPending = false
         }
         reloadVariantsFromDisk()
         return true
@@ -430,9 +440,10 @@ final class SessionDoc {
         }
     }
 
-    func addTakes(_ takes: [Take]) {
+    func addTakes(_ takes: [Take], prepare: Bool = true) {
         meta.takes.append(contentsOf: takes)
         save()
+        guard prepare else { return }
         for t in Transcripts.voiceTakes(takes) {
             Transcripts.shared.add(fileURL(t))
             // Word times on the video clock for the cut (faster-whisper): a job in the Jobs row.
@@ -460,6 +471,41 @@ final class SessionDoc {
         let on = !(meta.takes.first { $0.number == number }?.keeper ?? false)
         for i in meta.takes.indices where meta.takes[i].number == number { meta.takes[i].keeper = on }
         save()
+    }
+
+    /// The final check and write run together on the main actor, where this document serializes
+    /// library writes. Read the disk copy too: the watcher may not have seen a replace or rename.
+    func withCurrentTake(_ identity: TakeRowIdentity, revision: UInt64, requireAllFiles: Bool = false,
+                         _ change: () -> Void) -> Bool {
+        guard takeRevision == revision, identity.matches(meta.takes),
+              let disk = Store.readMeta(url), identity.matches(disk.takes, onDisk: true),
+              !requireAllFiles || identity.files.allSatisfy({
+                  FileManager.default.fileExists(atPath: url.appending(path: $0.file).path)
+              }) else {
+            _ = reloadFromDiskIfChanged(forceMeta: true)
+            return false
+        }
+        change()
+        return true
+    }
+
+    func trashTake(_ identity: TakeRowIdentity, revision: UInt64,
+                   move: (URL) throws -> Void = { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) }) -> Set<URL> {
+        var moved = Set<URL>()
+        _ = withCurrentTake(identity, revision: revision, requireAllFiles: true) {
+            for take in meta.takes where take.number == identity.number {
+                let file = fileURL(take)
+                do { try move(file) } catch { continue }
+                moved.insert(file)
+                try? move(Transcript.file(for: file))
+                try? move(CursorLog.file(for: file))
+            }
+            if !moved.isEmpty {
+                meta.takes.removeAll { $0.number == identity.number && moved.contains(fileURL($0)) }
+                save()
+            }
+        }
+        return moved
     }
 
     func trashTake(_ number: Int) {
@@ -598,22 +644,31 @@ final class Library {
     var sessions: [SessionSummary] = []
     /// The sessions of every project, for the sidebar's sections (2026-10-02).
     var grouped: [URL: [SessionSummary]] = [:]
+    private var projectSelection: URL?
     var selectedProject: URL? {
-        didSet {
-            guard selectedProject != oldValue else { return }
-            UserDefaults.standard.set(selectedProject?.lastPathComponent, forKey: "project")
-            loadSessions()
+        get { projectSelection }
+        set {
+            guard canChangeSelection, newValue != projectSelection else { return }
+            projectSelection = newValue
+            if remembersProject { UserDefaults.standard.set(newValue?.lastPathComponent, forKey: "project") }
+            // Every project is already in the sidebar. A click must not scan the disk again.
+            sessions = newValue.flatMap { grouped[$0] } ?? []
             if !keepSelection { selectedSessions = sessions.first.map { [$0.url] } ?? [] }
         }
     }
     /// Set while `select(_:)` changes the project: the session it picks opens, not the first one.
     @ObservationIgnored private var keepSelection = false
     /// One selected → it opens in the detail pane. Several → the detail pane shows bulk actions.
-    var selectedSessions: Set<URL> = [] {
-        didSet {
-            let clean = Set(selectedSessions.map(Store.dir))
-            if clean != selectedSessions { selectedSessions = clean; return }
-            if selectedSessions != oldValue { Perf.mark("session"); openSelected() }
+    private var sessionSelection: Set<URL> = []
+    var selectedSessions: Set<URL> {
+        get { sessionSelection }
+        set {
+            guard canChangeSelection else { return }
+            let clean = Set(newValue.map(Store.dir))
+            guard clean != sessionSelection else { return }
+            sessionSelection = clean
+            Perf.mark("session")
+            openSelected()
         }
     }
     private(set) var current: SessionDoc?
@@ -621,13 +676,27 @@ final class Library {
     /// A new, empty session (after onOpen).
     @ObservationIgnored var onCreate: ((SessionDoc) -> Void)?
     @ObservationIgnored var isRecording = false
+    private struct CaptureTarget {
+        let doc: SessionDoc?
+        let project: URL?
+        var number: Int?
+    }
+    /// Set from Record intent through device cleanup, including warmup and cancellation.
+    @ObservationIgnored private var capture: CaptureTarget?
+    @ObservationIgnored private var makingCaptureSession = false
+    private var canChangeSelection: Bool { capture == nil || makingCaptureSession }
+    private let remembersProject: Bool
 
-    init() {
+    init(root explicitRoot: URL? = nil, startAtHome: Bool = false) {
+        remembersProject = explicitRoot == nil
         let saved = UserDefaults.standard.string(forKey: "root")
-        root = saved.map { URL(fileURLWithPath: $0) }
+        root = explicitRoot ?? saved.map { URL(fileURLWithPath: $0) }
             ?? FileManager.default.homeDirectoryForCurrentUser.appending(path: "Movies/Takes")
         try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         reload()
+        // Launch needs the project's sidebar, not a document or chat for its first row.
+        keepSelection = startAtHome
+        defer { keepSelection = false }
         if let last = UserDefaults.standard.string(forKey: "project"),
            let p = projects.first(where: { $0.name == last }) {
             selectedProject = p.url
@@ -637,7 +706,9 @@ final class Library {
     }
 
     func setRoot(_ url: URL) {
+        guard capture == nil else { return }
         UserDefaults.standard.set(url.path, forKey: "root")
+        summaries.removeAll()
         root = url
         selectedProject = nil
         reload()
@@ -645,24 +716,44 @@ final class Library {
     }
 
     /// Rescan disk. Claude may have added projects, sessions, or scripts via the MCP server.
-    /// True if a change in `paths` (folders, from FSEvents) can change the projects, the sessions
-    /// or the open session's script, variants and meta. Not: `_library`, hidden folders, or the
-    /// asset folders inside a session (edits, stills, storyboard, …).
-    nonisolated static func matters(_ paths: [String], root: URL) -> Bool {
-        let r = root.standardizedFileURL.path
-        let base = r.hasSuffix("/") ? r : r + "/"
-        return paths.isEmpty || paths.contains { p in
-            let q = URL(fileURLWithPath: p).standardizedFileURL.path
-            guard q.hasPrefix(base) else { return q == r }
-            let parts = q.dropFirst(base.count).split(separator: "/")
-            guard let first = parts.first else { return true }
-            if first.hasPrefix("_") || first.hasPrefix(".") { return false }
-            if parts.count <= 2 { return true }  // the root, a project, a session folder
-            return parts[2] == "variants" || parts[2] == "history"
+    /// nil: the root itself changed. An empty set: only render files or other unrelated changes.
+    nonisolated static func changedProjects(_ paths: [String], root: URL) -> Set<String>? {
+        guard !paths.isEmpty else { return nil }
+        var names = Set<String>()
+        for parts in FileWatch.relativeFolders(paths, root: root) {
+            guard let first = parts.first else { return nil }
+            if first.hasPrefix("_") || first.hasPrefix(".") { continue }
+            if parts.count <= 2 || parts[2] == "variants" || parts[2] == "history" { names.insert(String(first)) }
+        }
+        return names
+    }
+
+    func reload(changed paths: [String]) {
+        guard let names = Self.changedProjects(paths, root: root) else { reload(); return }
+        guard !names.isEmpty else { return }
+        let affected = projects.filter { names.contains($0.name) }
+        guard affected.count == names.count, affected.allSatisfy({ FileManager.default.fileExists(atPath: $0.url.path) })
+        else { reload(); return }
+        for p in affected {
+            let fresh = list(p.url)
+            if fresh != grouped[p.url] { grouped[p.url] = fresh }
+        }
+        if let p = selectedProject, names.contains(p.lastPathComponent) {
+            let mine = grouped[p] ?? []
+            if mine != sessions { sessions = mine }
+            reconcileSelection()
         }
     }
 
+    @ObservationIgnored private var lastFullScan = ContinuousClock.now
+
+    func checkForMissedChanges(now: ContinuousClock.Instant = .now) {
+        if now - lastFullScan >= .seconds(300) { reload() }
+        else if let doc = current, doc.scriptReloadPending, !doc.reloadFromDiskIfChanged() { reload() }
+    }
+
     func reload() {
+        lastFullScan = .now
         let dirs = (try? FileManager.default.contentsOfDirectory(
             at: root, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])) ?? []
         let fresh = dirs.filter { $0.hasDirectoryPath && !$0.lastPathComponent.hasPrefix("_") }
@@ -670,17 +761,23 @@ final class Library {
             .map(Project.init)
         let arranged = Store.arrange(fresh, saved: Store.readOrder(root), name: \.name, newFirst: false)
         if arranged != projects { projects = arranged }
+        loadSessions()
         if let p = selectedProject, !projects.contains(where: { $0.url == p }) {
             selectedProject = projects.first?.url
         }
-        loadSessions()
-        let live = Set(sessions.map(\.url))
-        if !selectedSessions.isSubset(of: live) { selectedSessions = selectedSessions.intersection(live) }
-        if let doc = current, !isRecording, !doc.reloadFromDiskIfChanged() {
+        reconcileSelection()
+    }
+
+    private func reconcileSelection() {
+        // Check for a rename before dropping the vanished URL (which closes the document).
+        if let doc = current, capture == nil, !isRecording, !doc.reloadFromDiskIfChanged() {
             // Gone: most often Claude renamed it (update_session moves the folder). Stay on it.
             let renamed = sessions.first { $0.createdAt == doc.meta.createdAt && $0.title == doc.meta.title }
                 ?? sessions.first { $0.createdAt == doc.meta.createdAt }
             selectedSessions = (renamed ?? sessions.first).map { [$0.url] } ?? []
+        } else if !selectedSessions.isEmpty {
+            let live = Set(sessions.map(\.url))
+            if !selectedSessions.isSubset(of: live) { selectedSessions = selectedSessions.intersection(live) }
         }
     }
 
@@ -728,6 +825,7 @@ final class Library {
 
     /// Opens a session of any project: its project becomes the selected one.
     func select(_ session: URL) {
+        guard canChangeSelection else { return }
         if let p = project(of: session), p != selectedProject {
             keepSelection = true
             selectedProject = p
@@ -748,6 +846,7 @@ final class Library {
               let a = sessions.first(where: { $0.url == url }),
               let b = sessions.first(where: { $0.url == target }) else { return }
         Store.move(&sessions, a, to: b)
+        grouped[p] = sessions
         Store.writeOrder(sessions.map(\.url.lastPathComponent), in: p)
     }
 
@@ -784,6 +883,11 @@ final class Library {
     /// is none). No dialog.
     @discardableResult
     func createSession(in project: URL? = nil) -> SessionDoc? {
+        guard capture == nil else { return nil }
+        return makeSession(in: project)
+    }
+
+    private func makeSession(in project: URL?) -> SessionDoc? {
         if let project, project != selectedProject {
             keepSelection = true
             selectedProject = project
@@ -839,15 +943,17 @@ final class Library {
         return url
     }
 
-    /// Call after `current` renamed its folder, so the list and selection follow.
-    func currentDidRename() {
+    func renameSession(_ doc: SessionDoc, to title: String, named: Bool = true) {
+        guard !isCapturing(session: doc.url) else { return }
+        doc.rename(to: title, named: named)
         loadSessions()
-        if let doc = current { selectedSessions = [doc.url] }
+        if current === doc { selectedSessions = [doc.url] }
     }
 
     // MARK: Bulk actions
 
     func trashSessions(_ urls: Set<URL>) {
+        guard !urls.contains(where: { isCapturing(session: $0) }) else { return }
         if let c = current, urls.contains(c.url) { current = nil }
         for u in urls { try? FileManager.default.trashItem(at: u, resultingItemURL: nil) }
         loadSessions()
@@ -864,6 +970,7 @@ final class Library {
     }
 
     func moveSessions(_ urls: Set<URL>, to project: URL) {
+        guard !urls.contains(where: { isCapturing(session: $0) }) else { return }
         if let c = current, urls.contains(c.url) { c.close(); current = nil }
         for u in urls where u.deletingLastPathComponent() != project {
             let id = Store.sessionID(u)
@@ -897,7 +1004,8 @@ final class Library {
     func renameProject(_ url: URL, to name: String) -> URL? {
         let clean = name.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty, !clean.hasPrefix("."), !clean.hasPrefix("_"), !isRecording else { return nil }
+        guard !clean.isEmpty, !clean.hasPrefix("."), !clean.hasPrefix("_"),
+              !isRecording, !isCapturing(in: url) else { return nil }
         guard clean != url.lastPathComponent else { return url }
         let target = url.deletingLastPathComponent().appending(path: clean)
         // Only a change of case may point at the same folder.
@@ -919,9 +1027,53 @@ final class Library {
         return moved
     }
 
-    func trashProject(_ url: URL) {
+    nonisolated static func moveToTrash(_ url: URL) throws {
+        try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+    }
+
+    func pinCapture() {
+        capture = CaptureTarget(doc: current, project: current?.url.deletingLastPathComponent() ?? selectedProject)
+    }
+
+    func sessionForCapture() -> SessionDoc? {
+        guard let target = capture else { return nil }
+        if let doc = target.doc { return doc }
+        // An empty library opens its first session for Record. Other entries still honor the pin.
+        makingCaptureSession = true
+        defer { makingCaptureSession = false }
+        guard let doc = makeSession(in: target.project) else { return nil }
+        capture = CaptureTarget(doc: doc, project: doc.url.deletingLastPathComponent())
+        return doc
+    }
+
+    /// Start over keeps the same number. Incoming phone takes must skip it while the
+    /// Mac's files are still in their private recording folder.
+    func reserveTakeNumber(for doc: SessionDoc) -> Int {
+        let number = capture?.number ?? doc.nextTakeNumber
+        capture?.number = number
+        return number
+    }
+
+    func numberForImportedTake(in doc: SessionDoc) -> Int {
+        let next = doc.nextTakeNumber
+        if isCapturing(session: doc.url), next == capture?.number { return next + 1 }
+        return next
+    }
+
+    func unpinCapture() { capture = nil }
+
+    func isCapturing(session: URL) -> Bool {
+        capture?.doc?.url.standardizedFileURL.path == session.standardizedFileURL.path
+    }
+
+    func isCapturing(in project: URL) -> Bool {
+        capture?.project?.standardizedFileURL.path == project.standardizedFileURL.path
+    }
+
+    func trashProject(_ url: URL, move: (URL) throws -> Void = Library.moveToTrash) {
+        guard !isCapturing(in: url) else { return }
         if let c = current, c.url.deletingLastPathComponent() == url { current = nil }
-        try? FileManager.default.trashItem(at: url, resultingItemURL: nil)
+        try? move(url)
         reload()
         if selectedProject == url { selectedProject = projects.first?.url }
     }

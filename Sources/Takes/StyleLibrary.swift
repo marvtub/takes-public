@@ -21,7 +21,7 @@ import UniformTypeIdentifiers
 //   comments.json, comments/           your comments, same format as a session's
 //   style.json                         (styles only) {"template", "description", "source", "status": "new"}
 //   preview.mp4, preview.png           (styles only) the shared sample clip in this style
-//   assets.json                        each asset's note and the session it came from (save_to_library)
+//   assets.json                        each asset's note and the session it came from (library action=save)
 //
 // A video can pick its own style (session.json "style"); else it uses its project's.
 //
@@ -387,29 +387,16 @@ struct StylesBoard: View {
         dir.lastPathComponent == StyleLib.folder ? "only \(dir.deletingLastPathComponent().lastPathComponent)" : dir.lastPathComponent } }
 
     var body: some View {
+        let ids = Self.sectionIDs(file: app.styleFile != nil, effects: page == "effects", library: openDir != nil && openName != nil,
+                                  projects: !projects.isEmpty)
         HStack(spacing: 0) {
-            if let f = app.styleFile {
-                stage(f).frame(minWidth: 420, maxWidth: .infinity, maxHeight: .infinity)
-                Rectangle().fill(Theme.border).frame(width: 1)
-            }
+            BoardSections(board: "styles", available: ids.side, snapshots: { snapshots }) { section($0) }
             ScrollView {
                 VStack(alignment: .leading, spacing: 36) {
                     VStack(alignment: .leading, spacing: 18) {
-                        header
-                        pageSwitch
+                        BoardSections(board: "styles", available: ids.head, snapshots: { snapshots }) { section($0) }
                     }
-                    if page == "effects" {
-                        EffectsSection(root: root, asking: $askingEffect)
-                    } else {
-                        gallery
-                        if let dir = openDir, let openName {
-                            LibrarySection(number: "01", title: openName,
-                                           subtitle: dir.lastPathComponent == StyleLib.folder ? "Wins over the style" : "Guide, colours, type and parts",
-                                           dir: dir, store: store, comments: comments,
-                                           copyTargets: copyTargets(from: dir), onShow: { app.styleFile = $0 })
-                        }
-                        if !projects.isEmpty { projectList }
-                    }
+                    BoardSections(board: "styles", available: ids.page, snapshots: { snapshots }) { section($0) }
                 }
                 .padding(.horizontal, app.styleFile == nil ? 32 : 20).padding(.vertical, app.styleFile == nil ? 28 : 20)
                 .frame(maxWidth: app.styleFile == nil ? 1100 : .infinity, alignment: .leading)
@@ -443,7 +430,71 @@ struct StylesBoard: View {
         }
     }
 
-    /// A file opened from elsewhere (a link, get_library): open its library too, on the Styles page.
+    // MARK: Mod sections (2026-11-11)
+
+    /// The sections on screen, in order: the open file's stage on the left (side), the heading and
+    /// the Styles · Effects switch (head), then the page under them.
+    nonisolated static func sectionIDs(file: Bool, effects: Bool, library: Bool, projects: Bool) -> (side: [String], head: [String], page: [String]) {
+        let page = effects ? ["styles.effects"]
+            : ["styles.gallery"] + (library ? ["styles.library"] : []) + (projects ? ["styles.projects"] : [])
+        return (file ? ["styles.stage"] : [], ["styles.header", "styles.pages"], page)
+    }
+
+    @ViewBuilder private func section(_ id: String) -> some View {
+        switch id {
+        case "styles.stage":
+            if let f = app.styleFile {
+                stage(f).frame(minWidth: 420, maxWidth: .infinity, maxHeight: .infinity)
+                Rectangle().fill(Theme.border).frame(width: 1)
+            }
+        case "styles.header": header
+        case "styles.pages": pageSwitch
+        case "styles.effects": EffectsSection(root: root, asking: $askingEffect)
+        case "styles.gallery": gallery
+        case "styles.library":
+            if let dir = openDir, let openName {
+                LibrarySection(number: "01", title: openName,
+                               subtitle: dir.lastPathComponent == StyleLib.folder ? "Wins over the style" : "Guide, colours, type and parts",
+                               dir: dir, store: store, comments: comments,
+                               copyTargets: copyTargets(from: dir), onShow: { app.styleFile = $0 })
+            }
+        case "styles.projects": projectList
+        default: EmptyView()
+        }
+    }
+
+    /// What a mod needs to draw each section: only values the board already holds.
+    private var snapshots: [String: [String: Any]] {
+        let open = openDir?.standardizedFileURL
+        let making: Any = making.map { m -> [String: Any] in
+            ["name": m.name ?? NSNull(), "step": m.step, "stopped": m.stopped, "words": Self.steps[max(0, min(m.step - 1, Self.steps.count - 1))]]
+        } ?? NSNull()
+        let cards: [[String: Any]] = self.cards.prefix(50).map { c in
+            let dir = StyleLib.style(c.name, root: root)
+            return ["name": c.name, "description": c.description, "source": c.source ?? NSNull(), "new": c.isNew,
+                    "dir": dir.path, "video": c.video?.path ?? NSNull(), "poster": c.poster?.path ?? NSNull(),
+                    "preview": c.preview?.path ?? NSNull(), "open": dir.standardizedFileURL == open,
+                    "used_by": c.usedBy.map(\.path)]
+        }
+        return [
+            "styles.stage": ["file": app.styleFile?.path ?? NSNull()],
+            "styles.header": ["title": "Styles", "page": page,
+                              "subtitle": page == "effects" ? "Ready-made moments you can ask Takes to add to a video."
+                                                            : "Each video picks its style on its Assets tab."],
+            "styles.pages": ["pages": [["id": "styles", "title": "Styles", "count": self.cards.count, "selected": page != "effects"] as [String: Any],
+                                       ["id": "effects", "title": "Effects", "count": effectCount, "selected": page == "effects"]],
+                             "page": page],
+            "styles.effects": ["count": effectCount],
+            "styles.gallery": ["cards": cards, "count": self.cards.count, "making": making, "open": openDir?.path ?? NSNull()],
+            "styles.library": ["dir": openDir?.path ?? NSNull(), "title": openName ?? NSNull(),
+                               "project_only": openDir?.lastPathComponent == StyleLib.folder],
+            "styles.projects": ["projects": projects.prefix(50).map { p in
+                ["name": p.lastPathComponent, "path": p.path, "dir": StyleLib.project(p).path,
+                 "open": StyleLib.project(p).standardizedFileURL == open] as [String: Any] }, "count": projects.count],
+        ]
+    }
+
+    /// A file opened from elsewhere (a link, library action=get): open its library too, on the Styles page.
     /// An effect's own files (_library/effects) leave the open style as it is.
     private func focus(showPage: Bool = false) {
         guard let f = app.styleFile, !f.path.contains("/\(StyleLib.folder)/effects/"),
@@ -548,7 +599,7 @@ struct StylesBoard: View {
         var stopped: Bool
     }
 
-    /// The newest style made since `since` and the step it is on. create_style always makes a new
+    /// The newest style made since `since` and the step it is on. library action=create_style always makes a new
     /// folder, so its creation date finds it. Step 2 starts with the folder, step 3 when a motion
     /// part is kept (the parts come after the guide and tokens; the preview is last).
     nonisolated static func progress(root: URL, since: Date) -> (name: String?, step: Int) {
@@ -730,8 +781,8 @@ struct StylesBoard: View {
     static func makeAsk(_ example: String) -> String {
         """
         Make a new style from this example: \(example)
-        Call create_style (name it yourself, 1-3 words) and follow every step it returns: the guide, the \
-        tokens, the parts (each kept with save_to_library), and preview.mp4 + preview.png from the shared sample.
+        Call library action=create_style (name it yourself, 1-3 words) and follow every step it returns: the guide, the \
+        tokens, the parts (each kept with library action=save), and preview.mp4 + preview.png from the shared sample.
         """
     }
 
@@ -745,7 +796,7 @@ struct StylesBoard: View {
     }
 
     static func previewAsk(_ name: String) -> String {
-        "Render preview.mp4 and preview.png for my style \(name): the shared sample clip (get_library gives its path) with this style's title card, a caption and the lower third on it."
+        "Render preview.mp4 and preview.png for my style \(name): the shared sample clip (library action=get gives its path) with this style's title card, a caption and the lower third on it."
     }
 
     private func ask(_ text: String) {

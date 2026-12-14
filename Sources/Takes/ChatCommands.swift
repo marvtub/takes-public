@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import SwiftUI
 
 // Commands the agent left running (2026-10-18). A preview server in the foreground held a chat
@@ -6,12 +7,14 @@ import SwiftUI
 // runs for more than a few seconds shows above the message box: what it is, its local address if
 // it serves one, how long it runs, and Stop.
 
-struct AgentCommand: Identifiable, Equatable {
+struct AgentCommand: Identifiable, Equatable, Codable, Sendable {
     let pid: pid_t
     let command: String
     let seconds: Int
     var port: Int?
-    var id: pid_t { pid }
+    var identity: AgentCommands.Identity?
+    var parent: AgentCommands.Identity?
+    var id: String { identity.map { "cmd-\($0.pid)-\($0.seconds)-\($0.micros)" } ?? "cmd-\(pid)" }
 }
 
 enum AgentCommands {
@@ -20,14 +23,31 @@ enum AgentCommands {
 
     /// The shells under the agent's process, oldest first. Off main: it runs ps and lsof.
     static func list(under root: pid_t) -> [AgentCommand] {
+        list(under: root, table: Self.table)
+    }
+
+    static func list(under root: pid_t, table: () -> [Row]) -> [AgentCommand] {
+        guard let parent = identity(root) else { return [] }
+        guard hasCandidateChild(under: root) else { return [] }
         let rows = table()
         var out: [AgentCommand] = []
         for r in rows where r.ppid == root && r.seconds >= shownAfter {
-            guard let cmd = shown(r.command) else { continue }
+            guard let cmd = shown(r.command), let command = identity(r.pid), command.parent == root else { continue }
             out.append(AgentCommand(pid: r.pid, command: cmd, seconds: r.seconds,
-                                    port: port(of: subtree(r.pid, rows))))
+                                    port: port(of: subtree(r.pid, rows)), identity: command, parent: parent))
         }
-        return out.sorted { $0.seconds > $1.seconds }
+        guard identity(root) == parent else { return [] }
+        return out.sorted { ($0.seconds, $1.pid) > ($1.seconds, $0.pid) }
+    }
+
+    /// Cheap check via proc_listchildpids + proc_pidinfo so we skip spawning /bin/ps when no
+    /// direct child has lived long enough to show (2026-12-11).
+    static func hasCandidateChild(under root: pid_t, now: UInt64 = UInt64(max(0, Date().timeIntervalSince1970))) -> Bool {
+        for pid in children(of: root) {
+            guard let child = identity(pid), child.parent == root else { continue }
+            if child.seconds > now || now - child.seconds + 1 >= UInt64(shownAfter) { return true }
+        }
+        return false
     }
 
     /// The command a shell runs, as the agent wrote it; nil for what is not a shell (MCP servers).
@@ -54,13 +74,68 @@ enum AgentCommands {
         return cmd.isEmpty ? nil : cmd
     }
 
-    /// Stops the command and everything it started: TERM, then KILL for what is left after 2 s.
-    static func stop(_ pid: pid_t) {
-        let pids = subtree(pid, table())
-        for p in pids.reversed() { kill(p, SIGTERM) }
-        DispatchQueue.global().asyncAfter(deadline: .now() + 2) {
-            for p in pids.reversed() where kill(p, 0) == 0 { kill(p, SIGKILL) }
+    struct Identity: Codable, Equatable, Sendable {
+        let pid: pid_t
+        let parent: pid_t
+        let seconds: UInt64
+        let micros: UInt64
+
+        func sameProcess(as other: Self?) -> Bool {
+            other.map { $0.pid == pid && $0.seconds == seconds && $0.micros == micros } ?? false
         }
+    }
+
+    static func identity(_ pid: pid_t) -> Identity? {
+        guard pid > 1 else { return nil }
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
+        return Identity(pid: pid, parent: pid_t(info.pbi_ppid), seconds: info.pbi_start_tvsec, micros: info.pbi_start_tvusec)
+    }
+
+    static func matches(_ command: AgentCommand) -> Bool {
+        guard let shell = command.identity, let parent = command.parent else { return false }
+        return parent.sameProcess(as: identity(parent.pid)) && identity(shell.pid) == shell && shell.parent == parent.pid
+    }
+
+    /// Each delayed signal checks the exact instance. A child may be reparented after TERM.
+    static func targets(_ command: AgentCommand) -> [Identity] {
+        guard matches(command), let shell = command.identity else { return [] }
+        var targets = [shell]
+        var index = 0
+        // If ps cannot list the tree, stopping just the shell can orphan its server.
+        while index < targets.count {
+            let parent = targets[index]
+            index += 1
+            guard identity(parent.pid) == parent else { continue }
+            for pid in children(of: parent.pid) {
+                guard let child = identity(pid), child.parent == parent.pid, identity(parent.pid) == parent else { continue }
+                targets.append(child)
+            }
+        }
+        return matches(command) ? targets.reversed() : []
+    }
+
+    static func children(of pid: pid_t) -> ArraySlice<pid_t> {
+        var pids = [pid_t](repeating: 0, count: 16)
+        while true {
+            let count = pids.withUnsafeMutableBytes { proc_listchildpids(pid, $0.baseAddress, Int32($0.count)) }
+            guard count > 0 else { return [] }
+            if count < pids.count { return pids.prefix(Int(count)) }
+            pids = [pid_t](repeating: 0, count: pids.count * 2)
+        }
+    }
+
+    static func signal(_ targets: [Identity], _ signal: Int32) {
+        for target in targets where target.sameProcess(as: identity(target.pid)) { kill(target.pid, signal) }
+    }
+
+    /// Also used by the command-process integration test.
+    static func stop(_ pid: pid_t) {
+        guard let shell = identity(pid), let parent = identity(shell.parent) else { return }
+        let victims = targets(AgentCommand(pid: pid, command: "", seconds: 0, identity: shell, parent: parent))
+        signal(victims, SIGTERM)
+        DispatchQueue.global().asyncAfter(deadline: .now() + 2) { signal(victims, SIGKILL) }
     }
 
     /// "4:12", "1:02:09".
@@ -122,34 +197,10 @@ enum AgentCommands {
     }
 }
 
-/// The running commands of one chat, read every 2 s while its panel shows.
-struct AgentCommandsRow: View {
-    let pid: pid_t?
-    @State private var commands: [AgentCommand] = []
-
-    var body: some View {
-        VStack(spacing: 6) {
-            ForEach(commands) { c in
-                AgentCommandChip(command: c) {
-                    AgentCommands.stop(c.pid)
-                    withAnimation(Theme.motion) { commands.removeAll { $0.pid == c.pid } }
-                }
-            }
-        }
-        .task(id: pid) {
-            guard let pid else { commands = []; return }
-            while !Task.isCancelled {
-                let now = await Task.detached(priority: .utility) { AgentCommands.list(under: pid) }.value
-                if now != commands { withAnimation(Theme.motion) { commands = now } }
-                try? await Task.sleep(for: .seconds(2))
-            }
-        }
-    }
-}
-
 /// One running command: a terminal mark, the command, its address, how long it runs, Stop.
 struct AgentCommandChip: View {
     let command: AgentCommand
+    var open: ((URL) -> Void)? = nil
     let stop: () -> Void
 
     var body: some View {
@@ -159,7 +210,7 @@ struct AgentCommandChip: View {
                 .lineLimit(1).truncationMode(.middle)
             Spacer(minLength: 4)
             if let port = command.port, let url = URL(string: "http://localhost:\(port)") {
-                Button { NSWorkspace.shared.open(url) } label: {
+                Button { if let open { open(url) } else { NSWorkspace.shared.open(url) } } label: {
                     Text(verbatim: "localhost:\(port)").font(Theme.sans(11.5, .medium)).foregroundStyle(Theme.accentInk)
                 }
                 .buttonStyle(.plain).help("Open it in the browser")

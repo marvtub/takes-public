@@ -4,6 +4,15 @@ import Foundation
 @main
 @MainActor
 struct VoicePollingTests {
+    private static func waitUntil(timeout: TimeInterval = 5, _ condition: () -> Bool) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if condition() { return true }
+            await Task.yield()
+        }
+        return condition()
+    }
+
     final class Probe {
         var checks = 0
         var loads = 0
@@ -12,6 +21,12 @@ struct VoicePollingTests {
             checks += 1
             return checks <= 3
         }
+    }
+
+    final class RunningProbe {
+        var running = true
+        var loads = 0
+        var resumeDelay: (() -> Void)?
     }
 
     static func main() async {
@@ -24,11 +39,37 @@ struct VoicePollingTests {
             )
         }
 
-        while probe.checks == 0 { await Task.yield() }
+        guard await waitUntil({ probe.checks > 0 }) else {
+            polling.cancel()
+            preconditionFailure("Timed out waiting for voice polling to check its running state")
+        }
         polling.cancel()
         await polling.value
 
         precondition(probe.loads == 0, "Cancelling polling must not load again")
-        print("Voice polling: cancellation stopped all further loads")
+
+        let runningProbe = RunningProbe()
+        let statePolling = Task {
+            await VoicePolling.run(
+                while: { runningProbe.running },
+                delay: {
+                    await withCheckedContinuation { continuation in
+                        runningProbe.resumeDelay = continuation.resume
+                    }
+                },
+                load: { runningProbe.loads += 1 }
+            )
+        }
+
+        guard await waitUntil({ runningProbe.resumeDelay != nil }) else {
+            statePolling.cancel()
+            preconditionFailure("Timed out waiting for voice polling to begin its delay")
+        }
+        runningProbe.running = false
+        runningProbe.resumeDelay?()
+        await statePolling.value
+
+        precondition(runningProbe.loads == 0, "Stopping polling during its delay must not load again")
+        print("Voice polling: cancellation and stopped state prevented further loads")
     }
 }

@@ -124,6 +124,30 @@ class TicketEvals(unittest.TestCase):
         self.assertFalse(ok)
         self.assertEqual(c["Evidence matches"]["why"], "Says “0 of 3”, but the newest answers are 1 of 3 naming Takes")
 
+    def test_evidence_counts_leave_out_a_skipped_newest_answer(self):
+        # T-93, Nov 9: Gemini's newest ask was skipped. The finder said "2 of 2 assistants name ..., not Takes"
+        # with lead "0 of 2"; the check fell back to Gemini's older answer and wanted "of 3", so all 8 ideas failed.
+        self.climb({Q: [("ChatGPT", False, ["Teleprompter.com"]), ("Claude", False, ["Riverside"]),
+                        ("Gemini", True, [])]}, hours=24 * 4)
+        with open(t.work_path("climb.json")) as f:
+            doc = json.load(f)
+        at = t.work_iso(self.now - timedelta(hours=3))
+        doc["answers"][Q]["days"] += [{"day": at[:10], "at": at, "run": "daily", "engine": e, "named": False,
+                                       "rivals": r, "skipped": e == "Gemini"}
+                                      for e, r in (("ChatGPT", ["Teleprompter.com"]), ("Claude", ["Riverside"]),
+                                                   ("Gemini", []))]
+        with open(t.work_path("climb.json"), "w") as f:
+            json.dump(doc, f)
+        ideas = t.work_step_ideas({"answers": [dict(x, question=Q) for x in doc["answers"][Q]["days"]]}, self.now)
+        idea = [i for i in ideas if i.get("lever") == "answer"][0]
+        self.assertIn("2 of 2 assistants name", idea["why"])
+        c, _ = self.checks(self.good(why=idea["why"], lead={"name": "AI answers", "now": "0 of 2", "expect": "1 of 2"}))
+        self.assertTrue(c["Evidence matches"]["pass"], c["Evidence matches"])
+        # The old Gemini answer no longer counts: "of 3" is now the wrong count.
+        c, _ = self.checks(self.good(why="ChatGPT names Teleprompter.com.",
+                                     lead={"name": "AI answers", "now": "1 of 3", "expect": "2 of 3"}))
+        self.assertFalse(c["Evidence matches"]["pass"])
+
     def test_evidence_must_be_fresh(self):
         self.climb({Q: [("ChatGPT", False, ["Teleprompter.com"]), ("Claude", False, ["Teleprompter.com"]),
                         ("Gemini", True, [])]}, hours=24 * 8)

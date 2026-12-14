@@ -7,7 +7,9 @@ import SwiftUI
 /// into the message box for the user to check before sending.
 @MainActor @Observable
 final class VoiceNote {
-    init() {}
+    init() { permission = Self.allowed }
+
+    init(allowed: @escaping @MainActor () async -> Bool) { permission = allowed }
 
     static let barCount = 26
 
@@ -17,15 +19,23 @@ final class VoiceNote {
     private(set) var levels: [CGFloat] = Array(repeating: 0, count: VoiceNote.barCount)
     var error: String?
 
+    private let permission: @MainActor () async -> Bool
+    private var starting = false
+    private var startCancelled = false
     private var capture: Capture?
     private var transcript = ""
     private var finished = false
     private var waiting: CheckedContinuation<Void, Never>?
 
     func start() async {
-        guard !recording else { return }
+        guard !recording, !starting else { return }
+        starting = true
+        startCancelled = false
+        defer { starting = false }
         error = nil
-        guard await Self.allowed() else {
+        let allowed = await permission()
+        guard !startCancelled, !Task.isCancelled else { return }
+        guard allowed else {
             error = "Allow the microphone and speech recognition for Takes in Settings to record voice notes."
             return
         }
@@ -73,6 +83,7 @@ final class VoiceNote {
 
     /// Stops and throws the recording away.
     func cancel() {
+        startCancelled = true
         capture?.stop()
         capture = nil
         recording = false

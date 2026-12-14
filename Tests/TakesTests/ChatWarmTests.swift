@@ -37,6 +37,8 @@ extension ChatRunTests {
         await until { runs == 1 && !chat.running }
         let pid = try #require(chat.warmPID, "the process waits for the next message")
         #expect(kill(pid, 0) == 0)
+        #expect(chat.commandPollRun(showingRows: false) == nil, "idle warm process does not poll /bin/ps")
+        #expect(chat.commandPollRun(showingRows: true)?.pid == pid, "existing command rows keep polling until cleared")
         chat.send("Two", title: "T", onStage: nil, origin: "He sent this from his phone.")
         await until { runs == 2 && !chat.running }
         #expect(starts == 1, "one process took both")

@@ -28,6 +28,18 @@ enum Key {
 }
 
 enum KeyRouter {
+    enum CaptureShortcut: Equatable { case record, screenPill }
+
+    static func captureShortcut(character: String?, key: UInt16, modifiers: NSEvent.ModifierFlags,
+                                countdown: Bool) -> CaptureShortcut? {
+        let flags = modifiers.intersection([.command, .option, .control, .shift])
+        if key == Key.escape, countdown, flags.subtracting(.shift).isEmpty { return .record }
+        guard character?.lowercased() == "r" else { return nil }
+        if flags == .command { return .record }
+        if flags == [.command, .option] { return .screenPill }
+        return nil
+    }
+
     /// Only an editable field counts as typing. A read-only text view (script, style guide) cannot
     /// take the key, so passing it on makes the system beep.
     static func isTyping(_ responder: NSResponder?) -> Bool {

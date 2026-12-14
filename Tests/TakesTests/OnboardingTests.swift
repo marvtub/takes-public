@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import Foundation
 import SwiftUI
 import Testing
@@ -30,6 +31,111 @@ extension ChatRunTests {
         }
 
         func ready(ffmpeg: Setup.Status = .ok) { setup.agent = .ok; setup.signedIn = .ok; setup.ffmpeg = ffmpeg; setup.devTools = .ok }
+
+        private var samples: URL {
+            URL(fileURLWithPath: #filePath).deletingLastPathComponent().appending(path: "../../assets/onboarding").standardizedFileURL
+        }
+
+        @Test func sampleWorksWithoutSetupAndReplayStartsOver() async throws {
+            defer { cleanup() }
+            let app = try fresh()
+            flow.show()
+            for part in SamplePart.allCases {
+                let file = samples.appending(path: part.file)
+                let video = AVURLAsset(url: file.appendingPathExtension("mp4"))
+                let duration = try await video.load(.duration)
+                let sound = try await video.loadTracks(withMediaType: .audio)
+                #expect(sound.isEmpty)
+                #expect(duration > part.start)
+                if part == .original { #expect(duration == SamplePart.map.start) }
+                #expect(NSImage(contentsOf: file.appendingPathExtension("jpg")) != nil)
+                flow.sample = part
+            }
+            flow.matchStyle()
+            #expect(flow.matching && flow.ownStage && flow.look == nil && flow.page == 3)
+            flow.show()
+            #expect(flow.page == 0 && !flow.matching && flow.sample == nil)
+            #expect(app.library.current == nil && app.library.projects.isEmpty)
+        }
+
+        @Test func importingCopiesTheTakeAndLeavesTheAskUnsent() async throws {
+            defer { cleanup() }
+            let app = try fresh()
+            app.library.createProject(Demo.project)
+            flow.show()
+            let url = samples.appending(path: "svalbard.mp4")
+            await flow.importVideo(url, app: app)
+            let doc = try #require(app.library.current)
+            let take = try #require(doc.meta.takes.first)
+            #expect(!flow.shown && !flow.importing && doc.meta.title == "svalbard")
+            #expect(doc.projectName == "Inbox" && take.keeper && take.number == 1)
+            #expect(FileManager.default.contentsEqual(atPath: url.path, andPath: doc.fileURL(take).path))
+            #expect(app.preview == doc.fileURL(take) && app.chats.docked && app.chats.open)
+            let chat = app.chats.chat(doc.url)
+            #expect(chat.draft.contains("captions") && !chat.running && !chat.messages.contains { $0.role == .user })
+            let saved = SessionDoc(url: doc.url).meta.takes
+            #expect(saved.map(\.file) == [take.file] && saved.first?.keeper == true)
+        }
+
+        @Test func homeWaitsForWordsAndContinuesWithoutARecap() throws {
+            defer { cleanup() }
+            let app = try fresh()
+            app.chooseMode(.record)
+            #expect(app.preparingTake && app.library.current == nil)
+            app.showHome()
+            #expect(app.atHome && app.library.projects.isEmpty)
+            #expect(app.startFromHome(text: "   ") == nil)
+            let doc = try #require(app.startFromHome(text: "My first line"))
+            #expect(doc.script == "My first line" && !app.chats.onRecord)
+            let video = doc.url.appending(path: "cut.mp4")
+            try Data().write(to: video)
+            app.jump(to: video, at: 2.75)
+            app.showHome()
+            #expect(app.atHome && app.preview == nil)
+            let last = try #require(SessionView.latest(app.library.sessions))
+            app.continueEditing(last)
+            #expect(app.library.current?.url == doc.url && app.preview?.path == video.path)
+            #expect(app.pendingSeek == 2.75 && !app.chats.onRecord)
+            #expect(app.library.current?.script == "My first line")
+            #expect(app.library.sessions.count == 1)
+        }
+
+        @Test func homeImportsWithoutRunningWelcomeOrStartingAChat() async throws {
+            defer { cleanup() }
+            let app = try fresh()
+            let url = samples.appending(path: "svalbard.mp4")
+            await flow.importVideo(url, app: app, fromHome: true)
+            let doc = try #require(app.library.current)
+            let take = try #require(doc.meta.takes.first)
+            #expect(FileManager.default.contentsEqual(atPath: url.path, andPath: doc.fileURL(take).path))
+            #expect(app.preview == doc.fileURL(take) && app.pendingSeek == 0)
+            #expect(!flow.shown && !app.chats.onRecord && app.chats.chat(doc.url).draft.isEmpty)
+            #expect(!UserDefaults.standard.bool(forKey: Onboarding.doneKey))
+        }
+
+        @Test func welcomeKeepsShortcutsOffTheStage() throws {
+            defer { cleanup() }
+            let app = try fresh()
+            flow.show()
+            let event = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                timestamp: 0, windowNumber: 0, context: nil, characters: " ", charactersIgnoringModifiers: " ",
+                isARepeat: false, keyCode: Key.space))
+            #expect(app.handleKey(event) === event)
+            #expect(!app.scrolling)
+        }
+
+        @Test func badVideoAndClosedWelcomeLeaveNoSession() async throws {
+            defer { cleanup() }
+            let app = try fresh()
+            flow.show()
+            let bad = root.appending(path: "bad.mov")
+            try Data("broken".utf8).write(to: bad)
+            await flow.importVideo(bad, app: app)
+            #expect(flow.shown && flow.importError != nil && !flow.importing)
+            flow.finish()
+            await flow.importVideo(samples.appending(path: "svalbard.mp4"), app: app)
+            #expect(app.library.current == nil && app.library.projects.isEmpty)
+        }
 
         @Test func showsOnceToANewLibraryOnly() throws {
             defer { cleanup() }
@@ -99,19 +205,6 @@ extension ChatRunTests {
             click()
             try await Task.sleep(for: .milliseconds(50))
             #expect(taps.n == 1, "the window answers at once, before the fade ends")
-        }
-
-        /// The shade over the window while the notch's tour runs: its Skip must not depend on the
-        /// notch panel, which may be off screen (another Space, full screen).
-        @Test func skippingTheNotchTourClearsTheShade() {
-            let d = UserDefaults.standard
-            defer { d.removeObject(forKey: NotchView.introKey) }
-            d.set(0, forKey: NotchView.introKey)
-            let app = AppModel()
-            app.notchTour = true
-            NotchTourShade.skip(app)
-            #expect(!app.notchTour)
-            #expect(d.integer(forKey: NotchView.introKey) == NotchView.intro.count)
         }
 
         @Test func pagesStopAtBothEnds() throws {

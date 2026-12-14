@@ -5,40 +5,6 @@ import SwiftUI
 // The Comments board (2026-10-02): review the agent's comment drafts one card at a time, then
 // see what waits to be posted, what went live, and what the agent learns from.
 
-/// The sidebar way into the board, with how many drafts wait.
-struct CommentsRow: View {
-    @Environment(AppModel.self) var app
-    @ObservedObject var store: CopilotStore
-    @ObservedObject var runner: CopilotRunner
-    var chat: ClaudeChat
-    var post: ClaudeChat
-    let selected: Bool
-    let open: () -> Void
-
-    var body: some View {
-        SideRow(selected: selected) {
-            NavLabel(icon: "text.bubble", title: "Comments", key: "⇧⌘M", active: selected) {
-                if runner.running || chat.running || post.running {
-                    ProgressView().controlSize(.mini)
-                } else if !store.review.isEmpty {
-                    Text("\(store.review.count)").font(Theme.mono(10.5, .bold)).foregroundStyle(.white)
-                        .padding(.horizontal, 5).frame(minWidth: 17, minHeight: 17)
-                        .background(Theme.accent, in: Capsule())
-                        .help("Comment drafts waiting for you")
-                }
-            }
-        }
-        .onTapGesture(perform: open)
-        .help("LinkedIn comments the agent drafted for you (⇧⌘M)")
-        .onAppear { store.scan(app.library.root) }
-        .onReceive(NotificationCenter.default.publisher(for: .takesFilesChanged)) { n in
-            if let paths = n.object as? [String], CopilotStore.matters(paths, root: app.library.root) {
-                store.scanInBackground(app.library.root)
-            }
-        }
-    }
-}
-
 /// The board with its chat: the panel shows the Finding or the Posting chat.
 struct CommentsBoard: View {
     var hub: ChatHub
@@ -73,24 +39,87 @@ struct CommentsView: View {
     @State private var reviewAt = 0
 
     var body: some View {
+        let ids = Self.sectionIDs(tab: tab, cards: !store.review.isEmpty)
         VStack(spacing: 0) {
-            topBar
-            Rule()
-            Group {
-                switch tab {
-                case "approved": ApprovedList(store: store, busy: post.running, review: { tab = "review" }) { ask(CopilotAsk.post(store.approved.count), in: post, lane: "post") }
-                case "posted": PostedList(store: store, approved: { tab = "approved" })
-                case "skipped": SkippedList(store: store)
-                case "library": CopilotLibrary(store: store)
-                default: reviewPane
-                }
+            BoardSections(board: "comments", available: ids.top, snapshots: { snapshots }) { section($0) }
+            if !ids.review.isEmpty {
+                reviewPane(ids.review)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .transition(.opacity)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .transition(.opacity)
         }
         .background(Theme.paper)
         .animation(Theme.motion, value: tab)
         .onAppear { store.scan(root) }
+    }
+
+    // MARK: Mod sections (2026-11-11)
+
+    /// The sections on screen, in order: the top bar and the open tab's list (top), or the Review
+    /// tab's parts inside its scroll view (review). An unknown tab is Review, as before.
+    nonisolated static func sectionIDs(tab: String, cards: Bool) -> (top: [String], review: [String]) {
+        switch tab {
+        case "approved", "posted", "skipped", "library": return (["comments.toolbar", "comments." + tab], [])
+        default: return (["comments.toolbar"], ["comments.notes", cards ? "comments.card" : "comments.empty"])
+        }
+    }
+
+    @ViewBuilder private func section(_ id: String) -> some View {
+        switch id {
+        case "comments.toolbar":
+            topBar
+            Rule()
+        case "comments.approved":
+            ApprovedList(store: store, busy: post.running, review: { tab = "review" }) { ask(CopilotAsk.post(store.approved.count), in: post, lane: "post") }
+                .frame(maxWidth: .infinity, maxHeight: .infinity).transition(.opacity)
+        case "comments.posted":
+            PostedList(store: store, approved: { tab = "approved" })
+                .frame(maxWidth: .infinity, maxHeight: .infinity).transition(.opacity)
+        case "comments.skipped":
+            SkippedList(store: store)
+                .frame(maxWidth: .infinity, maxHeight: .infinity).transition(.opacity)
+        case "comments.library":
+            CopilotLibrary(store: store)
+                .frame(maxWidth: .infinity, maxHeight: .infinity).transition(.opacity)
+        case "comments.notes": reviewNotes
+        case "comments.card": reviewCard
+        case "comments.empty":
+            ReviewEmpty(finding: chat.running, drafts: drafts, posted: store.posted.count,
+                        run: { ask(CopilotAsk.find(drafts), in: chat, lane: "find") },
+                        watch: { hub.commentsLane = "find"; hub.open = true })
+                .padding(.top, 36)
+        default: EmptyView()
+        }
+    }
+
+    /// What a mod needs to draw each section: only values the board already holds.
+    var snapshots: [String: [String: Any]] {
+        func row(_ s: Suggestion) -> [String: Any] {
+            ["id": s.id, "author": s.post.author ?? NSNull(), "url": s.post.url ?? NSNull(),
+             "post": s.post.text.map { String($0.prefix(280)) } ?? NSNull(), "text": s.text]
+        }
+        func rows(_ list: [Suggestion], _ extra: (Suggestion) -> [String: Any] = { _ in [:] }) -> [String: Any] {
+            ["rows": list.prefix(50).map { row($0).merging(extra($0)) { $1 } }, "count": list.count]
+        }
+        let at = store.review.isEmpty ? 0 : min(reviewAt, store.review.count - 1)
+        let skipped = store.lastSkipped.flatMap { id in store.skippedList.first { $0.id == id } }
+        let iso = ISO8601DateFormatter()
+        return [
+            "comments.toolbar": ["tabs": allTabs.map { ["id": $0.id, "title": $0.title, "count": $0.count ?? NSNull(), "selected": $0.id == tab] as [String: Any] },
+                                 "tab": tab, "drafts": drafts, "daily": daily, "finding": chat.running, "posting": post.running],
+            "comments.notes": ["pending_feedback": store.pendingFeedback.count, "redrafting": store.redrafting.count,
+                               "last_skipped": skipped.map { ["id": $0.id, "author": $0.post.author ?? NSNull()] as [String: Any] } ?? NSNull()],
+            "comments.card": ["position": at + 1, "total": store.review.count,
+                              "suggestion": store.review.isEmpty ? NSNull() : row(store.review[at]).merging(["variants": store.review[at].options]) { $1 }],
+            "comments.empty": ["finding": chat.running, "drafts": drafts, "posted": store.posted.count],
+            "comments.approved": rows(store.approved) { ["edited": $0.decision?.kind == "edited"] }
+                .merging(["busy": post.running, "review": store.review.count]) { $1 },
+            "comments.posted": rows(store.posted) { s in
+                ["best": s.best == true, "posted_url": s.posted?.url ?? NSNull(), "at": s.posted?.at.map { iso.string(from: $0) } ?? NSNull()]
+            },
+            "comments.skipped": rows(store.skippedList) { s in ["skipped": s.skipped.map { iso.string(from: $0) } ?? NSNull()] },
+            "comments.library": ["tab": "library"],
+        ]
     }
 
     // MARK: Top bar
@@ -236,55 +265,60 @@ struct CommentsView: View {
 
     // MARK: Review
 
-    @ViewBuilder private var reviewPane: some View {
+    @ViewBuilder private func reviewPane(_ ids: [String]) -> some View {
         let list = store.review
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                if !store.pendingFeedback.isEmpty {
-                    HStack(spacing: 8) {
-                        Label("\(store.pendingFeedback.count) \(store.pendingFeedback.count == 1 ? "note waits" : "notes wait") in the Comments chat",
-                              systemImage: "text.bubble")
-                            .font(Theme.sans(12, .medium)).foregroundStyle(Theme.accentInk)
-                        Spacer()
-                        Button("Open chat") { hub.commentsLane = "find"; hub.open = true }
-                            .buttonStyle(BracketButtonStyle())
-                        Button("Send now") { store.sendFeedback(store.pendingFeedback) }
-                            .buttonStyle(BracketButtonStyle())
-                            .help("Takes writes a new draft for each note")
-                    }
-                }
-                if !store.redrafting.isEmpty {
-                    Label("\(store.redrafting.count) new \(store.redrafting.count == 1 ? "draft" : "drafts") on the way after your feedback",
-                          systemImage: "arrow.triangle.2.circlepath")
-                        .font(Theme.sans(12, .medium)).foregroundStyle(Theme.accentInk)
-                }
-                if let id = store.lastSkipped, let skipped = store.skippedList.first(where: { $0.id == id }) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "arrow.uturn.backward").foregroundStyle(Theme.muted)
-                        Text("Skipped \(skipped.post.author ?? "a post"). It waits in the Skipped tab.")
-                            .font(Theme.sans(12)).foregroundStyle(Theme.muted)
-                        Spacer()
-                        Button("Undo") { store.unskip(id) }.buttonStyle(BracketButtonStyle())
-                    }
-                    .transition(.opacity)
-                }
-                if !list.isEmpty {
-                    let at = min(reviewAt, list.count - 1), s = list[at]
-                    ReviewCard(store: store, hub: hub, suggestion: s, position: at + 1, total: list.count,
-                               go: { by in reviewAt = (at + by + list.count) % list.count })
-                        .id("\(s.id)#\(s.drafts.count)")
-                        .transition(.asymmetric(insertion: .opacity.combined(with: .offset(x: 24)), removal: .opacity))
-                } else {
-                    ReviewEmpty(finding: chat.running, drafts: drafts, posted: store.posted.count,
-                                run: { ask(CopilotAsk.find(drafts), in: chat, lane: "find") },
-                                watch: { hub.commentsLane = "find"; hub.open = true })
-                        .padding(.top, 36)
-                }
+                BoardSections(board: "comments", available: ids, snapshots: { snapshots }) { section($0) }
             }
             .frame(maxWidth: 720 * TextSize.shared.factor, alignment: .leading)
             .padding(.horizontal, 32).padding(.vertical, 28)
             .frame(maxWidth: .infinity)
             .animation(Theme.spring, value: list.isEmpty ? nil : list[min(reviewAt, list.count - 1)].id)
+        }
+    }
+
+    /// Notes over the card: feedback waiting, redrafts on the way, and Undo after a skip.
+    @ViewBuilder private var reviewNotes: some View {
+        if !store.pendingFeedback.isEmpty {
+            HStack(spacing: 8) {
+                Label("\(store.pendingFeedback.count) \(store.pendingFeedback.count == 1 ? "note waits" : "notes wait") in the Comments chat",
+                      systemImage: "text.bubble")
+                    .font(Theme.sans(12, .medium)).foregroundStyle(Theme.accentInk)
+                Spacer()
+                Button("Open chat") { hub.commentsLane = "find"; hub.open = true }
+                    .buttonStyle(BracketButtonStyle())
+                Button("Send now") { store.sendFeedback(store.pendingFeedback) }
+                    .buttonStyle(BracketButtonStyle())
+                    .help("Takes writes a new draft for each note")
+            }
+        }
+        if !store.redrafting.isEmpty {
+            Label("\(store.redrafting.count) new \(store.redrafting.count == 1 ? "draft" : "drafts") on the way after your feedback",
+                  systemImage: "arrow.triangle.2.circlepath")
+                .font(Theme.sans(12, .medium)).foregroundStyle(Theme.accentInk)
+        }
+        if let id = store.lastSkipped, let skipped = store.skippedList.first(where: { $0.id == id }) {
+            HStack(spacing: 8) {
+                Image(systemName: "arrow.uturn.backward").foregroundStyle(Theme.muted)
+                Text("Skipped \(skipped.post.author ?? "a post"). It waits in the Skipped tab.")
+                    .font(Theme.sans(12)).foregroundStyle(Theme.muted)
+                Spacer()
+                Button("Undo") { store.unskip(id) }.buttonStyle(BracketButtonStyle())
+            }
+            .transition(.opacity)
+        }
+    }
+
+    /// The draft to review (native: its comment box is a text editor).
+    @ViewBuilder private var reviewCard: some View {
+        let list = store.review
+        if !list.isEmpty {
+            let at = min(reviewAt, list.count - 1), s = list[at]
+            ReviewCard(store: store, hub: hub, suggestion: s, position: at + 1, total: list.count,
+                       go: { by in reviewAt = (at + by + list.count) % list.count })
+                .id("\(s.id)#\(s.drafts.count)")
+                .transition(.asymmetric(insertion: .opacity.combined(with: .offset(x: 24)), removal: .opacity))
         }
     }
 }

@@ -176,23 +176,28 @@ struct SessionsView: View {
         // As the Mac's sidebar: in work first, then scheduled, the next to go out first (2026-10-09).
         let live = items.filter { !$0.published && $0.booked.isEmpty } + items.filter { !$0.published && !$0.booked.isEmpty }.sorted { $0.next < $1.next }
         let done = items.filter(\.published)
-        Button { Brand.select(); toggle(&folded, name) } label: {
-            HStack(spacing: 6) {
-                Text(name).font(.inter(.subheadline, .semibold)).foregroundStyle(Palette.muted).lineLimit(1)
-                if shut { Text("\(items.count)").font(.inter(.footnote, .medium)).foregroundStyle(Palette.faint) }
-                Spacer()
-                // The Mac sidebar's project menu: our own panel.
-                Button { Brand.select(); withAnimation(Brand.quick) { projectMore = name } } label: {
-                    Image(systemName: "ellipsis").font(.system(size: 14, weight: .semibold)).foregroundStyle(Palette.faint)
-                        .frame(width: 36, height: 34).contentShape(Rectangle())
+        HStack(spacing: 0) {
+            Button { Brand.select(); toggle(&folded, name) } label: {
+                HStack(spacing: 6) {
+                    Text(name).font(.inter(.subheadline, .semibold)).foregroundStyle(Palette.muted).lineLimit(1)
+                    if shut { Text("\(items.count)").font(.inter(.footnote, .medium)).foregroundStyle(Palette.faint) }
+                    Spacer()
                 }
-                .buttonStyle(.press)
-                .accessibilityLabel("\(name) actions")
+                .padding(.leading, 12).frame(maxWidth: .infinity, minHeight: 34)
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, 12).frame(height: 34)
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+            .accessibilityLabel(shut ? "Open \(name)" : "Fold \(name)")
+            .accessibilityValue(shut ? "\(items.count) video\(items.count == 1 ? "" : "s")" : "")
+            // The Mac sidebar's project menu: our own panel.
+            Button { Brand.select(); withAnimation(Brand.quick) { projectMore = name } } label: {
+                Image(systemName: "ellipsis").font(.system(size: 14, weight: .semibold)).foregroundStyle(Palette.faint)
+                    .frame(width: 36, height: 34).contentShape(Rectangle())
+            }
+            .buttonStyle(.press)
+            .accessibilityLabel("\(name) actions")
         }
-        .buttonStyle(.plain)
+        .padding(.trailing, 12).frame(height: 34)
         .padding(.top, name == sections.first?.0 ? 2 : 16)
         if !shut {
             ForEach(live) { row($0) }

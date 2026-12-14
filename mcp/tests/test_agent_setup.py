@@ -6,6 +6,7 @@ import stat
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import takes_mcp as t  # noqa: E402
@@ -140,7 +141,10 @@ class AgentSetup(unittest.TestCase):
             self.assertEqual({n for n in names if t.shown_tool(n)}, t.CORE_TOOLS)
         finally:
             os.environ.pop("TAKES_TOOLS")
-        self.assertTrue(all(t.shown_tool(n) for n in names))
+        # Enumeration must not depend on optional plugins installed on this Mac (2026-11-12).
+        with patch.dict(t.TOOL_GATES, {name: lambda: True for name in t.TOOL_GATES}):
+            # Every tool is listed, except the old names a family took over (MERGES).
+            self.assertTrue(all(t.shown_tool(n) for n in names if t.MERGED_INTO.get(n, (n,))[0] == n))
         # The instructions' tool index lists only the core tools then.
         got = []
         old = t.reply
@@ -151,6 +155,7 @@ class AgentSetup(unittest.TestCase):
         finally:
             t.reply = old
             os.environ.pop("TAKES_TOOLS", None)
+        self.assertIn("Keep the original footage colour unless the user explicitly asks", got[0]["instructions"])
         index = got[0]["instructions"].split("Tools by step.")[1].split("Ideas:")[0]
         self.assertNotIn("broll", index)
         self.assertIn("check_edit", index)

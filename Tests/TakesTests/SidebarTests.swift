@@ -59,24 +59,24 @@ import Testing
     let root = URL(fileURLWithPath: "/lib")
 
     @Test func sessionAndProjectFoldersCount() {
-        #expect(Library.matters(["/lib/"], root: root))
-        #expect(Library.matters(["/lib/Inbox/"], root: root))
-        #expect(Library.matters(["/lib/Inbox/2026-10-03-x/"], root: root))
-        #expect(Library.matters(["/lib/Inbox/2026-10-03-x/variants/"], root: root))
+        #expect(Library.changedProjects([], root: root) == nil)
+        #expect(Library.changedProjects(["/lib/Inbox/", "/lib/"], root: root) == nil)
+        #expect(Library.changedProjects(["/lib/Inbox/"], root: root) == ["Inbox"])
+        #expect(Library.changedProjects(["/lib/Inbox/2026-10-03-x/"], root: root) == ["Inbox"])
+        #expect(Library.changedProjects(["/lib/Inbox/x/variants/", "/lib/Two/x/history", "/lib/Other/y/edits"], root: root) == ["Inbox", "Two"])
     }
 
     @Test func assetFoldersAndLibraryDoNot() {
-        #expect(!Library.matters(["/lib/Inbox/2026-10-03-x/edits/"], root: root))
-        #expect(!Library.matters(["/lib/Inbox/2026-10-03-x/storyboard/"], root: root))
-        #expect(!Library.matters(["/lib/_library/broll/1 Desk work/"], root: root))
-        #expect(!Library.matters(["/lib/.trash/"], root: root))
-        #expect(!Library.matters(["/elsewhere/"], root: root))
+        let ignored = ["/lib/Inbox/2026-10-03-x/edits/", "/lib/Inbox/2026-10-03-x/storyboard/",
+                       "/lib/_library/broll/1 Desk work/", "/lib/.trash/", "/elsewhere/", "/lib2/Inbox"]
+        #expect(Library.changedProjects(ignored, root: root) == [])
     }
 
     @Test func postsMatterForTheQueue() {
-        #expect(PostQueue.matters(["/lib/Inbox/2026-10-03-x/posts/"]))
-        #expect(PostQueue.matters(["/lib/Inbox/2026-10-03-x/"]))
-        #expect(!PostQueue.matters(["/lib/Inbox/2026-10-03-x/edits/"]))
-        #expect(!PostQueue.matters(["/lib/_library/comments/suggestions/"]))
+        let session = Store.dir(root.appending(path: "Inbox/2026-10-03-x"))
+        #expect(PostQueue.changedSessions([session.path + "/posts/", session.path], root: root) == [session])
+        #expect(PostQueue.changedSessions([session.path + "/edits/", "/lib/_library/comments/suggestions/", "/lib2/X/Y"], root: root) == [])
+        #expect(PostQueue.changedSessions([session.path, "/lib/Inbox"], root: root) == nil)
+        #expect(PostQueue.changedSessions(["/lib"], root: root) == nil)
     }
 }

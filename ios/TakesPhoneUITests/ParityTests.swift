@@ -41,8 +41,12 @@ final class ParityTests: XCTestCase {
         let app = XCUIApplication()
         open(app)
         shot(app, "p1-0-list")
+        let session = app.buttons.matching(identifier: "session-row").firstMatch
+        XCTAssertTrue(app.buttons["Fold Tests"].exists, "the project fold action is a separate button")
         app.buttons["Tests actions"].tap()
+        XCTAssertTrue(app.buttons["Rename…"].waitForExistence(timeout: 5), "the project actions panel opens")
         app.settle(timeout: 1)
+        XCTAssertTrue(session.exists, "opening project actions does not fold the project")
         shot(app, "p1-1-project-panel")
         app.buttons["Rename…"].tap()
         app.settle(timeout: 1)

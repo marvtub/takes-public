@@ -54,7 +54,7 @@ All files go through the `takes` MCP and land in `<session>/generated/`.
      go with references. **It refuses every realistic face picture**, as a reference and as a
      first frame ("flagged as sensitive", nothing made): pass the place still only and write
      the person in words from the plan. A face that must stay the same across shots needs
-     `higgsfield`. Other models: call `replicate_model` first.
+     `higgsfield`. Other models: call `replicate action=model` first.
    - The model speaks the line again in a voice like the file; it does not copy the file. The
      timing differs, so check the lips against the clip's own sound, not the wav.
    - Say the price first (`cost: true` on `higgsfield` is free). Make a cheap draft while you
@@ -66,7 +66,7 @@ All files go through the `takes` MCP and land in `<session>/generated/`.
    with its own short check list: use it. Wrong? Change one thing in the prompt and say what.
    After two bad tries, make the action smaller or split the shot. Do not send the same prompt
    again.
-8. **Sound.** `sfx_sounds`, then `make_sfx` or `design_sfx` for each effect, placed on its
+8. **Sound.** `make_sfx action=list`, then `make_sfx` or `make_sfx action=design` for each effect, placed on its
    frame with `render_edit` `sfx`. Add quiet room tone under a scene. A clip whose voice came
    out wrong: lay the `voiceover` wav over it in the edit.
 9. **Finish in the edit.** Fix wrong clips first. Then match exposure, white balance and

@@ -110,11 +110,14 @@ pyc_reexec()
 
 import array
 import concurrent.futures
+import contextlib
+import copy
 import glob
 import hashlib
 import json
 import math
 import platform
+import pwd
 import random
 import re
 import secrets
@@ -135,17 +138,28 @@ PROTOCOL = "2025-06-18"
 
 # ---------- library on disk ----------
 
+_ROOT_CACHE = (0.0, "")
+ROOT_TTL = 2.0
+
+
 def root():
     if os.environ.get("TAKES_ROOT"):
         return os.environ["TAKES_ROOT"]
+    global _ROOT_CACHE
+    now = time.monotonic()
+    at, val = _ROOT_CACHE
+    if val and now - at < ROOT_TTL:
+        return val
+    val = os.path.expanduser("~/Movies/Takes")
     try:
         out = subprocess.run(["defaults", "read", "de.marvinaziz.takes", "root"],
                              capture_output=True, text=True, timeout=5)
         if out.returncode == 0 and out.stdout.strip():
-            return out.stdout.strip()
+            val = out.stdout.strip()
     except Exception:
         pass
-    return os.path.expanduser("~/Movies/Takes")
+    _ROOT_CACHE = (now, val)
+    return val
 
 
 def slug(s):
@@ -249,7 +263,7 @@ def resolve_project(name):
         raise ValueError("No project '%s'. A project is a folder in the Takes library: use list_projects or "
                          "create_project." % name)
     if not os.path.isdir(path):
-        raise ValueError("No project '%s'. Use list_projects or create_project." % name)
+        raise ValueError("No project '%s'. Use list_projects or list_projects action=create." % name)
     return path
 
 
@@ -548,6 +562,13 @@ def arrange(items, folder, name, new_first):
     return fresh + known if new_first else known + fresh
 
 
+def count_sessions_in(project):
+    return sum(
+        1 for name in os.listdir(project)
+        if not name.startswith((".", "_")) and os.path.isdir(os.path.join(project, name))
+    )
+
+
 def sessions_in(project):
     out = []
     for name in os.listdir(project):
@@ -609,6 +630,11 @@ def draft_text(session, draft):
     return read_text(p) if draft == "main" else parse_fm(read_text(p))[1]
 
 
+def history_count(session):
+    d = os.path.join(session, "history")
+    return sum(1 for name in os.listdir(d) if name.endswith(".md")) if os.path.isdir(d) else 0
+
+
 def history(session):
     d = os.path.join(session, "history")
     out = []
@@ -657,7 +683,7 @@ def t_list_projects(_):
     for name in sorted(os.listdir(r), key=str.lower):
         p = os.path.join(r, name)
         if os.path.isdir(p) and not name.startswith((".", "_")):
-            projects.append({"project": name, "sessions": len(sessions_in(p))})
+            projects.append({"project": name, "sessions": count_sessions_in(p)})
     return {"library": r, "projects": arrange(projects, r, lambda x: x["project"], False)}
 
 
@@ -714,7 +740,7 @@ def t_get_session(a):
            "favorite_script": meta.get("favorite"),
            "published": meta.get("published") or False,
            "style": dict(zip(("name", "picked_by"), style_pick(os.path.dirname(s), s))),
-           "history_versions": len(history(s)), "takes": takes,
+           "history_versions": history_count(s), "takes": takes,
            "assets": assets(s, {t["file"] for t in meta.get("takes", [])}),
            "post": post_overview(s),
            "x_post": post_overview(s, "x"),
@@ -730,7 +756,7 @@ def t_get_session(a):
            **({"checks": checks} if checks else {}),
            "folders": FOLDERS,
            "warnings": misplaced(s),
-           "library": "Style for this project: get_library with project '%s'." % os.path.basename(os.path.dirname(s)),
+           "library": "Style for this project: library action=get with project '%s'." % os.path.basename(os.path.dirname(s)),
            **({"posting_plan": plan_brief()} if read_plan() else {}),
            "manifest": os.path.join(s, "SESSION.md")}
     # The rules for what comes next on this session, once per chat: no refusal later (2026-10-10).
@@ -748,7 +774,7 @@ FOLDERS = {
     "generated/": "AI videos (replicate, higgsfield) and images (make_image), as <name>-vN.<ext>. Write here only with those tools.",
     "assets/": "Files the user dropped on the Assets tab. Read them; never write here.",
     "(library)": "Reusable style (logos, icons, images, motion graphics, fonts, colours, type) goes in the "
-                 "style or project library, never in a session. See get_library.",
+                 "style or project library, never in a session. See library action=get.",
     "_work/": "Cuts of cut_take and rough_cut, as <name>-vN.mp4 with .wav, .words.json and .json. Takes "
               "keeps the newest 5 of a name. List the folder to find an earlier cut. Write here only with those tools.",
     "_edit/": "_edit/<name>/ holds an edit's sources and renders. Takes manages it. Other scratch stays outside the "
@@ -1153,11 +1179,11 @@ def t_get_library(a):
     return {"style": name, "picked_by": picked, "template": style_meta(name).get("template") if name else None,
             "styles": styles, "style_library": style, "project": proj,
             "tokens": merged_tokens(style.get("tokens"), proj.get("tokens")), "layout": LIBRARY_LAYOUT,
-            "note": ("The user picks the style per video on the Assets tab, or per project (set_style). picked_by "
+            "note": ("The user picks the style per video on the Assets tab, or per project (library action=set_style). picked_by "
                      "says which. Use the project library first, the style for anything it lacks. 'tokens' is the "
                      "merge (project wins by name). 'template' names the video-edit template for this style. Always "
                      "use an asset's latest version, and read its open comments first. After an edit, keep its "
-                     "reusable parts with save_to_library. New style: create_style.")}
+                     "reusable parts with library action=save. New style: library action=create_style.")}
 
 
 def t_set_style(a):
@@ -1217,7 +1243,7 @@ def t_save_to_library(a):
     notes[rel] = info
     write_text(os.path.join(d, "assets.json"), json.dumps(notes, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
     return {"library": lib, "file": rel, "path": nxt["path"], "version": nxt["version"],
-            "note": "The user sees it on the Styles board and can comment on it. Read its comments (get_library) "
+            "note": "The user sees it on the Styles board and can comment on it. Read its comments (library action=get) "
                     "before you use or change it; a change is a new version, never an overwrite."}
 
 
@@ -1247,7 +1273,7 @@ def t_create_style(a):
                      "Write README.md (the look in rules, and which fonts stand in for the source's), tokens.json "
                      "(colours, type) and fonts/ (free fonts only).",
                      "Build a title card, a lower third and a caption look in this style (HyperFrames); keep each "
-                     "with save_to_library library='style:%s' group=Motion." % name,
+                     "with library action=save library='style:%s' group=Motion." % name,
                      "Render preview.mp4 (6 s) and preview.png (its best frame) into %s: the sample clip %s with "
                      "the title card, a caption and the lower third on it. Every style uses the same sample, so "
                      "The user compares like with like. No sample yet: cut 6 s of the user talking from a recent "
@@ -1271,7 +1297,7 @@ LIBRARY_LAYOUT = {
                   "\"what it was made from\", \"status\": \"new\" until the user keeps it}. template names the "
                   "video-edit skill template this style goes with.",
     "preview.mp4, preview.png": "Styles only: the shared sample clip in this style. The Styles board shows them.",
-    "assets.json": "Written by save_to_library: each asset's note, the session it came from, its source folder.",
+    "assets.json": "Written by library action=save: each asset's note, the session it came from, its source folder.",
 }
 
 
@@ -1497,7 +1523,7 @@ def t_list_effects(a):
                files=[f for f in library_files(d) if f not in EFFECT_FILES],
                rule=EFFECT_RULE,
                note="Copy src/ into the edit's _edit/<name>/ and change the copy, never the effect itself. "
-                    "Use the video's style (get_library) for type and colour where the README allows.")
+                    "Use the video's style (library action=get) for type and colour where the README allows.")
     return out
 
 
@@ -1697,7 +1723,7 @@ def t_get_comments(a):
             "note": "Video and image comments: read each 'frame' PNG, it shows the moment with the area "
                     "outlined in orange; fix it as a new version (next_path). Text comments carry 'quote', "
                     "the text the user selected: in a session script (script.md, variants/<slug>.md) change it "
-                    "with update_session / update_variant; in the post (posts/linkedin.md, posts/x.md, posts/youtube.md, posts/vertical.md" + (", posts/article.md" if BLOG else "") + ") with set_post (and that platform), in a post variant (posts/variants/<slug>.md, posts/x/variants/<slug>.md) with set_post variant=<slug>; in a library "
+                    "with update_session / variants action=update; in the post (posts/linkedin.md, posts/x.md, posts/youtube.md, posts/vertical.md" + (", posts/article.md" if BLOG else "") + ") with set_post (and that platform), in a post variant (posts/variants/<slug>.md, posts/x/variants/<slug>.md) with set_post variant=<slug>; in a library "
                     "README.md or tokens.json edit the file. Storyboard comments carry 'shot' (its id) and "
                     "'shot_now': change the shot with set_storyboard (keep every id; the storyboard skill), "
                     "and the script with update_session if the lines change. Carousel comments carry 'slide' "
@@ -2397,14 +2423,23 @@ def measure(path, kind, c):
     raise ValueError("Unknown check %s." % kind)
 
 
-def media_seconds(path):
-    probe = find_tool("ffprobe")
-    out = subprocess.run([probe, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
-                         capture_output=True, text=True).stdout.strip()
+_PROBE_CACHE = {}
+PROBE_CACHE_MAX = 256
+
+
+def _probe_key(path):
     try:
-        return float(out)
-    except ValueError:
+        st = os.stat(path)
+        return (os.path.abspath(path), st.st_size, st.st_mtime_ns)
+    except OSError:
+        return None
+
+
+def media_seconds(path):
+    dur = probe_streams(path)["duration"]
+    if dur is None:
         raise ValueError("Cannot read %s." % path)
+    return dur
 
 
 def run_check(path, c):
@@ -2488,6 +2523,11 @@ def median(xs):
 
 def probe_streams(path):
     """Every stream and chapter of a file, from one ffprobe."""
+    key = _probe_key(path)
+    if key is not None:
+        hit = _PROBE_CACHE.get(key)
+        if hit is not None:
+            return copy.deepcopy(hit)  # callers may change the dict they get
     probe = find_tool("ffprobe")
     if not probe:
         raise ValueError("ffprobe is not installed. Open Takes and click Finish setup, or run brew install ffmpeg.")
@@ -2508,12 +2548,17 @@ def probe_streams(path):
         except (TypeError, ValueError):
             return None
     dur = num(d.get("format"), "duration")
-    return {"streams": streams, "chapters": d.get("chapters") or [], "video": v, "audio": a, "duration": dur,
-            "fps": frac((v or {}).get("avg_frame_rate")) or frac((v or {}).get("r_frame_rate")) or 30.0,
-            "rate": int(num(a, "sample_rate") or 0),
-            "hdr": (v or {}).get("color_transfer") in ("arib-std-b67", "smpte2084"),
-            "v_start": num(v, "start_time") or 0.0, "a_start": num(a, "start_time") or 0.0,
-            "v_dur": num(v, "duration"), "a_dur": num(a, "duration")}
+    out = {"streams": streams, "chapters": d.get("chapters") or [], "video": v, "audio": a, "duration": dur,
+           "fps": frac((v or {}).get("avg_frame_rate")) or frac((v or {}).get("r_frame_rate")) or 30.0,
+           "rate": int(num(a, "sample_rate") or 0),
+           "hdr": (v or {}).get("color_transfer") in ("arib-std-b67", "smpte2084"),
+           "v_start": num(v, "start_time") or 0.0, "a_start": num(a, "start_time") or 0.0,
+           "v_dur": num(v, "duration"), "a_dur": num(a, "duration")}
+    if key is not None and r.returncode == 0:
+        if len(_PROBE_CACHE) >= PROBE_CACHE_MAX:
+            _PROBE_CACHE.pop(next(iter(_PROBE_CACHE)), None)
+        _PROBE_CACHE[key] = copy.deepcopy(out)
+    return out
 
 
 def made_pieces(s, doc):
@@ -3562,6 +3607,61 @@ def find_region(edit, te, take, ts, edit_size, take_size):
     return clamp_region((x / k, y / k, w0 * f, h0 * f), take_size), sc
 
 
+def drift_cache_path(ctx, samples):
+    """The audio can change. Match video packets and their clock, not the MP4 name or size.
+    Only Takes' renders: don't add a probe (or a new trust assumption) to arbitrary edits."""
+    if os.path.dirname(ctx["rel"]) != RENDERS or not 0 < (ctx["probe"]["duration"] or 0) <= 900:
+        return None
+    try:
+        probe = find_tool("ffprobe")
+        if not probe:
+            return None
+        data = subprocess.check_output([probe, "-v", "error", "-select_streams", "v:0", "-show_packets",
+                                        "-show_streams", "-show_data_hash", "sha256", "-show_entries",
+                                        "packet=pts,dts,duration,flags,data_hash:stream=codec_name,profile,time_base,"
+                                        "extradata_hash,width,height,pix_fmt,color_space,color_range,color_transfer,"
+                                        "color_primaries,start_time,duration:stream_side_data", "-of", "compact", ctx["path"]],
+                                       stderr=subprocess.DEVNULL, timeout=10)
+        packets = data.count(b"packet|")
+        if not packets or b"extradata_hash=SHA256:" not in data or packets != data.count(b"|data_hash=SHA256:"):
+            return None
+        key = [1, hashlib.sha256(data).hexdigest(), media_stamp(ctx["src"]["path"]), media_stamp(need_ffmpeg()), samples]
+        return os.path.join(ctx["s"], CHECKS_CACHE, "drift-" + hashlib.sha256(json.dumps(key).encode()).hexdigest() + ".json")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def drift_pairs(cache, times, pair, same):
+    # Cache measurements only. The grade, limits and verdict still come from this version.
+    def valid(v):
+        return (isinstance(v, list) and len(v) == 4 and
+                all(type(x) in (float, int) and math.isfinite(x) for x in (v[:3] if v[3] is None else v)))
+
+    if cache and os.path.isfile(cache):
+        try:
+            with open(cache) as f:
+                rows = json.load(f)
+            if (isinstance(rows, list) and 4 <= len(rows) <= len(times)
+                    and all(isinstance(row, list) and len(row) == 2 and all(map(valid, row)) for row in rows)):
+                return rows
+        except (OSError, ValueError, OverflowError):
+            pass
+    with concurrent.futures.ThreadPoolExecutor(4) as ex:
+        measurements = list(ex.map(pair, times))
+    rows = [(x[0][:4], x[1][:4]) for x in measurements if x and ncc_bytes(x[0][4], x[1][4]) >= same]
+    if cache and len(rows) >= 4 and all(measurements) and not os.path.exists(cache):
+        tmp = cache + "." + secrets.token_hex(6) + ".tmp"
+        try:
+            os.makedirs(os.path.dirname(cache), exist_ok=True)
+            with open(tmp, "x") as f:
+                json.dump(rows, f, allow_nan=False)
+            os.replace(tmp, cache)
+        except (OSError, ValueError):
+            with contextlib.suppress(OSError):
+                os.remove(tmp)
+    return rows
+
+
 def chk_picture_drift(ctx):
     lim = BUILTIN["picture_drift"]
     need_source(ctx)
@@ -3611,8 +3711,8 @@ def chk_picture_drift(ctx):
                     frame_stats(ctx["src"]["path"], t[1], sp["hdr"] and tone, crop=region, size=size))
         except ValueError:
             return None
-    with concurrent.futures.ThreadPoolExecutor(4) as ex:
-        pairs = [x for x in ex.map(pair, times) if x and ncc_bytes(x[0][4], x[1][4]) >= lim["same"]]
+    cache = drift_cache_path(ctx, [times, region, size, hdr, tone, lim["same"]])
+    pairs = drift_pairs(cache, times, pair, lim["same"])
     if len(pairs) < 4:
         raise Skip("Too few frames match the take to compare the picture.")
     du = median([e[0] - s[0] for e, s in pairs])
@@ -4356,7 +4456,7 @@ def review_on(watch=True):
 def start_review(s, path, watch=True):
     """Starts Gemini's review of one edit when there is a key and none is cached. Returns its file, or None
     when nothing watches the edit."""
-    if not review_on(watch) or not (gemini_key() or os.environ.get("TAKES_REVIEW_CMD")):
+    if not review_on(watch) or not (gemini_ready() or os.environ.get("TAKES_REVIEW_CMD")):
         return None
     try:
         if media_seconds(path) > REVIEW_MAX_S:
@@ -4391,7 +4491,7 @@ def review_result(s, path, p, until, watch=True):
                                             "minute: the built-in checks are cached, and the review is ready then."}
     if d and d.get("state") == "failed":
         why = "Gemini's review failed: %s" % d.get("error")
-    elif gemini_key() or os.environ.get("TAKES_REVIEW_CMD"):
+    elif gemini_ready() or os.environ.get("TAKES_REVIEW_CMD"):
         why = "The edit is longer than %d s, so Gemini did not watch it." % REVIEW_MAX_S
     else:
         why = "Takes has no Gemini key, so nothing watched the edit."
@@ -4739,7 +4839,8 @@ def t_set_storyboard(a):
         # runner died is let go, or the app keeps Make the clip off for good.
         running = {o.get("id"): o["generating"] for o in old if o.get("generating") and clip_running(s, o["generating"])}
         for shot in shots:
-            if shot["id"] in running and not shot.get("video"):
+            o = olds.get(shot["id"]) or {}
+            if shot["id"] in running and (not shot.get("video") or shot.get("video") == o.get("video")):
                 shot["generating"] = running[shot["id"]]
         # The app shows hook, main, end in that order: keep the file in the same order.
         shots.sort(key=lambda x: SECTIONS.index(x["section"]))
@@ -4767,7 +4868,7 @@ def t_set_storyboard(a):
 
 
 def shot_video(s, f):
-    """A shot's clip as a path in the session. A clip from list_broll is added to the session's broll/
+    """A shot's clip as a path in the session. A clip from broll action=list is added to the session's broll/
     first (an APFS clone); a file already in the session (broll/, edits/, a take) is used as it is."""
     if not f:
         return None
@@ -5020,31 +5121,37 @@ def replicate_image(prompt, out, fmt, model):
     rep_download(url, out)
 
 
+def _update_folder_json(p, key, value):
+    """Atomically read-modify-write a per-folder metadata JSON (.models.json / .prompts.json) under flock."""
+    import fcntl
+    folder = os.path.dirname(p)
+    os.makedirs(folder, exist_ok=True)
+    with open(os.path.join(folder, ".meta.lock"), "a") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        try:
+            with open(p) as rf:
+                d = json.load(rf)
+            if not isinstance(d, dict):
+                d = {}
+        except (OSError, ValueError):
+            d = {}
+        d[key] = value
+        tmp = "%s.%d.tmp" % (p, os.getpid())
+        with open(tmp, "w") as f:
+            json.dump(d, f, indent=2)
+        os.replace(tmp, p)
+
+
 def note_model(s, rel, label):
     """Record which model made a file: <its folder>/.models.json maps file name -> model, for the app."""
     p = os.path.join(s, os.path.dirname(rel), ".models.json")
-    try:
-        d = json.load(open(p))
-    except (OSError, ValueError):
-        d = {}
-    d[os.path.basename(rel)] = label
-    os.makedirs(os.path.dirname(p), exist_ok=True)
-    with open(p + ".tmp", "w") as f:
-        json.dump(d, f, indent=2)
-    os.replace(p + ".tmp", p)
+    _update_folder_json(p, os.path.basename(rel), label)
 
 
 def note_prompt(s, rel, prompt, images, fmt):
     """Keep how make_image drew a file (<folder>/.prompts.json), so its final can redraw it the same way."""
     p = os.path.join(s, os.path.dirname(rel), ".prompts.json")
-    try:
-        d = json.load(open(p))
-    except (OSError, ValueError):
-        d = {}
-    d[os.path.basename(rel)] = {"prompt": prompt, "images": images, "format": fmt}
-    with open(p + ".tmp", "w") as f:
-        json.dump(d, f, indent=2)
-    os.replace(p + ".tmp", p)
+    _update_folder_json(p, os.path.basename(rel), {"prompt": prompt, "images": images, "format": fmt})
 
 
 def drawn_with(s, rel):
@@ -5052,6 +5159,8 @@ def drawn_with(s, rel):
         return json.load(open(os.path.join(s, os.path.dirname(rel), ".prompts.json"))).get(os.path.basename(rel)) or {}
     except (OSError, ValueError):
         return {}
+
+
 
 
 def image_format(f):
@@ -5219,18 +5328,24 @@ def t_make_image(a):
     if quality not in ("low", "medium", "high"):
         raise ValueError("quality is low, medium or high.")
     name = slug(name or " ".join(prompt.split()[:5])) or "image"
-    d = os.path.join(s, GENERATED_DIR)
-    os.makedirs(d, exist_ok=True)
-    have = versions_in(d, name)
-    rel = os.path.join(GENERATED_DIR, "%s-v%d.png" % (name, (have[-1] if have else 0) + 1))
-    if final:
-        order, size = list(FINAL_MODELS), FINAL_SIZE
-    else:
-        first = (a.get("model") or ("sunburst" if paths else "flare")).strip().lower()
-        if first not in IMAGE_MODELS:
-            raise ValueError("model is nano-banana-2.1, flare or sunburst.")
-        order, size = [first] + [m for m in ("flare", "nano-banana-2.1") if m != first], None
-    label = draw_image(prompt, os.path.join(s, rel), fmt, images=paths, quality=quality, models=order, size=size)
+    rel = next_generated(s, name, ".png", claim=True)
+    out_path = os.path.join(s, rel)
+    try:
+        if final:
+            order, size = list(FINAL_MODELS), FINAL_SIZE
+        else:
+            first = (a.get("model") or ("sunburst" if paths else "flare")).strip().lower()
+            if first not in IMAGE_MODELS:
+                raise ValueError("model is nano-banana-2.1, flare or sunburst.")
+            order, size = [first] + [m for m in ("flare", "nano-banana-2.1") if m != first], None
+        label = draw_image(prompt, out_path, fmt, images=paths, quality=quality, models=order, size=size)
+    except Exception:
+        if os.path.exists(out_path) and os.path.getsize(out_path) == 0:
+            try:
+                os.remove(out_path)
+            except OSError:
+                pass
+        raise
     note_model(s, rel, label)
     if not src:
         note_prompt(s, rel, prompt, kept, fmt)
@@ -5536,7 +5651,7 @@ def t_design_voice(a):
         if s:
             note_model(s, os.path.relpath(f, s), "ElevenLabs voice design")
         samples.append({"save": p.get("generated_voice_id"), "file": os.path.relpath(f, s) if s else f})
-    return {"samples": samples, "note": "The user listens on the Assets tab. Save the pick with design_voice "
+    return {"samples": samples, "note": "The user listens on the Assets tab. Save the pick with voices action=design "
                                         "save=<save> name=<name>."}
 
 
@@ -5573,11 +5688,20 @@ def to_wav(src, out, extra=()):
     ff("-i", src, *extra, "-vn", "-ac", "1", "-ar", "48000", "-c:a", "pcm_f32le", out)
 
 
-def next_generated(s, name, ext):
+def next_generated(s, name, ext, claim=False):
     d = os.path.join(s, GENERATED_DIR)
     os.makedirs(d, exist_ok=True)
     have = versions_in(d, name)
-    return os.path.join(GENERATED_DIR, "%s-v%d%s" % (name, (have[-1] if have else 0) + 1, ext))
+    n = (have[-1] if have else 0) + 1
+    if not claim:
+        return os.path.join(GENERATED_DIR, "%s-v%d%s" % (name, n, ext))
+    while True:
+        rel = os.path.join(GENERATED_DIR, "%s-v%d%s" % (name, n, ext))
+        try:
+            os.close(os.open(os.path.join(s, rel), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644))
+            return rel
+        except FileExistsError:
+            n += 1
 
 
 def chunks(text, size=ELEVEN_CHUNK):
@@ -5622,20 +5746,29 @@ def t_voiceover(a):
         raise ValueError("Give text, or write script.md first.")
     vid, vname = resolve_voice(a.get("voice"))
     name = slug(a.get("name") or "voiceover-" + vname) or "voiceover"
-    rel = next_generated(s, name, ".wav")
+    rel = next_generated(s, name, ".wav", claim=True)
+    out_path = os.path.join(s, rel)
     parts = chunks(text)
-    with tempfile.TemporaryDirectory() as tmp:
-        files = []
-        for i, p in enumerate(parts):
-            f = os.path.join(tmp, "%03d.mp3" % i)
-            tts(p, vid, f, a.get("model"), voice_settings(a),
-                before=parts[i - 1] if i else "", after=parts[i + 1] if i + 1 < len(parts) else "")
-            files.append(f)
-        lst = os.path.join(tmp, "list.txt")
-        with open(lst, "w") as fh:
-            fh.write("".join("file '%s'\n" % f for f in files))
-        ff("-f", "concat", "-safe", "0", "-i", lst, "-af", "loudnorm=I=-14:TP=-1.5:LRA=11", "-ac", "1",
-           "-ar", "48000", "-c:a", "pcm_f32le", os.path.join(s, rel))
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            files = []
+            for i, p in enumerate(parts):
+                f = os.path.join(tmp, "%03d.mp3" % i)
+                tts(p, vid, f, a.get("model"), voice_settings(a),
+                    before=parts[i - 1] if i else "", after=parts[i + 1] if i + 1 < len(parts) else "")
+                files.append(f)
+            lst = os.path.join(tmp, "list.txt")
+            with open(lst, "w") as fh:
+                fh.write("".join("file '%s'\n" % f for f in files))
+            ff("-f", "concat", "-safe", "0", "-i", lst, "-af", "loudnorm=I=-14:TP=-1.5:LRA=11", "-ac", "1",
+               "-ar", "48000", "-c:a", "pcm_f32le", out_path)
+    except Exception:
+        if os.path.exists(out_path) and os.path.getsize(out_path) == 0:
+            try:
+                os.remove(out_path)
+            except OSError:
+                pass
+        raise
     note_model(s, rel, "ElevenLabs · " + vname)
     return {"file": rel, "voice": vname, "seconds": media_duration(os.path.join(s, rel)), "characters": len(text),
             "note": "On the Assets tab with the voice's name. -14 LUFS, 48 kHz mono."}
@@ -5889,6 +6022,151 @@ def detach_exec(argv):
     os.execv(sys.executable, self_argv(argv))
 
 
+# ---------- detached media model calls (2026-12-13) ----------
+# Image, voiceover, SFX and music generation call external models (Gemini, OpenAI, Replicate,
+# ElevenLabs) or run earshot. Running them inside a spawn_detached worker decouples them from the
+# chat and Takes.app: if the chat stops or Takes updates mid-call, the worker keeps running under
+# launchd, writes the finished asset, and updates its job file so Assets and Jobs pick it up.
+DETACHED_MEDIA_TOOLS = ("make_image", "voiceover", "make_sfx", "make_music")
+DETACH_MEDIA = False   # set True in main() (live MCP server); direct t_* unit tests stay in-process
+MEDIA_JOB_POLL = 0.15
+
+
+def media_job_label(tool_name, args):
+    if tool_name == "make_image":
+        tag = (args.get("name") or args.get("from") or args.get("prompt") or "").strip()
+        return ("Making image: " + tag if tag else "Making image")[:60]
+    if tool_name == "voiceover":
+        tag = (args.get("name") or args.get("voice") or "").strip()
+        return ("Voiceover: " + tag if tag else "Making voiceover")[:60]
+    if tool_name == "make_sfx":
+        tag = (args.get("sound") or args.get("name") or "").strip()
+        return ("Making SFX: " + tag if tag else "Making SFX")[:60]
+    if tool_name == "make_music":
+        tag = (args.get("name") or args.get("prompt") or "").strip()
+        return ("Making music: " + tag if tag else "Making music")[:60]
+    return tool_name[:60]
+
+
+def media_job_outputs(res):
+    if not isinstance(res, dict):
+        return []
+    if isinstance(res.get("file"), str) and res["file"]:
+        return [res["file"]]
+    out = []
+    for item in res.get("files") or []:
+        if isinstance(item, dict) and isinstance(item.get("file"), str) and item["file"]:
+            out.append(item["file"])
+    return out
+
+
+def media_run(job_path):
+    """`--media-run`: run one image/voiceover/sfx/music tool detached from the chat and app."""
+    lock_file = job_path[:-5] + ".lock"
+    lock = job_lock(lock_file)
+    job = json.load(open(job_path))
+    job["pid"] = os.getpid()
+    write_job(job_path, job)
+    try:
+        tool = BY_NAME.get(job.get("tool"))
+        if not tool:
+            raise ValueError("Unknown media tool: %s" % job.get("tool"))
+        RESOLVED.clear()
+        res = tool[4](job.get("args") or {})
+        outputs = media_job_outputs(res)
+        job.pop("args", None)
+        job.update(status="done", ended=now_iso(), result=res, outputs=outputs)
+        if outputs:
+            job["file"] = outputs[0]
+        if RESOLVED:
+            job["resolved"] = dict(RESOLVED)
+        write_job(job_path, job)
+    except Exception as e:
+        job.pop("args", None)
+        job.update(status="error", error=str(e)[:500], ended=now_iso())
+        write_job(job_path, job)
+    finally:
+        job_unlock(lock, lock_file)
+
+
+def _mark_media_told(jp):
+    try:
+        os.close(os.open(jp[:-5] + ".told", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644))
+    except OSError:
+        pass
+
+
+def run_media_detached(tool_name, args, wait_s=None):
+    """Run a media generation tool in a launchd-parented worker and wait for its result.
+    If the caller dies mid-call, the worker keeps running and lands the finished asset; if the
+    caller stays alive, it marks .told (preventing a duplicate JobBoard wake) and returns the result."""
+    if tool_name == "make_music":
+        jdir = os.path.join(audio_dir(), ".jobs")
+    else:
+        if not args.get("session"):
+            return BY_NAME[tool_name][4](args)
+        s = resolve_session(args["session"])
+        jdir = hf_jobs_dir(s)
+    os.makedirs(jdir, exist_ok=True)
+    jid = "%s-%s" % (tool_name.replace("_", "-"), os.urandom(4).hex())
+    jp = os.path.join(jdir, jid + ".json")
+    lock_file = jp[:-5] + ".lock"
+    job = {
+        "id": jid,
+        "tool": tool_name,
+        "args": dict(args),
+        "label": media_job_label(tool_name, args),
+        "status": "running",
+        "started": now_iso(),
+        "from_chat": from_chat(),
+    }
+    write_job(jp, job)
+    pid = spawn_detached(["--media-run", jp])
+    if not pid:
+        job.pop("args", None)
+        job.update(status="error", error="Could not start detached media worker.", ended=now_iso())
+        write_job(jp, job)
+        raise ValueError("Could not start detached media worker.")
+    t0 = time.monotonic()
+    deadline = (t0 + float(wait_s)) if wait_s is not None else None
+    seen_lock = False
+    while True:
+        try:
+            cur = json.load(open(jp))
+        except (OSError, ValueError):
+            cur = job
+        status = cur.get("status")
+        if status == "done":
+            _mark_media_told(jp)
+            if isinstance(cur.get("resolved"), dict):
+                RESOLVED.update(cur["resolved"])
+            return cur.get("result")
+        if status in ("error", "failed"):
+            _mark_media_told(jp)
+            raise ValueError(cur.get("error") or "Media generation failed.")
+        held = lock_held(lock_file)
+        if held:
+            seen_lock = True
+        elif seen_lock or (time.monotonic() - t0) > JOB_START_GRACE:
+            try:
+                cur = json.load(open(jp))
+            except (OSError, ValueError):
+                cur = {}
+            if cur.get("status") == "done":
+                _mark_media_told(jp)
+                if isinstance(cur.get("resolved"), dict):
+                    RESOLVED.update(cur["resolved"])
+                return cur.get("result")
+            if cur.get("status") in ("error", "failed"):
+                _mark_media_told(jp)
+                raise ValueError(cur.get("error") or "Media generation failed.")
+            raise ValueError("The detached media job stopped before finishing.")
+        if deadline is not None and time.monotonic() >= deadline:
+            return {"job": jid, "status": "running", "label": job["label"],
+                    "note": "Still running in the background; check Assets or get_job id=%s." % jid}
+        time.sleep(MEDIA_JOB_POLL)
+
+
 def job_lock(path):
     """Hold path's lock for as long as this process lives. The file appears only already held: a
     temp name is locked first, then renamed. Returns the fd (job_unlock lets it go)."""
@@ -5932,9 +6210,10 @@ def job_path(s, job_id, ext=".json", generate=False):
 
 
 def write_job(path, job):
-    with open(path + ".tmp", "w") as f:
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    with open(tmp, "w") as f:
         json.dump(job, f, indent=2)
-    os.replace(path + ".tmp", path)
+    os.replace(tmp, path)
 
 
 def job_age(job, key="started"):
@@ -6664,6 +6943,8 @@ def put_clip(x, f):
     x["video"] = f
 
 
+
+
 def edit_shot(s, shot_id, fn):
     """Change one shot under a lock, so a runner and the sketch writer do not drop each other's change."""
     with storyboard_lock(s):
@@ -6809,11 +7090,13 @@ def t_higgsfield(a):
     job_id, rel = claim_clip(s, name, ".mp4" if kind == "video" else ".png")
     job = {"id": job_id, "file": rel, "kind": kind, "args": args, "shot": shot and shot["id"],
            "status": "running", "started": now_iso(), "from_chat": from_chat()}
+    mark_shot = bool(shot)
+    suffix = "; the shot plays it then" if shot else ""
     if params.get("draft") in (True, "true"):
         job["draft"] = True
     job["label"] = clip_label(hf_label(job), shot)
     path = hf_save_job(s, job)
-    if shot:
+    if mark_shot:
         def mark(x):
             x["generating"] = rel
             x.pop("clip_error", None)
@@ -6821,8 +7104,8 @@ def t_higgsfield(a):
     start_higgsfield(s, path)
     return {"file": rel, "job": job["id"], "model": None if workflow else args[2], "workflow": workflow,
             "note": "Higgsfield works in the background (a video takes 1-5 min). The file "
-                    "lands at %s and shows on the Assets tab%s. higgsfield_status shows how it went. Credits come "
-                    "from the user's Higgsfield plan." % (rel, "; the shot plays it then" if shot else "")}
+                    "lands at %s and shows on the Assets tab%s. higgsfield action=status shows how it went. Credits come "
+                    "from the user's Higgsfield plan." % (rel, suffix)}
 
 
 def hf_value(v):
@@ -6859,7 +7142,7 @@ def hf_finalise(s, a):
     name = os.path.splitext(os.path.basename(ref))[0]
     draft = next((j for j in hf_jobs(s) if j.get("id") == name), None)
     if not draft:
-        raise ValueError("No Higgsfield job %s in this session. higgsfield_status session=... lists them." % name)
+        raise ValueError("No Higgsfield job %s in this session. higgsfield action=status session=... lists them." % name)
     if not draft.get("draft") or draft.get("status") != "done" or not draft.get("hf_id"):
         raise ValueError("%s is not a finished draft (it needs draft true, status done and its Higgsfield id)." % name)
     args, skip = [], {"--draft", "--resolution", "--wait", "--wait-timeout", "--json"}
@@ -6937,6 +7220,7 @@ def higgsfield_run(s, job_path):
     import urllib.request
     lock = job_lock(job_path[:-5] + ".lock")  # held while it runs: get_job and the app read a free lock as lost
     job = json.load(open(job_path))
+    orig_file = job.get("file")
     cli = higgsfield_cli()
     try:
         if not cli:
@@ -6961,17 +7245,29 @@ def higgsfield_run(s, job_path):
         job.update(status="done", url=url, ended=now_iso(), model=hf_label(job), hf_id=hf_id(r.stdout, url))
         note_model(s, job["file"], job["model"])
         if job.get("shot"):
-            def done(x):
-                x.pop("generating", None)
-                x.pop("clip_error", None)
-                put_clip(x, job["file"])
-            edit_shot(s, job["shot"], done)
+            _handled = False
+            if not _handled:
+                def done(x):
+                    if x.get("generating") in (job["file"], orig_file):
+                        x.pop("generating", None)
+                        x.pop("clip_error", None)
+                        put_clip(x, job["file"])
+                    elif x.get("video"):
+                        v = list(x.get("variants") or [])
+                        for c in (x.get("video"), job["file"]):
+                            if c and c not in v:
+                                v.append(c)
+                        if len(v) > 1:
+                            x["variants"] = v
+                edit_shot(s, job["shot"], done)
     except Exception as e:
         job.update(status="error", error=str(e)[:300], ended=now_iso())
-        if job.get("shot"):
+        mark_fail = bool(job.get("shot"))
+        if mark_fail:
             def failed(x):
-                x.pop("generating", None)
-                x["clip_error"] = job["error"]
+                if x.get("generating") in (job["file"], orig_file):
+                    x.pop("generating", None)
+                    x["clip_error"] = job["error"]
             edit_shot(s, job["shot"], failed)
     hf_save_job(s, job)
     job_unlock(lock, job_path[:-5] + ".lock")
@@ -7587,18 +7883,20 @@ def t_replicate(a):
            "version": info["version"] if ":" in model else None, "input": inp, "files": files,
            "shot": shot and shot["id"], "status": "running", "started": now_iso(),
            "label": clip_label(rep_label(model), shot), "from_chat": from_chat()}
+    mark_shot = bool(shot)
+    suffix = "; the shot plays it then" if shot else ""
     path = hf_save_job(s, job)
-    if shot:
+    if mark_shot:
         def mark(x):
             x["generating"] = rel
             x.pop("clip_error", None)
         edit_shot(s, shot["id"], mark)
     start_replicate(s, path)
     note = ("Replicate works in the background (a video takes 1-5 min). The file lands at %s and shows on the "
-            "Assets tab%s. replicate_status shows how it went. Replicate bills the user per second of video."
-            % (rel, "; the shot plays it then" if shot else ""))
+            "Assets tab%s. replicate action=status shows how it went. Replicate bills the user per second of video."
+            % (rel, suffix))
     if dropped:
-        note += " %s takes no %s, so it was left out (replicate_model lists its inputs)." % (model, ", ".join(dropped))
+        note += " %s takes no %s, so it was left out (replicate action=model lists its inputs)." % (model, ", ".join(dropped))
     return {"file": rel, "job": job["id"], "model": model, "input": inp, "note": note}
 
 
@@ -7649,6 +7947,7 @@ def replicate_run(s, job_path, poll=5):
     import time
     lock = job_lock(job_path[:-5] + ".lock")
     job = json.load(open(job_path))
+    orig_file = job.get("file")
     try:
         inp = dict(job["input"])
         uploaded = {}
@@ -7698,17 +7997,29 @@ def replicate_run(s, job_path, poll=5):
         job.update(status="done", url=url, ended=now_iso(), seconds=secs)
         note_model(s, job["file"], rep_label(job["model"]) + " · Replicate")
         if job.get("shot"):
-            def done(x):
-                x.pop("generating", None)
-                x.pop("clip_error", None)
-                put_clip(x, job["file"])
-            edit_shot(s, job["shot"], done)
+            _handled = False
+            if not _handled:
+                def done(x):
+                    if x.get("generating") in (job["file"], orig_file):
+                        x.pop("generating", None)
+                        x.pop("clip_error", None)
+                        put_clip(x, job["file"])
+                    elif x.get("video"):
+                        v = list(x.get("variants") or [])
+                        for c in (x.get("video"), job["file"]):
+                            if c and c not in v:
+                                v.append(c)
+                        if len(v) > 1:
+                            x["variants"] = v
+                edit_shot(s, job["shot"], done)
     except Exception as e:
         job.update(status="error", error=str(e)[:300], ended=now_iso())
-        if job.get("shot"):
+        mark_fail = bool(job.get("shot"))
+        if mark_fail:
             def failed(x):
-                x.pop("generating", None)
-                x["clip_error"] = job["error"]
+                if x.get("generating") in (job["file"], orig_file):
+                    x.pop("generating", None)
+                    x["clip_error"] = job["error"]
             edit_shot(s, job["shot"], failed)
     hf_save_job(s, job)
     job_unlock(lock, job_path[:-5] + ".lock")
@@ -8052,6 +8363,11 @@ def write_post_variant(s, slug_, name, author, note, created, text, p="linkedin"
         [("name", name), ("author", author), ("note", note), ("created", created)], text))
 
 
+def post_history_count(s, p="linkedin"):
+    d = os.path.join(s, pf(p, "history"))
+    return sum(1 for name in os.listdir(d) if name.endswith(".md")) if os.path.isdir(d) else 0
+
+
 def post_history(s, p="linkedin"):
     """Newest first. The file name starts with a sortable stamp."""
     d = os.path.join(s, pf(p, "history"))
@@ -8088,7 +8404,7 @@ def post_overview(s, p="linkedin"):
     hooks = read_hooks_file(os.path.join(s, pf(p, "hooks"))).get("hooks", [])
     post.update(variants=post_variants(s, p), hooks=hooks,
                 hook_in_post=next((h["id"] for h in hooks if h["text"].strip() == first_paragraph(post["text"])), None),
-                history_versions=len(post_history(s, p)))
+                history_versions=post_history_count(s, p))
     return post
 
 
@@ -8201,7 +8517,7 @@ def t_set_post(a):
 def set_post_variant(s, a, p="linkedin"):
     v = next((x for x in post_variants(s, p) if x["variant"] == a["variant"]), None)
     if not v:
-        raise ValueError("No %s post variant '%s'. Make one with create_post_variants."
+        raise ValueError("No %s post variant '%s'. Make one with post_variants action=create."
                          % (PLATFORMS[p]["name"], a["variant"]))
     text = post_text_arg(a, p)
     text = v["text"] if text is None else text.strip("\n") + "\n"
@@ -8233,7 +8549,7 @@ def t_create_post_variants(a):
         made.append(sl)
     return {"platform": PLATFORMS[p]["name"], "created_variants": made,
             "note": "They show as tabs above the post in the app's post tab. Only the main post is scheduled: "
-                    "The user picks one with 'Use as main' (or you call use_post_variant when the user asks)."}
+                    "The user picks one with 'Use as main' (or you call post_variants action=use when the user asks)."}
 
 
 # Carousel: same format as Sources/Takes/Carousel.swift (posts/carousel.json).
@@ -8436,7 +8752,7 @@ def t_post_history(a):
     if a.get("version"):
         v = next((x for x in vs if x["version"] == a["version"]), None)
         if not v:
-            raise ValueError("No version '%s'. Call post_history without version." % a["version"])
+            raise ValueError("No version '%s'. Call history action=post without version." % a["version"])
         v["text"] = v.pop("_body")
         return v
     for v in vs:
@@ -8638,7 +8954,7 @@ def plan_brief():
     if not v:
         return None
     return {"next_gap": v["next_gap"], "buffer": v["buffer"], "ready_without_time": len(v["ready_without_time"]),
-            "note": "Details: get_plan."}
+            "note": "Details: plan action=get."}
 
 
 def t_get_plan(a):
@@ -8646,8 +8962,8 @@ def t_get_plan(a):
     if not v:
         return {"plan": None,
                 "note": "No posting days yet. Ask the user which days to post (recommend two a week, "
-                        "for example Tue and Thu, at a time the audience is online), then call set_plan."}
-    v["note"] = ("videos = the cards on the Plan board, in order (plan_video adds or moves one; the user drags "
+                        "for example Tue and Thu, at a time the audience is online), then call plan action=set."}
+    v["note"] = ("videos = the cards on the Plan board, in order (plan action=video adds or moves one; the user drags "
                  "them). A slot is filled by a ready, scheduled or posted post with a time on that day (filled_by); "
                  "a card on that day covers it as planned (planned). buffer = covered slots before the first "
                  "empty one; buffer_ready = how many of those have a post. When the user records a take or an edit is done, say in one "
@@ -8684,7 +9000,7 @@ def t_plan_video(a):
     """Puts a session's video card on a day of the Plan board, moves it, or takes it off."""
     d = read_plan_file()
     if not read_plan():
-        raise ValueError("No posting plan yet (or the Plan plugin is off). Ask the user for the days, then set_plan.")
+        raise ValueError("No posting plan yet (or the Plan plugin is off). Ask the user for the days, then plan action=set.")
     path = resolve_session(a["session"])
     if not os.path.isfile(os.path.join(path, "session.json")):
         raise ValueError("Not a session: %s" % a["session"])
@@ -8932,7 +9248,7 @@ def idea_path(idea_id):
     if idea_id.endswith(".md"):
         idea_id = idea_id[:-3]
     if not idea_id or "/" in idea_id or idea_id.startswith(".") or idea_id.lower() == "index":
-        raise ValueError("No such idea: %r. Use an id from list_ideas." % idea_id)
+        raise ValueError("No such idea: %r. Use an id from ideas action=list." % idea_id)
     return os.path.join(ideas_dir(), idea_id + ".md")
 
 
@@ -9272,7 +9588,7 @@ def t_list_ideas(a):
 def t_get_idea(a):
     p = idea_path(a.get("id"))
     if not os.path.exists(p):
-        raise ValueError("No such idea: %s. Use an id from list_ideas." % a.get("id"))
+        raise ValueError("No such idea: %s. Use an id from ideas action=list." % a.get("id"))
     out = idea_out(read_idea(p))
     prompt = idea_json(".prompts.json").get(out["id"])
     if prompt:
@@ -9283,7 +9599,7 @@ def t_get_idea(a):
 def t_update_idea(a):
     p = idea_path(a.get("id"))
     if not os.path.exists(p):
-        raise ValueError("No such idea: %s. Use an id from list_ideas." % a.get("id"))
+        raise ValueError("No such idea: %s. Use an id from ideas action=list." % a.get("id"))
     i = read_idea(p)
     if a.get("title") is not None:
         title = str(a["title"]).strip().replace("\n", " ")
@@ -9465,7 +9781,7 @@ def t_sfx_sounds(a):
         if all(w in hay for w in q):
             rows.append(sfx_row(x))
     return {"sounds": rows, "count": len(rows), "recipes": sfx_recipes(),
-            "note": "make_sfx renders one by id in about a second (dur, apex, pitch, takes). design_sfx makes new "
+            "note": "make_sfx renders one by id in about a second (dur, apex, pitch, takes). make_sfx action=design makes new "
                     "ones from a recipe and a description in a few minutes. 'a real recording, as code' sounds "
                     "read as real; 'made in code' ones can sound synthetic: pick those only when that fits.",
             "screen": SFX_SCREEN_NOTE}
@@ -9508,7 +9824,7 @@ def t_make_sfx(a):
     if sound not in known:
         close = [i for i in known if sound and (sound in i or i.split("/")[0] == sound.split("/")[0])][:8]
         raise ValueError("No sound %r. %s" % (sound, ("Close: " + ", ".join(close)) if close else
-                                              "sfx_sounds lists them (query whoosh, click, ...)."))
+                                              "make_sfx action=list lists them (query whoosh, click, ...)."))
     takes = int(a.get("takes") or 1)
     if not 1 <= takes <= 12:
         raise ValueError("takes is 1 to 12.")
@@ -9571,7 +9887,7 @@ def sfx_make_recording(s, x, a):
 
 
 def sfx_ref(s, f):
-    """A reference recording for design_sfx: a session file, a name from list_music (SFX/...), or @library/..."""
+    """A reference recording for make_sfx action=design: a session file, a name from list_music (SFX/...), or @library/..."""
     f = str(f or "").strip()
     if f.startswith(LIB_REF):
         p = lib_path(f)
@@ -9628,7 +9944,7 @@ def t_design_sfx(a):
 
 
 def sfx_finish(work, name, recipe, first):
-    """End of a design_sfx job (cwd: the session): copy the picks into generated/, best first."""
+    """End of a make_sfx action=design job (cwd: the session): copy the picks into generated/, best first."""
     s = os.getcwd()
     rep = json.load(open(os.path.join(work, "report.json")))
     picks = [os.path.join(work, os.path.basename(p["file"])) for p in rep.get("picks") or []]
@@ -9895,8 +10211,8 @@ def t_get_performance(a):
                     "once, navigate it from post to post, close it at the end unless it is the group's last tab; "
                     "never a tab per post), read "
                     "the numbers the platform shows (LinkedIn: impressions, reactions, comments, reposts; "
-                    "YouTube/TikTok/Instagram: views, likes, comments) and save them with set_post_stats. "
-                    "needs_url: find the post on the user's profile and pass url to set_post_stats. Only read; "
+                    "YouTube/TikTok/Instagram: views, likes, comments) and save them with set_post_status action=stats. "
+                    "needs_url: find the post on the user's profile and pass url to set_post_status action=stats. Only read; "
                     "never like, comment or post."}
 
 
@@ -10176,21 +10492,43 @@ def broll_dir():
     return os.path.join(root(), LIB, "broll")
 
 
-def broll_tags(path):
-    """Duration and the description tags, cached by size and date in _library/broll/.index.json."""
-    cache_file = os.path.join(broll_dir(), ".index.json")
+def _read_broll_index(cache_file):
     try:
-        cache = json.load(open(cache_file))
+        with open(cache_file) as fh:
+            data = json.load(fh)
+        return (data, True) if isinstance(data, dict) else ({}, False)
+    except FileNotFoundError:
+        return {}, True
     except (OSError, ValueError):
-        cache = {}
-    st = os.stat(path)
-    key = "%s|%d|%d" % (os.path.relpath(path, broll_dir()), st.st_size, int(st.st_mtime))
-    if key in cache:
-        return cache[key]
+        return {}, False
+
+
+def _write_broll_index(cache_file, cache):
+    d = os.path.dirname(cache_file)
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile("w", dir=d, prefix=".index.", suffix=".tmp", delete=False) as fh:
+            tmp = fh.name
+            json.dump(cache, fh)
+        os.replace(tmp, cache_file)
+    except OSError:
+        if tmp and os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
+def _probe_broll_tags(path):
     info = {}
-    for probe in ("ffprobe", "/opt/homebrew/bin/ffprobe", "/usr/local/bin/ffprobe"):
+    probe = find_tool("ffprobe")
+    probes = [probe] if probe else []
+    for p in ("ffprobe", "/opt/homebrew/bin/ffprobe", "/usr/local/bin/ffprobe"):
+        if p not in probes:
+            probes.append(p)
+    for p in probes:
         try:
-            out = subprocess.run([probe, "-v", "error", "-show_entries", "format=duration:format_tags",
+            out = subprocess.run([p, "-v", "error", "-show_entries", "format=duration:format_tags",
                                   "-of", "json", path], capture_output=True, text=True, timeout=30).stdout
             fmt = json.loads(out).get("format", {})
             tags = {k.lower(): v for k, v in fmt.get("tags", {}).items()}
@@ -10202,46 +10540,68 @@ def broll_tags(path):
             break
         except (OSError, ValueError, subprocess.TimeoutExpired):
             continue
-    cache[key] = info
-    try:
-        with open(cache_file, "w") as fh:
-            json.dump(cache, fh)
-    except OSError:
-        pass
     return info
 
 
-def broll_clips():
+def broll_tags(path, cache=None, base=None):
+    """Duration and the description tags, cached by size and date in _library/broll/.index.json."""
+    d = base or broll_dir()
+    own = cache is None
+    cache_file = os.path.join(d, ".index.json")
+    can_write = True
+    if own:
+        cache, can_write = _read_broll_index(cache_file)
+    st = os.stat(path)
+    key = "%s|%d|%d" % (os.path.relpath(path, d), st.st_size, int(st.st_mtime))
+    if key in cache:
+        return cache[key]
+    info = _probe_broll_tags(path)
+    cache[key] = info
+    if own and can_write:
+        _write_broll_index(cache_file, cache)
+    return info
+
+
+def broll_clips(folder_filter="", orientation_filter=None):
     d = broll_dir()
     out = []
     if not os.path.isdir(d):
         return out
+    cache_file = os.path.join(d, ".index.json")
+    cache, can_write = _read_broll_index(cache_file)
+    before = len(cache)
     for folder in sorted(os.listdir(d)):
         fd = os.path.join(d, folder)
         if folder.startswith(".") or not os.path.isdir(fd):
+            continue
+        clean_folder = re.sub(r"^\d+\s+", "", folder)
+        if folder_filter and folder_filter not in clean_folder.lower():
             continue
         for f in sorted(os.listdir(fd), reverse=True):
             if f.startswith(".") or not f.lower().endswith(VIDEO_EXTS):
                 continue
             stem = os.path.splitext(f)[0]
             m = re.match(r"^(\d{4}-\d{2}) (.*?)(?: \((V|H)\))?$", stem)
-            out.append(dict({"file": os.path.join(folder, f), "folder": re.sub(r"^\d+\s+", "", folder),
+            orientation = {"V": "vertical", "H": "horizontal"}.get(m.group(3)) if m else None
+            if orientation_filter and orientation != orientation_filter:
+                continue
+            full = os.path.join(fd, f)
+            out.append(dict({"file": os.path.join(folder, f), "folder": clean_folder,
                              "title": m.group(2) if m else stem, "filmed": m.group(1) if m else None,
-                             "orientation": {"V": "vertical", "H": "horizontal"}.get(m.group(3)) if m else None,
-                             "path": os.path.join(fd, f)}, **broll_tags(os.path.join(fd, f))))
+                             "orientation": orientation,
+                             "path": full}, **broll_tags(full, cache=cache, base=d)))
+    if can_write and len(cache) != before:
+        _write_broll_index(cache_file, cache)
     return out
 
 
 def t_list_broll(a):
     q, folder = (a.get("query") or "").lower(), (a.get("folder") or "").lower()
+    orientation = a.get("orientation")
     out = []
-    for c in broll_clips():
-        if folder and folder not in c["folder"].lower():
-            continue
+    for c in broll_clips(folder_filter=folder, orientation_filter=orientation):
         if q and not all(w in " ".join([c["title"], c.get("description", ""), c.get("keywords", "")]).lower()
                          for w in q.split()):
-            continue
-        if a.get("orientation") and c.get("orientation") != a["orientation"]:
             continue
         out.append(c)
     return {"library": broll_dir(), "clips": out}
@@ -10275,9 +10635,9 @@ def t_search_media(a):
         return {"error": "Say what to look for."}
     helper = embed_helper()
     if not helper:
-        return {"error": "This Takes build has no search helper. Use list_broll or get_session instead."}
+        return {"error": "This Takes build has no search helper. Use broll action=list or get_session instead."}
     if not os.path.exists(os.path.join(embed_models(), "text-q8", "model.safetensors")):
-        return {"error": "The search model is still downloading (Takes > Settings > Search). Use list_broll for now."}
+        return {"error": "The search model is still downloading (Takes > Settings > Search). Use broll action=list for now."}
     cmd = [helper, "search", "--models", embed_models(), "--root", root(), "--limit", str(int(a.get("limit") or 12))]
     if a.get("kinds"):
         cmd += ["--kind", ",".join(a["kinds"])]
@@ -10312,7 +10672,7 @@ def t_add_broll(a):
     for f in a["files"]:
         src = f if os.path.isabs(f) else os.path.join(broll_dir(), f)
         if not os.path.isfile(src) or not os.path.normpath(src).startswith(os.path.normpath(broll_dir()) + os.sep):
-            raise ValueError("No clip at _library/broll/%s. Use a file from list_broll." % f)
+            raise ValueError("No clip at _library/broll/%s. Use a file from broll action=list." % f)
         target = os.path.join(dst, os.path.basename(src))
         if not os.path.exists(target):
             # cp -c: an APFS clone, so the copy costs no space.
@@ -10452,7 +10812,7 @@ def t_get_script_version(a):
     s = resolve_session(a["session"])
     v = next((x for x in history(s) if x["version"] == a["version"]), None)
     if not v:
-        raise ValueError("No version '%s'. See script_history." % a["version"])
+        raise ValueError("No version '%s'. See history action=script." % a["version"])
     return {"version": v["version"], "draft": v["draft"], "author": v["author"], "note": v["note"],
             "created": v["created"], "script": v["_body"]}
 
@@ -10708,7 +11068,11 @@ def open_in_app(path):
     # -g: never bring Takes to the front. The user may be working in another app or another session;
     # Takes never shows it at once: it waits as a notice until he clicks it.
     url = "takes://open?path=" + urllib.parse.quote(path)
-    subprocess.run(["open", "-g", url], capture_output=True)
+    # `open` passes this environment to a Takes it starts. A test's scratch HOME must not become the
+    # app's HOME (2026-11-27: Finish setup then saw no Claude sign-in), so start it with the user's own.
+    env = {k: v for k, v in os.environ.items() if k != "TMPDIR"}
+    env["HOME"] = pwd.getpwuid(os.getuid()).pw_dir
+    subprocess.run(["open", "-g", url], capture_output=True, env=env)
 
 
 def t_open_in_app(a):
@@ -10761,7 +11125,7 @@ def save_broll(src, folder, name=None, describe=True):
     """Clones src into _library/broll/<folder>/. Without a name, the description names it."""
     folder = re.sub(r'[/:\\]+', " ", folder or "").strip()
     if not folder:
-        raise ValueError("Give a folder (from list_broll, or a new one).")
+        raise ValueError("Give a folder (from broll action=list, or a new one).")
     d = os.path.join(broll_dir(), folder)
     os.makedirs(d, exist_ok=True)
     w, h = video_size(src)
@@ -10782,7 +11146,7 @@ def t_save_broll(a):
         raise ValueError("Only videos go into the b-roll library.")
     target = save_broll(src, a["folder"], (a.get("name") or "").strip() or None)
     return {"saved": target, "note_for_you": "Gemini describes it in the background (about 20-60 s); "
-            "list_broll shows the description then."}
+            "broll action=list shows the description then."}
 
 
 def gemini_key():
@@ -10854,11 +11218,111 @@ def video_size(path):
         return None, None
 
 
+def agy_cmd():
+    """Antigravity's CLI when it is installed: it watches media on the user's Google subscription, so
+    video work runs without a paid API key. agy2 (Herdr's second Google account) before agy.
+    TAKES_AGY=off turns it off; TAKES_AGY=<command> picks one."""
+    want = os.environ.get("TAKES_AGY", "")
+    if want == "off":
+        return None
+    for name in ([want] if want else ["agy2", "agy"]):
+        p = find_tool(name) or (name if os.path.isabs(name) and os.path.exists(name) else None)
+        if p:
+            return p
+    return None
+
+
+def gemini_ready():
+    """True when video work (b-roll describe, edit review, best cut) can run: agy or a Gemini key."""
+    return bool(agy_cmd() or gemini_key())
+
+
+def json_schema(s):
+    """Gemini's schema ('OBJECT', 'STRING') as JSON Schema ('object', 'string')."""
+    if isinstance(s, dict):
+        return {k: (v.lower() if k == "type" and isinstance(v, str) else json_schema(v)) for k, v in s.items()}
+    if isinstance(s, list):
+        return [json_schema(x) for x in s]
+    return s
+
+
+def find_answer(text, required):
+    """The answer object in agy's JSON output: the first dict that has every required key."""
+    def walk(x):
+        if isinstance(x, dict):
+            if all(k in x for k in required):
+                return x
+            for v in x.values():
+                r = walk(v)
+                if r is not None:
+                    return r
+        elif isinstance(x, list):
+            for v in x:
+                r = walk(v)
+                if r is not None:
+                    return r
+        elif isinstance(x, str) and "{" in x:
+            m = re.search(r"\{.*\}", x, re.S)
+            if m:
+                try:
+                    return walk(json.loads(m.group(0)))
+                except ValueError:
+                    return None
+        return None
+    for chunk in [text] + text.splitlines()[::-1]:
+        try:
+            r = walk(json.loads(chunk))
+        except ValueError:
+            continue
+        if r is not None:
+            return r
+    return walk(text)
+
+
+def agy_call(path, mime, prompt=None, schema=None, ask="Describe this clip."):
+    """The same JSON answer as gemini_call, from Antigravity's CLI: it opens the file itself."""
+    import tempfile
+    cmd = agy_cmd()
+    if not cmd:
+        raise ValueError("Antigravity (agy) is not installed.")
+    schema = schema or DESCRIBE_SCHEMA
+    tmp = tempfile.mkdtemp(prefix="takes-agy-")
+    try:
+        ext = os.path.splitext(path)[1] or {"video/mp4": ".mp4", "image/png": ".png", "image/jpeg": ".jpg"}.get(mime, "")
+        name = "input" + ext
+        if subprocess.run(["cp", "-c", path, os.path.join(tmp, name)], capture_output=True).returncode != 0:
+            shutil.copy2(path, os.path.join(tmp, name))
+        sf = os.path.join(tmp, "schema.json")
+        with open(sf, "w") as f:
+            json.dump(json_schema(schema), f)
+        text = "%s\n\n%s\n\nOpen the file %s in this folder and look at it (watch and listen to a video); never " \
+               "guess from its name. Reply with only the JSON object for the schema." % (prompt or DESCRIBE_PROMPT, ask, name)
+        env = dict(os.environ, PATH=os.pathsep.join(["/opt/homebrew/bin", "/usr/local/bin",
+                                                     os.path.expanduser("~/.local/bin"), os.environ.get("PATH", "")]))
+        r = subprocess.run([cmd, "-p", text, "--json-schema", sf, "--output-format", "json", "--print-timeout", "600s"],
+                           cwd=tmp, capture_output=True, text=True, timeout=700, env=env)
+        got = find_answer(r.stdout or "", schema.get("required", []))
+        if got is None:
+            raise ValueError("Antigravity gave no answer: %s" % ((r.stderr or r.stdout or "").strip()[-300:]))
+        return got
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def gemini_call(path_or_bytes, mime, key, prompt=None, schema=None, ask="Describe this clip.", model=None, fps=None,
                 usage=None):
-    """Send one small video to Gemini and return its JSON answer. Inline under 18 MB, else the Files API."""
+    """Send one small video to Gemini and return its JSON answer. Inline under 18 MB, else the Files API.
+    With Antigravity installed, it answers first (on the user's Google subscription); the key is the fallback."""
     import base64
     import urllib.request
+    if agy_cmd() and isinstance(path_or_bytes, str):
+        try:
+            return agy_call(path_or_bytes, mime, prompt, schema, ask)
+        except (ValueError, OSError, subprocess.SubprocessError) as e:
+            if not key:
+                raise ValueError("Antigravity failed and there is no Gemini key: %s" % e)
+    if not key:
+        raise ValueError("No Gemini key. Add one in Takes › Settings › Gemini, or install Antigravity (agy).")
     base = "https://generativelanguage.googleapis.com"
     hdr = {"x-goog-api-key": key}
     data = open(path_or_bytes, "rb").read()
@@ -10908,8 +11372,8 @@ def describe_video(src, prompt=None, schema=None, ask="Describe this clip.", fps
             raise ValueError(r.stderr.strip() or "The description failed.")
         return json.loads(r.stdout)
     key = gemini_key()
-    if not key:
-        raise ValueError("No Gemini key. Add one in Takes › Settings › Gemini.")
+    if not key and not agy_cmd():
+        raise ValueError("No Gemini key. Add one in Takes › Settings › Gemini, or install Antigravity (agy).")
     ffmpeg = find_tool("ffmpeg")
     if not ffmpeg:
         raise ValueError("ffmpeg is not installed. Open Takes and click Finish setup, or run brew install ffmpeg.")
@@ -11100,7 +11564,7 @@ def take_cut(s, n):
         secs = (shot or {}).get("seconds") or (round(len(say.split()) / 2.6, 1) if say else 4)
         dur = media_duration(src)
         gemini_error = None
-        if gemini_key() or os.environ.get("TAKES_DESCRIBE_CMD"):
+        if gemini_ready() or os.environ.get("TAKES_DESCRIBE_CMD"):
             ask = ("The lines:\n%s\n\nAbout %s s when said well." % (say, secs)) if say else \
                   ("No lines: a b-roll shot. %s. About %s s." % ((shot or {}).get("how") or "", secs))
             try:
@@ -11812,7 +12276,11 @@ def run_ff(cmd, total, lo=0.0, hi=1.0):
             raise ValueError("ffmpeg: " + ((err.read().strip().splitlines() or ["failed"])[-1]))
 
 
-def render_cut(segs, files, clocks, voices, mp4, wav, vargs=None):
+def cut_lengths(segs, fps):
+    return [max(2, frames(g["out"] - g["in"], fps)) / float(fps) for g in segs]
+
+
+def render_cut(segs, files, clocks, voices, mp4, wav, vargs=None, sound_only=False):
     """The clip: one seeked input per segment, each trimmed to whole frames at one fps. The sound goes
     in one pass (from the same input as the picture, so the take's audio offset stays, or from the
     clean voice). The picture goes in passes of a few segments (cut_batch), joined without a new encode: a
@@ -11821,7 +12289,7 @@ def render_cut(segs, files, clocks, voices, mp4, wav, vargs=None):
     first = clocks[0]
     fps, W, H = first["fps"], first["width"], first["height"]
     layout = "mono" if all(voices) else "stereo"
-    lens = [max(2, frames(g["out"] - g["in"], fps)) / float(fps) for g in segs]
+    lens = cut_lengths(segs, fps)
     total = sum(lens)
     base = [need_ffmpeg(), "-nostdin", "-v", "error", "-y", "-progress", "pipe:1", "-nostats"]
     # Relative, like every path of the job: the session folder may get a new name while it runs.
@@ -11854,6 +12322,9 @@ def render_cut(segs, files, clocks, voices, mp4, wav, vargs=None):
         voice = os.path.join(tmp, "voice.wav")
         run_ff(base + args + ["-filter_complex", ";".join(parts), "-map", "[aout]", "-c:a", "pcm_s24le",
                               "-ar", "48000", voice], total, 0.0, 0.1)
+        if sound_only:
+            os.replace(voice, wav)
+            return total
         # Picture, a batch of segments at a time, each part in the final codec.
         names, step = [], min(cut_batch(c) for c in clocks)
         for b in range(0, len(segs), step):
@@ -12433,7 +12904,8 @@ def short_name(text):
 # zoom              agent                {}: none; {auto?, level?, follow?, spans?} zooms into the screen (see "the zoom")
 # keys              agent                false: true shows the shortcuts screen takes logged, as key badges
 # takes, voice, inputs, parent, made, by, host, commands, render_id, job, started, src, src_skipped,
-# edit, checks, length_s, rendered, mix (the loudness it reached): Takes. note, fixed, accepted: publish_edit.
+# edit, checks, length_s, rendered, picture (reuse fingerprints), mix (the loudness it reached): Takes.
+# note, fixed, accepted: publish_edit.
 # Times in over, music and sfx are seconds of the cut: a cover adds its seconds before them by itself.
 
 RECIPE_EXT = ".recipe.json"
@@ -14341,8 +14813,61 @@ def write_json(path, d):
     os.replace(path + ".tmp", path)
 
 
+def media_stamp(path):
+    st = os.stat(path)
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def media_digest(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def picture_key(s, r, files, clocks):
+    """Only a static camera composition. Run the steps first: the same command can draw new words.
+    Bump the version if the picture pipeline changes. No audio from the old mix is ever reused."""
+    if (r.get("zoom") or (r["frame"].get("crop") or {}).get("follow_face")
+            or any(g["kind"] != "camera" for g in r["cut"])):
+        return None
+    layers = []
+    for o in r.get("over") or []:
+        p = ref_abs(s, o["file"])
+        if o.get("hide_in_silence") or (media_kind(p) == "video" and pointer_events(p)):
+            return None
+        layers.append(p)
+    if r.get("cover"):
+        layers.append(ref_abs(s, r["cover"]["image"]))
+    visual = {k: v for k, v in agent_part(r).items() if k not in ("music", "sfx", "loudness")}
+    try:
+        sources = {p: media_stamp(p) for p in set(files)}
+        data = [1, visual, sources, clocks, [media_digest(p) for p in layers], picture_codec(), prores()]
+        return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+    except OSError:
+        return None
+
+
+def reuse_picture(r, key, tmp):
+    base = r.pop("reuse_picture", None)
+    parent = r.get("parent")
+    if not (key and isinstance(base, dict) and base.get("key") == key and parent
+            and os.path.dirname(parent) == "edits" and os.path.splitext(parent)[1] == ".mp4"
+            and os.path.isfile(parent) and not os.path.islink(parent)):
+        return False
+    try:
+        # Verify the private copy, not a path that can change between the check and the mux.
+        picture = os.path.join(tmp, "picture.mp4")
+        if not clone_file(parent, picture):
+            shutil.copyfile(parent, picture)
+        return media_digest(picture) == base.get("sha256")
+    except OSError:
+        return False
+
+
 def render_run(job_id):
-    """`--render-run . <job>`: the render job, in the session folder. Cut, steps, picture, sound, mux,
+    """`--render-run . <job>`: the render job, in the session folder. Plan, steps, cut, picture, sound, mux,
     check. Every intermediate goes as soon as the next stage used it."""
     global RUN_LOG
     s = "."
@@ -14355,8 +14880,7 @@ def render_run(job_id):
     shutil.rmtree(tmp, ignore_errors=True)
     os.makedirs(tmp)
     try:
-        # 1. Cut: each part on whole frames, ProRes parts, the voice of the same length.
-        say("TAKES_STAGE " + RENDER_STAGES["cut"])
+        # 1. Plan the cut on whole frames before drawing its layers.
         files, clocks, voices, cut = [], [], [], []
         for g in r["cut"]:
             try:
@@ -14376,8 +14900,7 @@ def render_run(job_id):
             mix = (r.get("voice") or {}).get("keys", {}).get(key)
             voices.append((mix, voice_offset(s, key)) if mix and os.path.exists(mix) else None)
         segs = [{"take": g["take"], "kind": g["kind"], "in": g["in"], "out": g["out"]} for g in cut]
-        length = render_cut(segs, files, clocks, voices, os.path.join(tmp, "cut.mov"), os.path.join(tmp, "voice.wav"),
-                            vargs=prores())
+        length = sum(cut_lengths(segs, clocks[0]["fps"]))
         lead = float(r["cover"]["seconds"]) if r.get("cover") else 0.0
         words = render_words(s, r, cut, lead)
         name_dir = os.path.join(EDIT_DIR, r["name"])
@@ -14399,6 +14922,11 @@ def render_run(job_id):
         for o in r.get("over") or []:
             if not os.path.isfile(ref_abs(s, o["file"])):
                 raise RenderStop("a picture layer is missing (%s)" % o["file"])
+        key = picture_key(s, r, files, clocks)
+        reused = reuse_picture(r, key, tmp)
+        say("TAKES_STAGE " + RENDER_STAGES["cut"])
+        render_cut(segs, files, clocks, voices, os.path.join(tmp, "cut.mov"), os.path.join(tmp, "voice.wav"),
+                   vargs=prores(), sound_only=reused)
         # 3. Picture, 4. sound, 5. mux.
         meas = {"length": length, "real": True,
                 "over": {o["file"]: media_seconds(ref_abs(s, o["file"])) for o in r.get("over") or []
@@ -14427,9 +14955,10 @@ def render_run(job_id):
         meas["pointer"] = render_pointer(s, r, cut, files, clocks, lead, length, meas, tmp)
         meas["zoom"], meas["cut_size"] = view, (clocks[0]["width"], clocks[0]["height"])
         plan = render_plan(s, r, tmp, out, meas)
-        say("TAKES_STAGE " + RENDER_STAGES["picture"])
-        run_ff(plan["picture"], plan["total"])
-        os.remove(os.path.join(tmp, "cut.mov"))
+        if not reused:
+            say("TAKES_STAGE " + RENDER_STAGES["picture"])
+            run_ff(plan["picture"], plan["total"])
+            os.remove(os.path.join(tmp, "cut.mov"))
         say("TAKES_STAGE " + RENDER_STAGES["sound"])
         run_ff(plan["sound"], plan["total"])
         os.remove(os.path.join(tmp, "voice.wav"))
@@ -14444,6 +14973,9 @@ def render_run(job_id):
         if mx.returncode != 0:
             raise ValueError("ffmpeg: " + ((mx.stderr or "").strip().splitlines() or ["failed"])[-1])
         os.replace(out + ".part", out)
+        if key:
+            with contextlib.suppress(OSError):  # fingerprinting is optional, the checks are not
+                r["picture"] = {"key": key, "sha256": media_digest(out)}
         shutil.rmtree(tmp, ignore_errors=True)
         # 6. Check: check_edit's checks, with this recipe's parent for the line of versions.
         say("TAKES_STAGE " + RENDER_STAGES["check"])
@@ -14711,6 +15243,9 @@ def t_render_edit(a):
     os.makedirs(renders_dir(s), exist_ok=True)
     os.makedirs(os.path.join(s, EDIT_DIR, r["name"]), exist_ok=True)
     r.update(recipe=1, parent=parent, by="render_edit", host=host_id(), started=now_iso())
+    if (a.get("recipe") is None and a.get("changes") and set(a["changes"]) <= {"music", "sfx", "loudness"}
+            and base.get("host") == r["host"] and base.get("picture")):
+        r["reuse_picture"] = base["picture"]
     label = ("New version of %s" % r["name"])[:60]
     import fcntl
     with open(os.path.join(renders_dir(s), ".%s.lock" % r["name"]), "a") as lock:
@@ -14732,8 +15267,13 @@ def t_render_edit(a):
         warns += view.pop("warnings", [])
         out.update(view, status="done", warnings=warns)
     elif status in ("starting", "running"):
-        out.update(status="running", next="get_job id=%s wait_s=50 until it is done. Then grab 3 to 5 frames of the "
-                                          "render and look at them. Then publish_edit render=%s note=..." % (rid, rid))
+        if from_chat():
+            next_text = ("Tell the user in one line what runs and end your turn: Takes sends you a note when it ends. "
+                         "Then grab 3 to 5 frames of the render and look at them. Then publish_edit render=%s note=..." % rid)
+        else:
+            next_text = ("get_job id=%s wait_s=50 until it is done. Then grab 3 to 5 frames of the "
+                         "render and look at them. Then publish_edit render=%s note=..." % (rid, rid))
+        out.update(status="running", next=next_text)
     else:
         b = t_get_job({"id": rid, "session": s})
         out.update(status=b["status"], error=b.get("error"), log_tail=b.get("log_tail"),
@@ -15679,7 +16219,7 @@ def read_suggestion(sid):
         with open(path) as f:
             return json.load(f)
     except FileNotFoundError:
-        raise ValueError("No suggestion '%s'. Use list_comment_suggestions." % sid)
+        raise ValueError("No suggestion '%s'. Use comment_suggestions action=list." % sid)
 
 
 def write_suggestion(s):
@@ -15710,6 +16250,19 @@ def norm_post_url(u):
     """The same post under tracking parameters or a trailing slash is one post."""
     u = (u or "").strip().split("?")[0].split("#")[0].rstrip("/")
     return u.lower()
+
+
+def post_age_hours(u, now=None):
+    """A post's age from the id in its URN: the top bits are its time in ms (2026-11-15: a scout read a 5-day-old
+    post as "23h" off the page). None when the URL has no real LinkedIn id."""
+    m = re.search(r"urn:li:(?:activity|share|ugcpost):(\d{15,})", (u or "").lower())
+    if not m:
+        return None
+    ms = int(m.group(1)) >> 22
+    if ms < 1420070400000:  # before 2015: not a real post id
+        return None
+    now = now or datetime.now(timezone.utc)
+    return (now.timestamp() * 1000 - ms) / 3.6e6
 
 
 def lint_comment(text, platform="comment"):
@@ -15827,7 +16380,10 @@ SCOUT_RULES = (
     "agents or running a community, a counterpoint, a pointed question or a concrete tip.")
 
 # Posts from people not on the target list: fresh, and with proof that people read the author.
-SCOUT_FRESH = "Posts under 24 hours old with at least 10 reactions only."
+SCOUT_FRESH = ("Posts under 24 hours old with at least 10 reactions only. Take the age from the post's id, not "
+               "from the page (a repost or a reshare shows a newer time): age_hours = (Date.now() - "
+               "Number(BigInt(id) >> 22n)) / 3600000, where id is the long number in its urn:li:activity, share or "
+               "ugcPost.")
 
 SEARCH_TERMS = ["Claude Code", "AI agents", "agentic workflows", "automation", "solo founder AI",
                 "building in public"]
@@ -15881,9 +16437,11 @@ def scout_briefs(skip_urls, skip_authors, targets_file):
             "days): %s." % (", ".join(skip_urls) or "none", ", ".join(skip_authors) or "none"))
     no_list = "Skip anyone on the target list at %s: the list scout reads them." % targets_file
     feed = ("You are the feed scout for the user's LinkedIn comment copilot. " + SCOUT_BROWSER + " "
-            "Open linkedin.com/feed/ (sorted by most recent if the page offers it) and scroll down, "
-            "reading as you go, until you have read about 60 posts or the posts are over 24 hours old. "
-            "Note the candidates first, then get their links. " + SCOUT_LINK + " "
+            "Open linkedin.com/feed/. If a sort control above the posts says Top, switch it to Recent "
+            "(that and the Copy link clicks below are the only clicks allowed). Scroll down, reading as you go, "
+            "until you have read about 60 posts or the posts are over 24 hours old. Get each candidate's link, "
+            "text and photo as soon as you note it, before you scroll on: what you leave for later is lost "
+            "when the feed reloads. " + SCOUT_LINK + " "
             + SCOUT_RULES + " " + SCOUT_FRESH + " " + skip + " "
             + SCOUT_OUTPUT % (NEW_TARGETS, 12))
     lst = ("You are the target-list scout for the user's LinkedIn comment copilot. " + SCOUT_BROWSER + " "
@@ -15928,14 +16486,21 @@ def scout_briefs(skip_urls, skip_authors, targets_file):
     commenters = ("You are the commenter scout for the user's LinkedIn comment copilot. " + SCOUT_BROWSER + " "
                   "Read the target list at %s. Pick 6 people from its \"Big accounts\" and \"Product "
                   "and growth\" sections, open their linkedin.com/in/<handle>/recent-activity/all/ and "
-                  "open their newest own post that is under 48 hours old. Read its top comments. Note "
+                  "open their newest own post from the last 7 days that has 20 or more comments (if one has "
+                  "none, take the next person in those sections until you have 6 posts). Read its top "
+                  "comments. Note "
                   "commenters with a founder, CEO, CTO, head of / VP, product, growth or engineering "
                   "headline whose comment shows real work (a story, numbers, a clear opinion), not "
                   "praise. For up to 8 such people, open their own "
-                  "linkedin.com/in/<handle>/recent-activity/all/ and read their newest posts. "
+                  "linkedin.com/in/<handle>/recent-activity/all/ and read their newest posts. Your "
+                  "candidates are these commenters' own posts only, never a post by someone on the target "
+                  "list: the list scout reads those. "
                   % targets_file + SCOUT_LINK + " " + SCOUT_RULES + " " + SCOUT_FRESH + " " + no_list + " " + skip + " "
                   + SCOUT_OUTPUT % (NEW_TARGETS, 10))
     return {"feed": feed, "list": lst, "search": search, "commenters": commenters}
+
+
+SKIP_DAYS = 3
 
 
 def t_get_comment_context(a):
@@ -15977,7 +16542,12 @@ def t_get_comment_context(a):
                for s in sugg if s.get("status") == "redraft"]
 
     open_notes = [c for c in read_comments(comments_dir())["comments"] if c.get("status") != "resolved"]
-    skip_urls = sorted({norm_post_url((s.get("post") or {}).get("url")) for s in sugg} - {""})
+    # Only drafts from the last 3 days: older posts are past the 24-hour rule anyway, and add_comment_suggestion
+    # refuses every repeat. The full list (160+ URLs, in 5 places) made the context too big to read (2026-11-15).
+    skip_cut = datetime.now(timezone.utc).timestamp() - SKIP_DAYS * 86400
+    skip_urls = sorted({norm_post_url((s.get("post") or {}).get("url")) for s in sugg
+                        if (parse_iso(s.get("created") or "") or datetime.now(timezone.utc)).timestamp() > skip_cut}
+                       - {""})
     out = {
         "lessons": read_text(lessons_path()),
         "lessons_file": lessons_path(),
@@ -16048,6 +16618,9 @@ def save_target_photo(author_url, photo_path):
         pass
 
 
+MAX_POST_HOURS = 36
+
+
 def t_add_comment_suggestion(a):
     need_rules("comments")
     need_learned()
@@ -16059,6 +16632,10 @@ def t_add_comment_suggestion(a):
     known = {norm_post_url((s.get("post") or {}).get("url")): s["id"] for s in all_suggestions()}
     if norm_post_url(url) in known:
         raise ValueError("Already suggested for this post (%s). Pick another post." % known[norm_post_url(url)])
+    age = post_age_hours(url)
+    if age is not None and age > MAX_POST_HOURS:
+        raise ValueError("This post is %d hours old by its id (the page may show a repost's time). Pick a post "
+                         "under 24 hours old." % age)
     variants = gate_variants(a)
     stamp = datetime.now(timezone.utc)
     sid = "%s-%s-%s" % (stamp.strftime("%Y%m%d-%H%M%S"), slug(a.get("author") or "post")[:30] or "post",
@@ -16265,7 +16842,7 @@ TOOLS = [
      "drawn in the background, about 30 s. redraw=true draws a shot again with the same sketch text. "
      "With no image key, nothing is drawn and the answer says so: ask the user for a key, or pass your own "
      "sketch as the shot's 'image'. "
-     "'video' puts a real clip on the shot instead of a sketch (a file from list_broll, or a file in the "
+     "'video' puts a real clip on the shot instead of a sketch (a file from broll action=list, or a file in the "
      "session such as edits/x.mp4 or a still such as generated/x.png); the app shows its frame and plays it on hover. "
      "'variants' puts several clips or stills on one shot (A, B, C... in that order) for the user to choose "
      "from: the shot shows as a stack; the user flips through them and picks one; 'video' is the one in the video "
@@ -16289,7 +16866,7 @@ TOOLS = [
          "say": {"type": "string"}, "do": {"type": "string"}, "sketch": {"type": "string"},
          "seconds": {"type": "number", "description": "Optional. Default: from the words in 'say'."},
          "video": {"type": "string", "description": "Optional: a clip that shows instead of the sketch. A file "
-                   "from list_broll (it is added to the session's broll/) or a path in the session."},
+                   "from broll action=list (it is added to the session's broll/) or a path in the session."},
          "variants": {"type": "array", "items": {"type": "string"},
                       "description": "Optional: every clip or still tried for this shot, in order (paths as for "
                                      "video). The user picks one on the Storyboard tab; video is the one in the video."},
@@ -16317,7 +16894,7 @@ TOOLS = [
         + ARTICLE_SITE_REPO + ", e.g. gh api repos/" + ARTICLE_SITE_REPO + "/contents/content/blog). "
         "The other platforms are plain text only: they show no markdown." if BLOG else ". Posts are plain text only: they show no markdown.")
      + " No video? The post works without one "
-     "(text only, or pass an image). For other versions use create_post_variants; for opening options "
+     "(text only, or pass an image). For other versions use post_variants action=create; for opening options "
      "set_post_hooks. With variant=<slug> it edits that variant instead of the main post.",
      {"session": SESSION, "platform": PLATFORM,
       "text": {"type": "string", "description": "The whole post, as it will appear."},
@@ -16432,9 +17009,9 @@ TOOLS = [
     ("get_plan", "The user's posting plan: the weekdays to post, the slots in the next 14 days, which are "
      "empty (next_gap), the buffer (covered slots before the first empty one) and ready posts with no time yet. "
      "Use it to tie a new take or edit to the slot it can fill, and to suggest a time when the user marks a post "
-     "ready. No plan yet: ask the user which days, then set_plan.",
+     "ready. No plan yet: ask the user which days, then plan action=set.",
      {}, [], t_get_plan),
-    ("set_plan", "Save the posting days the user picked. Overwrites the plan. Returns get_plan.",
+    ("set_plan", "Save the posting days the user picked. Overwrites the plan. Returns plan action=get.",
      {"days": {"type": "array", "items": {"type": "string"}, "description": "Weekdays: mon, tue, wed, thu, fri, sat, sun."},
       "time": {"type": "string", "description": "Usual posting time, HH:MM 24-hour. Default 09:00."},
       "platforms": {"type": "array", "items": {"type": "string", "enum": list(PLATFORMS)},
@@ -16445,7 +17022,7 @@ TOOLS = [
      "it to another day, or take it off (day empty). Use it when the user asks you to plan videos; one call per "
      "video. A card shows the session's title and thumbnail; the user drags cards to reorder them. A card covers "
      "that day's posting slot as planned; a post with a time fills it. The board grows to show the card's week. "
-     "Returns get_plan.",
+     "Returns plan action=get.",
      {"session": SESSION,
       "day": {"type": "string", "description": "YYYY-MM-DD, up to 12 weeks ahead. Empty: take the card off."},
       "before": {"type": "string", "description": "Optional: another planned session on that day; the card goes "
@@ -16616,7 +17193,7 @@ TOOLS = [
      "drawing. A person who speaks: make the line first (voiceover), pass audio=<that wav> and write 'speaks the "
      "line in @audio1' (the takes-ai-video skill has the method for footage that looks real). Change a video: video=<session file> with params {mode: video_edit} (Seedance; the takes-alter skill "
      "has the method: target frame, 480p draft, check, finalise), or "
-     "workflow=reframe with aspect_ratio for a new shape. Default model: the one the user picked on Plugins › Higgsfield (higgsfield_status default_model); other models by id (`higgsfield model list` in Bash; `higgsfield model get <id>` for params). "
+     "workflow=reframe with aspect_ratio for a new shape. Default model: the one the user picked on Plugins › Higgsfield (higgsfield action=status default_model); other models by id (`higgsfield model list` in Bash; `higgsfield model get <id>` for params). "
      "Each job costs the user's Higgsfield credits: one job per ask, never a batch nobody asked for. "
      "Not installed or not signed in: tell the user to open Plugins › Higgsfield.",
      {"session": SESSION,
@@ -16646,10 +17223,10 @@ TOOLS = [
     ("replicate", "Make or change a video on Replicate: the same models as Higgsfield (Seedance 2.5, Kling, "
      "Veo, ...) at a price per second of video, no plan. Returns at once; the job runs in the background and the "
      "file lands in <session>/generated/<name>-vN.mp4, where the Assets tab shows it. model: owner/name; leave it "
-     "out for the user's default (replicate_status lists the default models, the first is the default; pick another "
+     "out for the user's default (replicate action=status lists the default models, the first is the default; pick another "
      "of them when it fits better). Takes maps prompt, image (the FIRST FRAME), end_image, video, duration, "
      "aspect_ratio, resolution and audio to the model's own input names; anything else goes in params by the "
-     "model's names (call replicate_model first to see its inputs, defaults and allowed values). File inputs, "
+     "model's names (call replicate action=model first to see its inputs, defaults and allowed values). File inputs, "
      "in those fields or params, take a session file, a take number or 'sketch' (the shot's sketch); Takes uploads "
      "them. With shot=<id> the storyboard shot shows 'Generating' and then plays the clip (aspect ratio = the "
      "storyboard format, length = the shot's length, 4-15 s). For a shot, write a real-footage prompt from the "
@@ -16667,7 +17244,7 @@ TOOLS = [
       "aspect_ratio": {"type": "string", "description": "e.g. 16:9, 9:16, 1:1."},
       "resolution": {"type": "string", "description": "e.g. 480p (cheap drafts), 720p, 1080p."},
       "audio": {"type": "boolean", "description": "Make sound with the video, when the model can."},
-      "params": {"type": "object", "description": "More inputs by the model's own names (replicate_model lists them)."},
+      "params": {"type": "object", "description": "More inputs by the model's own names (replicate action=model lists them)."},
       "name": {"type": "string", "description": "Short file name. Default: shot-<id> or the prompt's first words."}},
      ["session"], t_replicate),
     ("replicate_model", "A Replicate model's inputs (type, default, allowed values, what each does), so a job "
@@ -16704,7 +17281,7 @@ TOOLS = [
     ("set_style", "Set the style of one video (session) or of a whole project. The user usually picks it on the "
      "app's Assets tab. Only when asked.",
      {"session": SESSION, "project": {"type": "string"},
-      "style": {"type": "string", "description": "A style name from get_library. With session, empty = use the project's."}},
+      "style": {"type": "string", "description": "A style name from library action=get. With session, empty = use the project's."}},
      ["style"], t_set_style),
     ("save_to_library", "Keep a reusable part of an edit in the style library: a title card, lower third, caption "
      "look, transition, cover layout, sound. It becomes the next version of assets/<group>/<name>, with your "
@@ -16831,9 +17408,9 @@ TOOLS = [
                 "description": "Only these kinds. Omit for all."},
       "limit": {"type": "integer", "description": "Default 12."}}, ["query"], t_search_media),
     ("add_broll", "Put b-roll clips into a session's broll/ folder (an APFS clone: no extra disk space), so "
-     "they show on its Assets tab next to the takes. Use the file from list_broll.",
+     "they show on its Assets tab next to the takes. Use the file from broll action=list.",
      {"session": SESSION, "files": {"type": "array", "items": {"type": "string"},
-                                     "description": "From list_broll, e.g. '1 Desk work/2023-11 High-Angle Typing at Desk (V).mov'."}},
+                                     "description": "From broll action=list, e.g. '1 Desk work/2023-11 High-Angle Typing at Desk (V).mov'."}},
      ["session", "files"], t_add_broll),
     ("list_music", "List the user's music and sound effects (_library/audio/Music, SFX, Made, ...): file, title, "
      "artist, genre, bpm, duration, path; songs from make_music (Made) also give their prompt. New downloads in the source folder (Epidemic Sound) are copied in "
@@ -16863,7 +17440,7 @@ TOOLS = [
       "variants": {"type": "integer", "description": "1-3 takes of the same prompt. Default 1."},
       "instrumental": {"type": "boolean", "description": "Default true. false lets the music have vocals."},
       "name": {"type": "string", "description": "Short file name. Default: the prompt's first words."},
-      "tags": {"type": "array", "items": {"type": "string"}, "description": "Tags for the new songs (see tag_sounds), e.g. ['Education']."}},
+      "tags": {"type": "array", "items": {"type": "string"}, "description": "Tags for the new songs (see list_music action=tag), e.g. ['Education']."}},
      ["prompt"], t_make_music),
     ("trash_takes", "Move takes to the macOS Trash (recoverable). Pass take numbers, or non_keepers=true "
      "to trash every take without a star.",
@@ -16901,7 +17478,7 @@ TOOLS = [
      "moves a cut point that falls inside a word to the word's edge (listed in 'moved'), and uses the take's "
      "clean voice when clean_voice is done. For what it cannot do (a J/L cut, a speed change, a cut inside a "
      "word, an effect), use your own ffmpeg on its clip and .wav, or on the take with get_session's "
-     "audio_offset_s, and tell the user what you did. set_best_cut only marks a range; cut_take makes the "
+     "audio_offset_s, and tell the user what you did. update_take action=best_cut only marks a range; cut_take makes the "
      "video. Writes _work/<name>-vN.mp4, .wav (voice only) and .words.json in the session. "
      "A short cut comes back done; a long one returns a job.",
      {"session": SESSION,
@@ -16982,20 +17559,20 @@ TOOLS = [
                "Default: the newest edit."}},
      ["session"], t_export_edit),
     ("save_broll", "Save a video of a session into the user's b-roll library (_library/broll/<folder>/, an APFS "
-     "clone), so every session can use it (list_broll, add_broll). Gemini describes it in the background and "
+     "clone), so every session can use it (broll action=list, broll action=add). Gemini describes it in the background and "
      "writes the description and keywords into the clip. Only on the user's ask.",
      {"session": SESSION,
       "file": {"type": "string", "description": "Take number, file in the session ('take-03-camera.mov', "
                "'edits/x.mp4'), or absolute path."},
-      "folder": {"type": "string", "description": "A folder from list_broll ('1 Desk work'), or a new one."},
+      "folder": {"type": "string", "description": "A folder from broll action=list ('1 Desk work'), or a new one."},
       "name": {"type": "string", "description": "A short name; without it the description names the clip."}},
      ["session", "file", "folder"], t_save_broll),
     ("add_idea", "File one of the user's ideas (a video, a feature, a business idea, anything) as its own "
      "markdown file in the Ideas list, which the user sees on the Mac and the phone. Use it whenever the user says there is "
      "an idea, in any chat, often as a voice message on a walk: one call per idea, so split a message with "
      "several. title: short, in the user's words. text: the idea as said, cleaned of filler but not "
-     "rewritten, plus anything the user asked you to add. Call list_ideas with query first when it may already "
-     "exist, and add to that one with update_idea append instead. Reply with the title(s) you filed.",
+     "rewritten, plus anything the user asked you to add. Call ideas action=list with query first when it may already "
+     "exist, and add to that one with ideas action=update append instead. Reply with the title(s) you filed.",
      {"title": {"type": "string", "description": "Short title, 3-8 words."},
       "text": {"type": "string", "description": "The idea in markdown, in the user's words."},
       "tags": {"type": "array", "items": {"type": "string"}, "description": "A few lower-case tags (video, takes, nimo...)."},
@@ -17015,11 +17592,11 @@ TOOLS = [
       "query": {"type": "string", "description": "Words to find in the title, text or tags."}},
      [], t_list_ideas),
     ("get_idea", "One idea in full: its fields and its markdown text.",
-     {"id": {"type": "string", "description": "Idea id from list_ideas."}}, ["id"], t_get_idea),
+     {"id": {"type": "string", "description": "Idea id from ideas action=list."}}, ["id"], t_get_idea),
     ("update_idea", "Change an idea: append a note (dated, under the text: use this to add to an idea), "
      "change status (new, exploring, doing, done, dropped), title or tags, link the session made from it, "
      "or replace the whole text with body (only when the user asks to rewrite it).",
-     {"id": {"type": "string", "description": "Idea id from list_ideas."},
+     {"id": {"type": "string", "description": "Idea id from ideas action=list."},
       "append": {"type": "string", "description": "A note to add at the end, dated."},
       "status": {"type": "string", "enum": ["new", "exploring", "doing", "done", "dropped"]},
       "title": {"type": "string", "description": "New title."},
@@ -17032,18 +17609,18 @@ TOOLS = [
     ("sfx_sounds", "Sound effects Takes can make (Plugins › Sound FX): real recordings (rec/, clicks and typing) and "
      "earshot's bank of 215 made in code, by id "
      "(whoosh, swish, swipe, click, tap, pop, impact, sub drop, riser, downlifter, notify, shimmer, glitch, "
-     "typing, key, bell, kalimba ...) with length, peak time, pitch and what each is, and the recipes design_sfx "
-     "can make new ones from. Call before make_sfx or design_sfx.",
+     "typing, key, bell, kalimba ...) with length, peak time, pitch and what each is, and the recipes make_sfx action=design "
+     "can make new ones from. Call before make_sfx or make_sfx action=design.",
      {"query": {"type": "string", "description": "Words that must all be in the id, kind or note, e.g. whoosh, "
                                                  "'soft click', key. Omit for all."}},
      [], t_sfx_sounds),
-    ("make_sfx", "Make a sound effect for an edit in code, in about a second: one bank sound (sfx_sounds) "
+    ("make_sfx", "Make a sound effect for an edit in code, in about a second: one bank sound (make_sfx action=list) "
      "rendered to the moment, as generated/<name>-vN.wav. dur sets its exact length, apex puts a whoosh's "
      "loudest point at that second (land it on a cut), pitch tunes a tonal one (E5, 440). takes gives "
      "several renders that differ a little (a key per keystroke). Each file says its onset, peak and the "
      "audit (clicks, clipping, cut tails). Use it in render_edit sfx.",
      {"session": SESSION,
-      "sound": {"type": "string", "description": "Id from sfx_sounds, e.g. whoosh_fast/crisp or rec/click/mouse "
+      "sound": {"type": "string", "description": "Id from make_sfx action=list, e.g. whoosh_fast/crisp or rec/click/mouse "
                                                  "(a real recording: dur cuts it, one take)."},
       "dur": {"type": "number", "description": "Length in seconds. Default the sound's own."},
       "apex": {"type": "number", "description": "Seconds from the file's start to its loudest point (whooshes, risers)."},
@@ -17053,7 +17630,7 @@ TOOLS = [
       "name": {"type": "string", "description": "File name. Default the id."}},
      ["session", "sound"], t_make_sfx),
     ("design_sfx", "Design new sound effects in code when the bank has none that fits: earshot's forge "
-     "renders hundreds of candidates of a recipe (sfx_sounds lists them), scores each against the description "
+     "renders hundreds of candidates of a recipe (make_sfx action=list lists them), scores each against the description "
      "(and against reference recordings in like), and keeps the best different ones as generated/<name>-vN.wav. "
      "A job: about a minute at budget 96. Read its report.md, then run again sharper if they are off.",
      {"session": SESSION,
@@ -17152,8 +17729,8 @@ PARAM_DOC = {
     "say": "The shot's lines, word for word from script.md.", "do": "How to film or build it, in one short line.",
     "sketch": "What the frame shows. Never text in the frame.", "redraw": "true draws the sketch again.",
     "path": "Path to the file.", "redraft_comment.id": "Suggestion id from get_comment_context.",
-    "set_comment_posted.id": "Suggestion id from list_comment_suggestions.",
-    "set_comment_stats.id": "Suggestion id from list_comment_suggestions.", "screen_path": "Path to the screen recording of the same take.",
+    "set_comment_posted.id": "Suggestion id from comment_suggestions action=list.",
+    "set_comment_stats.id": "Suggestion id from comment_suggestions action=list.", "screen_path": "Path to the screen recording of the same take.",
     "check": "{kind, target, tolerance, max, floor}.",
 }
 # Tools listed only while their check passes (an admin plugin that is off).
@@ -17186,6 +17763,148 @@ def documented(tool, schema):
     return out
 
 
+# ---------- tool families: one tool with an action ----------
+# 128 tools were too many to choose from (2026-11-12): agents searched for Takes tools about 575 times
+# in 30 days and 32 tools had no call in 90 days. Each family below is one listed tool with an action;
+# each action runs the old tool. The old names are not listed but still answer tools/call, so an old
+# chat, rule or script that names one keeps working. A tool that keeps its name (higgsfield, ...)
+# has a default action, so a call without one does what it did before.
+# (new name, lead line, default action or None, [(action, old tool[, {new param: old param}])]). A rename
+# keeps one parameter name to one type: delete takes ids where create takes variant objects.
+MERGES = [
+    ("history", "Old versions of a session's script or posts: every save is kept.", None,
+     [("script", "script_history"), ("get_script", "get_script_version"), ("restore_script", "restore_script_version"),
+      ("post", "post_history"), ("restore_post", "restore_post_version")]),
+    ("variants", "Script variants: alternatives to script.md, shown as tabs in the app.", None,
+     [("create", "create_variants"), ("update", "update_variant"), ("favorite", "set_favorite_script"),
+      ("promote", "promote_variant"), ("delete", "delete_variants", {"ids": "variants"})]),
+    ("post_variants", "Other versions of a post (any platform), shown as tabs on the post.", None,
+     [("create", "create_post_variants"), ("use", "use_post_variant"), ("delete", "delete_post_variants", {"ids": "variants"})]),
+    ("update_take", "Change one take: its name, its keeper star or its best cut.", None,
+     [("name", "rename_take"), ("keeper", "set_keeper"), ("best_cut", "set_best_cut")]),
+    ("higgsfield", "Higgsfield AI video (the user's Higgsfield plan).", "run",
+     [("run", "higgsfield"), ("status", "higgsfield_status")]),
+    ("replicate", "Replicate AI video and images (pay per clip).", "run",
+     [("run", "replicate"), ("model", "replicate_model"), ("status", "replicate_status")]),
+    ("set_post_status", "A post's state after it is written: status, published link, numbers.", "status",
+     [("status", "set_post_status"), ("published", "set_published"), ("stats", "set_post_stats")]),
+    ("plan", "The posting plan: days to post, empty slots and the video cards on the Plan board.", None,
+     [("get", "get_plan"), ("set", "set_plan"), ("video", "plan_video")]),
+    ("comment_suggestions", "LinkedIn comment suggestions after they are drafted.", None,
+     [("list", "list_comment_suggestions"), ("redraft", "redraft_comment"), ("posted", "set_comment_posted"),
+      ("stats", "set_comment_stats")]),
+    ("ideas", "The user's idea list (admin).", None,
+     [("add", "add_idea"), ("list", "list_ideas"), ("get", "get_idea"), ("update", "update_idea")]),
+    ("library", "Style and project libraries: style guide, tokens, logos, motion graphics, fonts.", None,
+     [("get", "get_library"), ("set_style", "set_style"), ("save", "save_to_library"),
+      ("create_style", "create_style"), ("copy", "copy_library")]),
+    ("voices", "ElevenLabs voices.", "list", [("list", "voices"), ("design", "design_voice", {"make_default": "set_default"})]),
+    ("voiceover", "ElevenLabs speech: new voice-over, fixed words in a take, or a changed voice.", "make",
+     [("make", "voiceover"), ("fix", "fix_words"), ("change", "change_voice")]),
+    ("broll", "The user's b-roll library.", None,
+     [("list", "list_broll"), ("add", "add_broll"), ("save", "save_broll")]),
+    ("trash", "Move takes or whole sessions to the Trash (recoverable).", None,
+     [("takes", "trash_takes"), ("sessions", "trash_sessions")]),
+    ("list_music", "The user's music and sound library.", "list", [("list", "list_music"), ("tag", "tag_sounds")]),
+    ("list_projects", "Projects in the library.", "list", [("list", "list_projects"), ("create", "create_project")]),
+]
+MERGED_INTO = {}  # old name -> (new name, action)
+
+
+def merged_schema(parts):
+    """One input schema for a family: each parameter once; one used by several actions in different
+    ways gets each action's description."""
+    props, seen = {}, {}
+    for action, old, schema in parts:
+        for k, v in schema.items():
+            seen.setdefault(k, []).append((action, v))
+    for k, uses in seen.items():
+        first = dict(uses[0][1])
+        if all(u[1] == uses[0][1] for u in uses):
+            props[k] = first
+            continue
+        out = {}
+        if len({u[1].get("type") for u in uses}) == 1 and first.get("type"):
+            out["type"] = first["type"]
+            if all(u[1].get("items") == first.get("items") for u in uses) and "items" in first:
+                out["items"] = first["items"]
+        docs = []
+        for action, v in uses:
+            d = v.get("description") or ""
+            if d and d not in [x.split(": ", 1)[-1] for x in docs]:
+                docs.append("%s: %s" % (action, d))
+        out["description"] = " ".join(docs) or None
+        props[k] = {x: y for x, y in out.items() if y}
+    return props
+
+
+def merge_family(new, lead, default, members):
+    have, renames = [], {}
+    for a, o, *ren in members:
+        if o not in BY_NAME:
+            continue
+        e, back = BY_NAME[o], (ren or [{}])[0]  # back: {new param: old param}
+        fwd = {v: k for k, v in back.items()}
+        e = (e[0], e[1], {fwd.get(k, k): v for k, v in e[2].items()}, [fwd.get(r, r) for r in e[3]], e[4])
+        have.append((a, e))
+        renames[a] = back
+    if not have:
+        return None  # a public build without these tools
+    parts = [(a, e[0], {k: v for k, v in documented(e[0], {"type": "object", "properties": BY_NAME[e[0]][2]})
+                        ["properties"].items()}) for a, e in have]
+    parts = [(a, o, {{v: k for k, v in renames[a].items()}.get(k, k): v for k, v in sch.items()}) for a, o, sch in parts]
+    props = merged_schema(parts)
+    actions = [a for a, _ in have]
+    props["action"] = {"type": "string", "enum": actions,
+                       "description": "What to do. %s" % ("Default %s." % default if default else "Required.")}
+    common = [r for r in have[0][1][3] if all(r in e[3] for _, e in have)]
+    lines = [lead + " Pick an action:"]
+    for a, e in have:
+        need = [r for r in e[3] if r not in common]
+        lines.append("- %s%s: %s%s" % (a, "" if e[0] == new else " (was %s)" % e[0], e[1],
+                                         " Needs %s." % ", ".join(need) if need else ""))
+    by_action = {a: e for a, e in have}
+
+    def run(args, by_action=by_action, default=default, new=new, renames=renames):
+        action = args.get("action") or default
+        e = by_action.get(action)
+        if not e:
+            raise ValueError("%s: action is one of %s." % (new, ", ".join(by_action)))
+        missing = [r for r in e[3] if args.get(r) in (None, "")]
+        if missing:
+            raise ValueError("%s action=%s needs %s." % (new, action, ", ".join(missing)))
+        back = renames.get(action, {})
+        return e[4]({back.get(k, k): v for k, v in args.items() if k != "action"})
+    run.__name__ = "t_" + new
+    globals()["t_" + new] = run
+    olds = [e[0] for _, e in have]
+    if all(o in READ_ONLY for o in olds):
+        READ_ONLY.add(new)
+    else:
+        READ_ONLY.discard(new)
+    if any(o in DESTRUCTIVE for o in olds):
+        DESTRUCTIVE.add(new)
+    if any(o in OPEN_WORLD for o in olds):
+        OPEN_WORLD.add(new)
+    gates = [TOOL_GATES[o] for o in olds if o in TOOL_GATES]
+    if gates:
+        TOOL_GATES[new] = gates[0]
+    for a, e in have:
+        MERGED_INTO[e[0]] = (new, a)
+    return (new, "\n".join(lines), props, common + ([] if default else ["action"]), run)
+
+
+for _fam in MERGES:
+    _tool = merge_family(*_fam)
+    if _tool:
+        _at = next((i for i, x in enumerate(TOOLS) if x[0] == _tool[0]), None)
+        if _at is None:
+            TOOLS.append(_tool)
+        else:
+            TOOLS[_at] = _tool  # same name: the family replaces the old tool, which its action still runs
+        BY_NAME[_tool[0]] = _tool
+
+
 # The tools a Takes chat uses in most turns load with the chat, not behind ToolSearch: long chats
 # called ToolSearch about 20 times for them (2026-10-10). Only in the Takes chat (TAKES_CHAT=1, set by
 # Chat.swift): a terminal Claude that has takes too keeps them deferred, so its context stays small.
@@ -17216,14 +17935,14 @@ def listed(name, desc, props, req):
 
 # Which tool for which step, at the end of the instructions: an agent finds the tool without a search.
 TOOL_INDEX = ("Tools by step. Start: get_session (takes, script, open comments, rules), list_sessions. Plan: "
-              "update_session (script), create_variants, set_hooks, set_storyboard. Make: next_path, clean_voice, "
-              "rough_cut, cut_take, render_edit, publish_edit, get_edit_recipe, list_broll, add_broll, run_job, get_job, "
+              "update_session (script), variants, set_hooks, set_storyboard. Make: next_path, clean_voice, "
+              "rough_cut, cut_take, render_edit, publish_edit, get_edit_recipe, broll, run_job, get_job, "
               "check_edit, open_in_app. Package: next_path kind=thumbnail, make_image. "
-              "Publish: set_post, set_post_hooks, create_post_variants, get_post_queue. Review: get_comments, "
+              "Publish: set_post, set_post_hooks, post_variants, get_post_queue. Review: get_comments, "
               "reply_comment. Rules: get_rules, set_rule.")
 # Ideas are private for now: the public server has no ideas tools, so its instructions skip them.
-IDEAS_NOTE = (" Ideas: when the user has an idea, in any chat, file it with add_idea (one per idea, with a "
-              "thumbnail_prompt) and say what you filed; list_ideas and update_idea for the rest.") if SOCIAL else ""
+IDEAS_NOTE = (" Ideas: when the user has an idea, in any chat, file it with ideas action=add (one per idea, with a "
+              "thumbnail_prompt) and say what you filed; ideas action=list and ideas action=update for the rest.") if SOCIAL else ""
 
 
 def reply(id_, result=None, error=None):
@@ -17269,79 +17988,51 @@ def handle(msg):
         v = (msg.get("params") or {}).get("protocolVersion") or PROTOCOL
         reply(id_, {"protocolVersion": v, "capabilities": {"tools": {}},
                     "serverInfo": {"name": "takes", "version": server_version()},
+                    # Short since 2026-11-12 (6.1k -> about 3k chars): what one tool's description
+                    # already says (b-roll, phone videos, post variants, plan) lives only there.
                     "instructions": "Takes is the user's video recorder. Library = projects > sessions > takes. "
                                     "Every tool takes a session's path or its id (get_session); an old path still "
-                                    "works after a rename. Cut takes with rough_cut (a first draft: improve it freely) "
-                                    "or cut_take by default: they fix the audio offset and frame rate. For what "
-                                    "they cannot do (a J/L cut, a speed change, a cut inside a word, an effect), use "
-                                    "your own ffmpeg on cut_take's clip and .wav, or on the take with get_session's "
-                                    "audio_offset_s, and say what you did. "
-                                    "Each session folder has script.md, session.json, SESSION.md and "
-                                    "take-NN-[name-]camera.mov / -screen.mov. Scripts: script.md is main; "
-                                    "variants/ are alternatives shown as tabs; history/ keeps every version. "
-                                    "Offer options as variants rather than overwriting the main script. "
-                                    "For several opening hooks, call set_hooks: The user picks one in the app. "
-                                    "The posts for the video (or a text-only post): set_post. platform picks the post: linkedin "
-                                    "(default), x (a post or thread), youtube (the long wide video: title + description) or "
-                                    "vertical (one 9:16 video and one caption for TikTok, Instagram Reels and YouTube Shorts; "
-                                    "title = Shorts title, on = which of the three). The app previews each as a real post. "
-                                    "For youtube and vertical, set media to the edit of the right shape (16:9 or 9:16): "
-                                    "the newest edit may be the other one. Every post tool takes platform: other versions "
-                                    "with create_post_variants, opening options with set_post_hooks, old versions with post_history. "
-                                    "Files you make: thumbnails go to <session>/thumbnails/ as <name>-vN (path from "
-                                    "next_path). Edits: build each version with render_edit (a recipe: cut list, voice, "
-                                    "picture layers, music, sfx, cover), then publish_edit saves it as "
-                                    "edits/<name>-vN.mp4 with its recipe beside it. The next version starts from that "
-                                    "recipe (render_edit base + changes), never from a script in /tmp or from memory. An edit "
-                                    "you make by hand is fine too: its path comes from next_path kind=edit. "
-                                    "A finished edit is never an input. Never overwrite a version or a take file. "
-                                    "stills/ (frames the user "
-                                    "saved) and assets/ (files the user dropped) are read only. "
-                                    "Slow work (renders, Demucs, Whisper, matting, anything over about 30 s): start it "
-                                    "with run_job, never as a background Bash job or with sleep. If it should end within "
-                                    "about 2 min, wait with get_job wait_s=50 and go on. Otherwise tell the user in one line "
-                                    "what runs. In the Takes chat, end your turn: Takes sends you a note when "
-                                    "it ends. Elsewhere no note comes: check later with get_job. "
-                                    "Videos the user AirDrops from a phone land in ~/Downloads: phone_videos finds them, "
-                                    "then import_take with move=true puts each into its session. "
-                                    "Style library: get_library with the project before designing anything; "
-                                    "it gives the style the user picked for that project and its template. Reusable "
-                                    "style (README style guide, tokens.json, logos, icons, motion graphics, fonts) "
-                                    "lives in a style or a project library, never in a session. "
-                                    "Effects (list_effects) are opt-in: use one only when the user names it or asks for one. "
-                                    "Never run `hyperframes auth login` (or `auth login --device`) and never ask the user to: "
-                                    "Takes does not use a HeyGen sign-in. Render HyperFrames locally and skip skill steps that need "
-                                    "the sign-in (cloud render, reverse, Pro templates, HeyGen voices or music); say so in one line. "
-                                    "The user leaves review comments on edits (time range + frame area), images "
-                                    "(area) and text (quoted selection), in sessions and libraries: when "
-                                    "get_session or get_library shows open_comments, call get_comments, read each "
-                                    "frame PNG, fix, and reply_comment with resolve=true. "
-                                    "You cannot hear or watch a video: check_edit is your ears and eyes. Run it on "
-                                    "every new edit and fix what it finds before you show it; get_session shows which "
-                                    "edits are unchecked. "
-                                    "The user's rules from past comments: get_session and next_path give the rules for "
-                                    "the next step the first time in a chat; get_rules gives any step. A tool that "
-                                    "writes for a step with rules this chat has not seen refuses once and shows them: "
-                                    "follow them and send the same call again. "
-                                    "A take's voice: clean_voice cleans it (the user's voice-cleanup); when get_session shows voice.file "
-                                    "under a take, use that WAV as the take's audio in edits. "
-                                    "A take recorded for a storyboard shot has best_cut in get_session. by=gemini or by=transcript is only a "
-                                    "first suggestion of the clean delivery (start, end in seconds), not the final cut: "
-                                    "check it against the take's words (get_session edit_ready) and a look at the "
-                                    "frames at both ends, then set_best_cut with the range you use, even when it "
-                                    "stays the same. "
-                                    "B-roll: list_broll gives the user's own clips with descriptions; add_broll puts one in "
-                                    "a session; save_broll saves a session's video into the library. "
-                                    "AI media: the replicate tool (pay per clip, the user's default models) or the higgsfield tool (the user's "
-                                    "Higgsfield plan) makes a clip for a storyboard shot or changes a session video; use the one "
-                                    "The user names, else replicate when replicate_status shows a token; make_image makes or changes an image (GPT Image 2.5 drafts; when the user likes one, "
-                                    "from=<draft> makes the 4K Nano Banana 2.1 final; never Higgsfield for images); results land in generated/. "
-                                    "Posting plan: get_plan has the days the user wants to post, the empty slots and the "
-                                    "video cards on the Plan board (plan_video puts a session on a day). "
-                                    "When the user records a take or an edit is done, say in one positive line which slot it "
-                                    "can fill; never nag about gaps. "
-                                    "Trashing is recoverable. "
-                                    + (TOOL_INDEX.replace("list_broll, add_broll, ", "") if core_only() else TOOL_INDEX)
+                                    "works after a rename. A session folder has script.md (main), variants/ "
+                                    "(alternatives shown as tabs: offer options as variants, not overwrites), "
+                                    "history/ and take-NN-[name-]camera.mov / -screen.mov. stills/ and assets/ are "
+                                    "read only. Never overwrite a version or a take file; a finished edit is never "
+                                    "an input. Trashing is recoverable. "
+                                    "Keep the original footage colour unless the user explicitly asks for correction or "
+                                    "grading. On first cuts, skip footage filters even in saved styles and templates. "
+                                    "Cut with rough_cut (a first draft) or cut_take: they fix the audio offset and "
+                                    "frame rate. For a J/L cut, a speed change, a cut inside a word or an effect, use "
+                                    "your own ffmpeg on cut_take's clip and .wav (or the take with audio_offset_s) and "
+                                    "say what you did. When get_session shows voice.file under a take, use that WAV "
+                                    "as its audio. A storyboard take's best_cut by gemini or transcript is only a "
+                                    "suggestion: check its words and end frames, then update_take action=best_cut "
+                                    "with the range you use, even when it stays the same. "
+                                    "Edits: render_edit builds each version from a recipe and publish_edit saves "
+                                    "edits/<name>-vN.mp4 with it. The next version starts from that recipe (render_edit "
+                                    "base + changes), never from a script in /tmp or from memory. Paths for a hand-made "
+                                    "edit or a thumbnail come from next_path. You cannot see or hear a video: run "
+                                    "check_edit on every new edit and fix what it finds before you show it. "
+                                    "Slow work (over about 30 s): run_job, never a background Bash job or sleep. If it "
+                                    "ends within about 2 min, wait with get_job wait_s=50; else tell the user in one line "
+                                    "what runs. In the Takes chat, end your turn: a note comes when it ends. Elsewhere "
+                                    "check later with get_job. "
+                                    "Rules: get_session and next_path give the user's rules for the next step the first "
+                                    "time in a chat; get_rules gives any step. A write for a step whose rules this chat "
+                                    "has not seen refuses once and shows them: follow them and send the call again. "
+                                    "Review comments: when get_session or library action=get shows open_comments, call "
+                                    "get_comments, read each frame PNG, fix, then reply_comment with resolve=true. "
+                                    "Style: library action=get with the project before designing anything; reusable "
+                                    "style lives in a style or project library, never in a session. Effects "
+                                    "(list_effects) only when the user names or asks for one. "
+                                    "Posts: set_post (platform linkedin, x, youtube or vertical); for youtube and "
+                                    "vertical set media to the edit of the right shape (16:9 or 9:16). Opening options: "
+                                    "set_hooks for the script, set_post_hooks for a post. "
+                                    "AI media: replicate (pay per clip, the default when it has a token) or higgsfield "
+                                    "(the user's plan) when the user names it; make_image for images, never Higgsfield. "
+                                    "Never run `hyperframes auth login` and never ask the user to: render HyperFrames "
+                                    "locally and skip steps that need a HeyGen sign-in; say so in one line. "
+                                    "When a take is recorded or an edit is done, say in one positive line which posting "
+                                    "day it can fill (plan action=get); never nag about gaps. "
+                                    + (TOOL_INDEX.replace("broll, ", "") if core_only() else TOOL_INDEX)
                                     + IDEAS_NOTE
                                     + (CORE_NOTE if core_only() else "")})
     elif method == "ping":
@@ -17356,7 +18047,11 @@ def handle(msg):
             return
         try:
             RESOLVED.clear()
-            out = tool[4](p.get("arguments") or {})
+            args = p.get("arguments") or {}
+            if DETACH_MEDIA and tool[0] in DETACHED_MEDIA_TOOLS:
+                out = run_media_detached(tool[0], args)
+            else:
+                out = tool[4](args)
             if RESOLVED and isinstance(out, dict):
                 ref, path = next(iter(RESOLVED.items()))
                 if "moved_from" in out:  # the tool moved it again: its own note names the new path
@@ -17365,7 +18060,7 @@ def handle(msg):
                     moved = "The session moved to %s. Use this path or the id from now on." % path
                     out = dict(out, resolved_from=ref,
                                note=moved + (" " + out["note"] if isinstance(out.get("note"), str) else ""))
-            reply(id_, {"content": [{"type": "text", "text": json.dumps(out, indent=2, ensure_ascii=False)}]})
+            reply(id_, {"content": [{"type": "text", "text": json.dumps(out, separators=(",", ":"), ensure_ascii=False)}]})
         except Exception as e:
             reply(id_, {"content": [{"type": "text", "text": "Error: %s" % e}], "isError": True})
     else:
@@ -17377,10 +18072,10 @@ def handle(msg):
 # (2026-10-10). With TAKES_TOOLS=core (Cursor's entry from --setup) the server lists only these:
 # the script, takes, storyboard, edit, long jobs, comments, posts and plan. Others still work when called.
 CORE_TOOLS = {
-    "list_projects", "list_sessions", "get_session", "create_session", "update_session", "create_variants",
-    "set_hooks", "set_storyboard", "set_keeper", "import_take", "next_path", "get_library",
+    "list_projects", "list_sessions", "get_session", "create_session", "update_session", "variants",
+    "set_hooks", "set_storyboard", "update_take", "import_take", "next_path", "library",
     "get_rules", "get_comments", "reply_comment", "clean_voice", "search_media", "make_image",
-    "set_post", "create_post_variants", "set_post_hooks", "get_post_queue", "set_post_status", "get_plan",
+    "set_post", "post_variants", "set_post_hooks", "get_post_queue", "set_post_status", "plan",
     # render_edit runs its render as a job and checks it, so run_job and check_edit made room (2026-10-11).
     "open_in_app", "get_job", "cut_take", "rough_cut", "render_edit", "publish_edit",
 }
@@ -17394,6 +18089,8 @@ def core_only():
 
 
 def shown_tool(name):
+    if MERGED_INTO.get(name, (name,))[0] != name:
+        return False  # its family lists it (MERGES)
     gate = TOOL_GATES.get(name)
     return (not core_only() or name in CORE_TOOLS) and (gate is None or gate())
 
@@ -17578,6 +18275,8 @@ def setup_agents(server, home=None, once=False, only=None):
 
 
 def main():
+    global DETACH_MEDIA
+    DETACH_MEDIA = True
     for line in sys.stdin:
         line = line.strip()
         if not line:
@@ -17620,6 +18319,8 @@ if __name__ == "__main__":
         detach_exec(sys.argv[2:])
     elif sys.argv[1:2] == ["--job-run"]:
         job_run(sys.argv[2], sys.argv[3])
+    elif sys.argv[1:2] == ["--media-run"]:
+        media_run(sys.argv[2])
     elif sys.argv[1:2] == ["--higgsfield-run"]:
         higgsfield_run(sys.argv[2], sys.argv[3])
     elif sys.argv[1:2] == ["--replicate-run"]:

@@ -110,15 +110,55 @@ struct PrompterFollowTests {
         #expect(!h.contains("free") && !h.contains("fast"))
     }
 
-    @Test func notchPanelHangsFromTheNotch() {
+    @Test func notchPanelKeepsTheMenuBarClear() {
         // A 14-inch MacBook Pro: 1512 × 982 points, the notch about 185 wide and 32 high.
         let screen = CGRect(x: 0, y: 0, width: 1512, height: 982)
         let l = NotchLayout.make(screen: screen, visibleTop: 950, notch: CGSize(width: 185, height: 32), body: 120)
-        #expect(l.frame.maxY == 982)
-        #expect(l.frame.height == 152)
+        #expect(l.frame.maxY == 950)
+        #expect(l.frame.height == 120)
         #expect(l.band == 32)
         #expect(abs(l.frame.midX - 756) <= 1)
         #expect(l.frame.width == NotchLayout.minWidth)  // 185 + 330 is less than the least width
+    }
+
+    @Test func thePanelHangsFromTheNotchByANeckOfItsWidth() {
+        let screen = CGRect(x: 0, y: 0, width: 1512, height: 982)
+        let l = NotchLayout.make(screen: screen, visibleTop: 950, notch: CGSize(width: 185, height: 32), body: 120)
+        #expect(l.neck == 32)  // from the top of the screen down to the panel
+        #expect(abs(l.neckX - l.frame.width / 2) <= 1)
+        let off = NotchLayout.make(screen: CGRect(x: -1512, y: 300, width: 1512, height: 982), visibleTop: 1250,
+                                   notch: CGSize(width: 185, height: 32), body: 120, notchCenterX: -700)
+        #expect(off.frame.minX + off.neckX == -700)
+        // No notch, or a notch of unknown width: no neck.
+        #expect(NotchLayout.make(screen: screen, visibleTop: 957, notch: nil, body: 120).neck == 0)
+        #expect(NotchLayout.make(screen: screen, visibleTop: 950, notch: CGSize(width: 0, height: 32), body: 120).neck == 0)
+        #expect(NotchLayout.floating(topLeft: CGPoint(x: 200, y: 900), width: 540, body: 120).neck == 0)
+    }
+
+    @Test func aHiddenMenuBarStillKeepsTheCameraClear() {
+        let l = NotchLayout.make(screen: CGRect(x: -1512, y: 300, width: 1512, height: 982),
+                                 visibleTop: 1282, notch: CGSize(width: 185, height: 32), body: 120)
+        #expect(l.frame.maxY == 1250)
+        #expect(l.frame.midX == -756)
+    }
+
+    @Test func theReportedCameraCenterIsUsedAndStaysOnScreen() {
+        let screen = CGRect(x: -1512, y: 300, width: 1512, height: 982)
+        let l = NotchLayout.make(screen: screen, visibleTop: 1250, notch: CGSize(width: 185, height: 32),
+                                 body: 120, notchCenterX: -700)
+        #expect(l.frame.midX == -700)
+        let edge = NotchLayout.make(screen: screen, visibleTop: 1200, notch: CGSize(width: 185, height: 32),
+                                    body: 120, width: 900, notchCenterX: -1490)
+        #expect(edge.frame.minX == screen.minX + 20)
+        #expect(edge.frame.maxY == 1200)
+        let insetOnly = NotchLayout.make(screen: screen, visibleTop: 1282, notch: CGSize(width: 0, height: 32), body: 120)
+        #expect(insetOnly.frame.maxY == 1250)
+    }
+
+    @Test func aHiddenMenuBarOnAnExternalDisplayCanStillBeRevealed() {
+        let screen = CGRect(x: 1728, y: -323, width: 3440, height: 1440)
+        let l = NotchLayout.make(screen: screen, visibleTop: screen.maxY, notch: nil, body: 120)
+        #expect(l.frame.maxY == screen.maxY - 24)
     }
 
     @Test func noNotchMeansUnderTheMenuBar() {
@@ -176,8 +216,32 @@ struct PrompterFollowTests {
         #expect(alpha("first").map { $0 > 0.5 && $0 < 0.7 } == true)
     }
 
-    @Test func notchIntroNamesTakesNotClaude() {
-        #expect(NotchView.intro.allSatisfy { !$0.title.contains("Claude") && !$0.text.contains("Claude") })
+    @Test func browsingKeepsTheScriptBrightWithoutLosingTheReadingPlace() throws {
+        let text = "One two three four five."
+        let voice = VoiceFollow()
+        voice.source = { text }
+        let view = Prompter(text: .constant(text), contentKey: "t", fontSize: 21, scrolling: false,
+                            speed: 40, editable: true, resetToken: 0, voice: voice)
+        let coordinator = view.makeCoordinator()
+        let tv = NSTextView(frame: NSRect(x: 0, y: 0, width: 400, height: 160))
+        tv.string = text
+        let layout = try #require(tv.layoutManager)
+        func opacity(of word: String = "One") -> CGFloat {
+            coordinator.follow(tv)
+            let index = (text as NSString).range(of: word).location
+            let ink = layout.temporaryAttribute(.foregroundColor, atCharacterIndex: index, effectiveRange: nil) as? NSColor
+            return ink?.alphaComponent ?? 1
+        }
+        voice.jump(to: 3) // The same bookmark a hand scroll sets.
+        #expect(opacity() == 1)
+        coordinator.parent.scrolling = true
+        #expect(opacity() < 1)
+        #expect(opacity(of: "four") == 1)
+        coordinator.parent.scrolling = false
+        #expect(opacity() == 1)
+        #expect(voice.next == 3)
+        coordinator.parent.editable = false // Recording, with scrolling paused.
+        #expect(opacity() < 1)
     }
 
     @Test func backToTopResetsThePlace() {
@@ -282,8 +346,7 @@ struct PrompterShots {
     @Test func notch() throws {
         guard ProcessInfo.processInfo.environment["TAKES_SNAPSHOT"] != nil else { return }
         fonts()
-        for (name, lines, intro) in [("notch-3", 3, 3), ("notch-5", 5, 3), ("notch-8", 8, 3), ("notch-intro-1", 5, 0), ("notch-intro-2", 5, 1), ("notch-intro-3", 5, 2)] {
-            UserDefaults.standard.set(intro, forKey: NotchView.introKey)
+        for (name, lines) in [("notch-3", 3), ("notch-5", 5), ("notch-8", 8)] {
             let body = NotchPanel.body(lines: lines)
             let l = NotchLayout.make(screen: CGRect(x: 0, y: 0, width: 1512, height: 982), visibleTop: 950,
                                      notch: CGSize(width: 185, height: 32), body: body)
@@ -291,53 +354,86 @@ struct PrompterShots {
             // A grey "desktop" behind it, to see the shape.
             let v = ZStack(alignment: .top) {
                 Color(white: 0.55)
-                NotchView(layout: l, close: {}, lit: name == "notch-intro-1" ? 1 : 0).environment(app(said: 9))
+                NotchView(layout: l, close: {}, lit: 0).environment(app(said: 9))
             }
             let w = NotchView.window(for: l, floating: false)
             try shoot(v, CGSize(width: w.width + 40, height: w.height + 20), name)
         }
         UserDefaults.standard.removeObject(forKey: "notchLines")
-        UserDefaults.standard.removeObject(forKey: NotchView.introKey)
     }
 
     /// The 2026-10-29 look: mono and Inter, narrow and wide, off the notch, with the voice light.
-    /// ImageRenderer, so the light's blur draws.
+    /// AppKit draws the actual text view; ImageRenderer cannot render NSViewRepresentable.
     @Test func notchLooks() throws {
-        guard let dir = ProcessInfo.processInfo.environment["TAKES_SNAPSHOT"] else { return }
+        guard ProcessInfo.processInfo.environment["TAKES_SNAPSHOT"] != nil else { return }
         fonts()
         let d = UserDefaults.standard
-        defer { [NotchView.introKey, NotchPanel.monoKey, "notchLines"].forEach { d.removeObject(forKey: $0) }; NotchVoiceLight.testLevel = nil }
-        d.set(NotchView.intro.count, forKey: NotchView.introKey)
+        defer { [NotchPanel.monoKey, "notchLines"].forEach { d.removeObject(forKey: $0) }; NotchVoiceLight.testLevel = nil }
         d.set(3, forKey: "notchLines")
         let screen = CGRect(x: 0, y: 0, width: 1512, height: 982)
         for (name, mono, width, floating, light) in [("look-mono", true, nil, false, 0.9), ("look-inter", false, nil, false, 0.9),
                                                      ("look-narrow", true, 420.0, false, 0.5), ("look-quiet", true, nil, false, 0.1),
-                                                     ("look-floating", true, nil, true, 0.8), ("look-with-pill", true, nil, false, 0.5)] as [(String, Bool, CGFloat?, Bool, Double)] {
+                                                     ("look-floating", true, nil, true, 0.8), ("look-with-pill", true, nil, false, 0.5),
+                                                     ("look-recording", true, nil, false, 0.9), ("look-reduced-motion", true, nil, false, 0.9),
+                                                     ("look-light-desktop", true, nil, false, 0.9), ("look-no-notch", true, nil, false, 0.9)] as [(String, Bool, CGFloat?, Bool, Double)] {
             d.set(mono, forKey: NotchPanel.monoKey)
             NotchVoiceLight.testLevel = light
             let body = NotchPanel.body(lines: 3)
-            let l = floating ? NotchLayout.floating(topLeft: CGPoint(x: 200, y: 900), width: 540, body: body + NotchView.strip)
-                             : NotchLayout.make(screen: screen, visibleTop: 950, notch: CGSize(width: 185, height: 32), body: body, width: width)
+            let notched = name != "look-no-notch"
+            let l = floating ? NotchLayout.floating(topLeft: CGPoint(x: 200, y: 900), width: 540, body: body)
+                             : NotchLayout.make(screen: screen, visibleTop: 950, notch: notched ? CGSize(width: 185, height: 32) : nil,
+                                                body: body, width: width)
             let w = NotchView.window(for: l, floating: floating)
             let model = app(said: 14)
             // The screen pill is up: the notch keeps only the words until you point at it.
             model.screenPillOpen = name == "look-with-pill"
+            if name == "look-recording" { model.phase = .recording(Date(timeIntervalSinceNow: -74)) }
+            let menu: CGFloat = floating ? 0 : 32
             let v = ZStack(alignment: .top) {
-                LinearGradient(colors: [Color(red: 0.06, green: 0.16, blue: 0.34), Color(red: 0.17, green: 0.37, blue: 0.77)],
-                               startPoint: .top, endPoint: .bottom)
-                NotchView(layout: l, floating: floating, close: {}).environment(model)
+                if name == "look-light-desktop" { Color(white: 0.94) }
+                else {
+                    LinearGradient(colors: [Color(red: 0.06, green: 0.16, blue: 0.34), Color(red: 0.17, green: 0.37, blue: 0.77)],
+                                   startPoint: .top, endPoint: .bottom)
+                }
+                NotchView(layout: l, floating: floating, reduceMotionOverride: name == "look-reduced-motion", close: {})
+                    .environment(model).padding(.top, menu - (floating ? 0 : l.neck))
                 if !floating {
-                    UnevenRoundedRectangle(cornerRadii: .init(bottomLeading: 8, bottomTrailing: 8)).fill(.black).frame(width: 185, height: 32)
+                    HStack {
+                        Text("Takes    File    Edit")
+                        Spacer()
+                        Text("Wi-Fi    10:49")
+                    }
+                    .font(.system(size: 11)).foregroundStyle(.white).padding(.horizontal, 12)
+                    .frame(height: menu).background(.black.opacity(0.4))
+                    if notched {
+                        UnevenRoundedRectangle(cornerRadii: .init(bottomLeading: 8, bottomTrailing: 8)).fill(.black).frame(width: 185, height: menu)
+                    }
                 }
             }
-            .frame(width: w.width + 80, height: w.height + 20)
-            let r = ImageRenderer(content: v)
-            r.scale = 2
-            let img = try #require(r.nsImage)
-            let tiff = try #require(img.tiffRepresentation)
-            let rep = try #require(NSBitmapImageRep(data: tiff))
-            try rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: dir).appending(path: "\(name).png"))
+            .frame(width: w.width + 80, height: w.height + menu + 20)
+            try shoot(v, CGSize(width: w.width + 80, height: w.height + menu + 20), name)
         }
+    }
+
+    @Test func reducedMotionRemovesTheDecorativeVoiceLight() throws {
+        let previous = NotchVoiceLight.testLevel
+        defer { NotchVoiceLight.testLevel = previous }
+        NotchVoiceLight.testLevel = 0.9
+        let model = app(said: 9)
+        func blue(reduced: Bool) throws -> CGFloat {
+            let view = NotchVoiceLight(reduceMotion: reduced, width: 540).environment(model)
+                .frame(width: 540, height: 160).background(.black)
+            let renderer = ImageRenderer(content: view)
+            let image = try #require(renderer.nsImage)
+            let tiff = try #require(image.tiffRepresentation)
+            let bitmap = try #require(NSBitmapImageRep(data: tiff))
+            return stride(from: 0, to: bitmap.pixelsHigh, by: 8).map { y in
+                let color = bitmap.colorAt(x: bitmap.pixelsWide / 2, y: y)?.usingColorSpace(.deviceRGB)
+                return (color?.blueComponent ?? 0) - (color?.redComponent ?? 0)
+            }.max() ?? 0
+        }
+        #expect(try blue(reduced: false) > 0.05)
+        #expect(try blue(reduced: true) == 0)
     }
 
     /// The glow at its brightest. ImageRenderer draws blur; the AppKit snapshot above does not.
@@ -350,9 +446,6 @@ struct PrompterShots {
             ZStack(alignment: .top) {
                 NotchGlow(size: l.frame.size)
                 NotchShape().fill(NotchView.fill(band: l.band, height: l.frame.height)).frame(width: l.frame.width, height: l.frame.height)
-                // The screen's notch over the panel's top middle.
-                UnevenRoundedRectangle(cornerRadii: .init(bottomLeading: 8, bottomTrailing: 8))
-                    .fill(.black).frame(width: 185, height: 32)
             }
         }
         .frame(width: l.frame.width + 2 * NotchView.margin + 40, height: l.frame.height + NotchView.margin + 20)
@@ -383,13 +476,15 @@ struct PrompterShots {
         try Self.script.write(to: s.appending(path: "script.md"), atomically: true, encoding: .utf8)
         let app = AppModel()
         app.followVoice = true
+        app.voice.source = { Self.script }
+        app.voice.jump(to: 9)
         for (name, width) in [("bar-wide", 1000.0), ("bar-narrow", 560.0)] {
             try shoot(ScriptPane(doc: SessionDoc(url: s)).environment(app), CGSize(width: width, height: 420), name, dark: false)
         }
+        try shoot(ScriptPane(doc: SessionDoc(url: s)).environment(app), CGSize(width: 560, height: 420), "bar-narrow-dark")
         // With the script in the notch, Record shows a small recorder, not a second prompter.
         app.notchOpen = true
         try shoot(ScriptPane(doc: SessionDoc(url: s)).environment(app), CGSize(width: 560, height: 520), "record-notch-open", dark: false)
-        try shoot(ZStack { ScriptPane(doc: SessionDoc(url: s)); NotchTourShade() }.environment(app), CGSize(width: 900, height: 420), "tour-shade", dark: false)
     }
 }
 

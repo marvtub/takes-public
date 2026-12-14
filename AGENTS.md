@@ -125,7 +125,9 @@ builds its arguments. Admin-only tools (Comments, Site AI) may stay on Claude Co
 (`Setup.swift`) and `install.sh` are done when any one agent is signed in (`Agents/SignIn.swift`);
 they install Claude Code only on a Mac with none.
 
-**Test.** Read [Tests](#tests). Run `./test.sh` before every push.
+**Test.** Read [Tests](#tests). Match the test scope to what changed:
+- **Small / single-area change:** run focused tests for the area you changed (`./test.sh --filter <Area>` or the matching `mcp/tests/` file). Do not run the entire suite for every small edit.
+- **Shared core or the file formats:** run full `./test.sh`.
 
 **Look at UI changes.** Render the view and look at the picture before you say it works. The
 `BrandSnapshot` and `ReadmeShots` tests show how.
@@ -134,9 +136,9 @@ they install Claude Code only on a Mac with none.
 
 1. Commit. The subject is `Area: what changed`, for example
    `Player: safe-zone button for vertical videos`.
-2. `git fetch && git merge origin/main`, then `./test.sh`.
+2. `git fetch && git merge origin/main`, then run focused tests (or full `./test.sh` for shared/public core changes).
 3. `git push origin HEAD:main`.
-4. `./build.sh install`. It installs only what is on `origin/main`, and while Takes runs it
+4. `./build.sh install` (or `SKIP_TESTS=1 TAKES_SKIP_PUBLIC=1 ./build.sh install` after focused tests passed on a small change). It installs only what is on `origin/main`, and while Takes runs it
    stages the build. The user starts it with the Update button in the sidebar, when the chats are
    done. The iPhone works the same way: `ios/install.sh` stages, and the phone shows Update.
    Never quit, restart or swap `Takes.app` yourself, and never leave a script that does it

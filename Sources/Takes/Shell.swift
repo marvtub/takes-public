@@ -75,11 +75,58 @@ extension EnvironmentValues {
 enum SessionView {
     static let key = "sessionViews"
 
+    struct Draft: Equatable {
+        let session: SessionSummary
+        let video: URL?
+        let time: Double?
+        let edit: URL?
+    }
+
+    /// Run off the main thread. The sidebar order is draggable, not a history of visits.
+    static func latest(_ sessions: [SessionSummary], defaults: UserDefaults = .standard) -> Draft? {
+        let views = defaults.dictionary(forKey: key) ?? [:]
+        // Standardize each path once, not twice per comparison. Use the same visit snapshot to resume.
+        let ranked = sessions.filter { !$0.done }.map { s in
+            let view = views[s.url.standardizedFileURL.path] as? [String: Any]
+            return (s, view?["visited"] as? Date ?? s.createdAt, view)
+        }.sorted { $0.1 > $1.1 }
+        let fm = FileManager.default
+        for (s, _, saved) in ranked {
+            if Task.isCancelled { return nil }
+            guard s.url.deletingLastPathComponent().lastPathComponent != Demo.project,
+                  fm.fileExists(atPath: s.url.path) else { continue }
+            let view = decode(s.url, saved)
+            let folder = s.url.appending(path: "edits")
+            let edits = try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.contentModificationDateKey], options: .skipsHiddenFiles)
+            let cut = edits?.filter { Asset.kind(of: $0) == .video }.max { (Store.modified($0) ?? .distantPast) < (Store.modified($1) ?? .distantPast) }
+            func playable(_ url: URL) -> Bool {
+                url.standardizedFileURL.path.hasPrefix(s.url.standardizedFileURL.path + "/")
+                    && Asset.kind(of: url) == .video && fm.fileExists(atPath: url.path)
+            }
+            if let file = view.file, playable(file) {
+                let edit = file.deletingLastPathComponent().path == folder.path ? file : cut
+                let time = view.time.flatMap { $0.isFinite && $0 >= 0 && $0 < Double(Int.max) ? $0 : nil }
+                return Draft(session: s, video: file, time: time, edit: edit)
+            }
+            let video = cut ?? Store.readMeta(s.url)?.takes.reversed().lazy.map { s.url.appending(path: $0.file) }.first(where: playable)
+            if video == nil {
+                let script = (try? String(contentsOf: s.url.appending(path: "script.md"), encoding: .utf8)) ?? ""
+                if script.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
+            }
+            return Draft(session: s, video: video, time: nil, edit: cut)
+        }
+        return nil
+    }
+
     static func read(_ session: URL, defaults: UserDefaults = .standard) -> (mode: SessionMode, file: URL?, time: Double?) {
         let all = defaults.dictionary(forKey: key) ?? [:]
+        return decode(session, all[session.standardizedFileURL.path] as? [String: Any])
+    }
+
+    private static func decode(_ session: URL, _ saved: [String: Any]?) -> (mode: SessionMode, file: URL?, time: Double?) {
         // A session never shown here opens where its session.json says ("opens": {"tab", "file"}),
         // so the demo session starts on its finished edit, not on a dark camera (2026-10-08).
-        guard let v = all[session.standardizedFileURL.path] as? [String: Any] ?? opens(session)
+        guard let v = saved ?? opens(session)
         else { return (.record, nil, nil) }
         let mode = SessionMode(rawValue: v["tab"] as? String ?? "") ?? .record
         let file = (v["file"] as? String).map { $0.hasPrefix("/") ? URL(fileURLWithPath: $0) : session.appending(path: $0) }
@@ -95,7 +142,7 @@ enum SessionView {
     /// `defaults`: tests pass their own, since other tests write the shared one at the same time.
     static func write(_ session: URL, mode: SessionMode, file: URL?, time: Double?, defaults: UserDefaults = .standard) {
         var all = defaults.dictionary(forKey: key) ?? [:]
-        var v: [String: Any] = ["tab": mode.rawValue]
+        var v: [String: Any] = ["tab": mode.rawValue, "visited": Date()]
         if let file {
             // Inside the session: kept relative, so it still works when the folder moves.
             let base = session.standardizedFileURL.path + "/", p = file.standardizedFileURL.path
@@ -154,10 +201,10 @@ struct Sidebar: View {
             .transition(.opacity.combined(with: .move(edge: .top)))
             }
             // New session as a row, as New chat in Codex.
-            SideRow(selected: false) {
+            SideRow(selected: app.board == nil && library.selectedSessions.isEmpty) {
                 NavLabel(icon: "square.and.pencil", title: "New session", key: "⌘N")
             }
-            .onTapGesture { if !library.isRecording { library.createSession() } }
+            .onTapGesture { app.showHome() }
             .help("New session (⌘N)")
             .padding(.horizontal, 6).padding(.bottom, 8)
             SessionList(library: library, queue: app.posts, filter: find)
@@ -171,27 +218,18 @@ struct Sidebar: View {
     }
 }
 
-/// Icon, title, and the shortcut on hover. Used by the rows at the foot of the sidebar.
-struct NavLabel<Trailing: View>: View {
+/// New session and the matching sidebar mod part.
+struct NavLabel: View {
     let icon: String
     let title: String
     let key: String?
-    /// Its board is open: ink title, accent icon.
-    var active = false
-    @ViewBuilder var trailing: Trailing
     @State private var hover = false
-
-    init(icon: String, title: String, key: String?, active: Bool = false,
-         @ViewBuilder trailing: () -> Trailing = { EmptyView() }) {
-        self.icon = icon; self.title = title; self.key = key; self.active = active; self.trailing = trailing()
-    }
 
     var body: some View {
         HStack(spacing: 9) {
-            Image(systemName: icon).font(.system(size: 12.5)).foregroundStyle(active ? Theme.accent : Theme.muted).frame(width: 16)
-            Text(title).nativeText(font: Theme.sans(13, .medium), color: hover || active ? Theme.ink : Theme.muted)
+            Image(systemName: icon).font(.system(size: 12.5)).foregroundStyle(Theme.muted).frame(width: 16)
+            Text(title).nativeText(font: Theme.sans(13, .medium), color: hover ? Theme.ink : Theme.muted)
             Spacer(minLength: 4)
-            trailing
             if let key {
                 Text(key).nativeText(font: Theme.sans(11.5), color: Theme.faint).opacity(hover ? 1 : 0)
             }
@@ -355,33 +393,15 @@ struct SessionHeader: View {
     var body: some View {
         let _ = Perf.body("SessionHeader")
         HStack(alignment: .center, spacing: 12) {
-            HStack(alignment: .firstTextBaseline, spacing: 10) {
-                HStack(spacing: 8) {
-                    TextField("Untitled", text: $title)
-                        .textFieldStyle(.plain)
-                        .font(Theme.sans(14, .semibold))
-                        .foregroundStyle(Theme.ink)
-                        .focused($editingTitle)
-                        .onSubmit { commitTitle() }
-                        .disabled(app.isRecording)
-                        .overlay(alignment: .bottomLeading) {
-                            Rectangle().fill(Theme.border).frame(height: 1)
-                                .opacity(titleHover && !app.isRecording ? 1 : 0)
-                        }
-                        .onHover { h in withAnimation(Theme.motion) { titleHover = h } }
-                        .help("Click to rename")
-                        .fixedSize()
-                    if app.naming { ProgressView().controlSize(.mini) }
+            // Named sections (2026-11-11, board "session"): title and meta in the left group, then the tabs and actions.
+            // Not built when a layout hides title and meta: its 120 pt and a spacing stayed (2026-11-15).
+            BoardRegion(board: "session", name: "left") {
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    BoardSections(board: "session", available: Self.sectionIDs.left, snapshots: { sectionSnapshots }) { section($0) }
                 }
-                meta.layoutPriority(-1)
+                .frame(minWidth: 120, maxWidth: .infinity, alignment: .leading)
             }
-            .frame(minWidth: 120, maxWidth: .infinity, alignment: .leading)
-            ModeSwitcher(tab: $tab)
-            HStack(spacing: 6) {
-                HeaderSchedule(doc: doc, platform: PostPlatform(rawValue: platformRaw) ?? .linkedin)
-                    .id("\(doc.url.path)#\(platformRaw)")
-                MoreMenu(doc: doc)
-            }
+            BoardSections(board: "session", available: Self.sectionIDs.right, region: "right", snapshots: { sectionSnapshots }) { section($0) }
         }
         // The top row (Rail.swift): the title starts where the panel under it starts.
         .padding(.leading, 20 + inset).padding(.trailing, 12)
@@ -399,6 +419,58 @@ struct SessionHeader: View {
         .gesture(WindowDragGesture())
         .onAppear { title = doc.meta.title }
         .onChange(of: doc.meta.title) { _, t in title = t }
+    }
+
+    nonisolated static let sectionIDs = (left: ["session.title", "session.meta"], right: ["session.tabs", "session.actions"])
+
+    /// What a mod reads as data.section, built only when a mod asks for a header section.
+    private var sectionSnapshots: [String: [String: Any]] {
+        let current = app.isRecording ? SessionMode.record : SessionMode(rawValue: tab)?.tab
+        let n = doc.takeGroups.count
+        return [
+            "session.title": ["title": doc.meta.title, "path": doc.url.path, "naming": app.naming, "recording": app.isRecording],
+            "session.meta": ["project": doc.projectName, "takes": n, "created": ISO8601DateFormatter().string(from: doc.meta.createdAt),
+                             "when": SessionList.when(doc.meta.createdAt), "published": doc.isPublished],
+            "session.tabs": ["tabs": SessionMode.tabs.map { m in
+                ["id": m.title.lowercased(), "title": m.title, "on": current == m, "key": "⌘" + String(m.shortcut), "help": m.help] as [String: Any]
+            }, "tab": SessionMode(rawValue: tab)?.title.lowercased() ?? tab, "recording": app.isRecording],
+            "session.actions": ["platform": platformRaw, "path": doc.url.path],
+        ]
+    }
+
+    @ViewBuilder private func section(_ id: String) -> some View {
+        switch id {
+        case "session.title": titleField
+        case "session.meta": meta.layoutPriority(-1)
+        case "session.tabs": ModeSwitcher(tab: $tab)
+        case "session.actions":
+            HStack(spacing: 6) {
+                HeaderSchedule(doc: doc, platform: PostPlatform(rawValue: platformRaw) ?? .linkedin)
+                    .id("\(doc.url.path)#\(platformRaw)")
+                MoreMenu(doc: doc)
+            }
+        default: EmptyView()
+        }
+    }
+
+    private var titleField: some View {
+                HStack(spacing: 8) {
+                    TextField("Untitled", text: $title)
+                        .textFieldStyle(.plain)
+                        .font(Theme.sans(14, .semibold))
+                        .foregroundStyle(Theme.ink)
+                        .focused($editingTitle)
+                        .onSubmit { commitTitle() }
+                        .disabled(app.isRecording)
+                        .overlay(alignment: .bottomLeading) {
+                            Rectangle().fill(Theme.border).frame(height: 1)
+                                .opacity(titleHover && !app.isRecording ? 1 : 0)
+                        }
+                        .onHover { h in withAnimation(Theme.motion) { titleHover = h } }
+                        .help("Click to rename")
+                        .fixedSize()
+                    if app.naming { ProgressView().controlSize(.mini) }
+                }
     }
 
     /// ⌘Z after a rename undoes the rename (and ⇧⌘Z redoes it), not the typing in a field that

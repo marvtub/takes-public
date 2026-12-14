@@ -39,6 +39,16 @@ class TesterReset(unittest.TestCase):
             (d / ".takes-skill").write_text("takes")
         return d
 
+    def test_user_variable_alone_cannot_reset_a_home_outside_temp(self):
+        # 2026-12-11: USER=takestester in the real account deleted the real library. A HOME that is
+        # not a temp folder must refuse before any command runs. (A path that does not exist, so a
+        # broken guard still deletes nothing.)
+        env = dict(self.env, HOME="/takes-guard-test-not-a-temp-home")
+        r = subprocess.run(["bash", str(SOURCE), "reset"], env=env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("Takes Tester account", r.stdout + r.stderr)
+        self.assertFalse(self.trace.exists())
+
     def test_unknown_duplicate_or_extra_flags_have_no_side_effects(self):
         keep = self.skill("unrelated") / "SKILL.md"
         for args in [("--keep-cluade",), ("--keep-claude", "extra"),

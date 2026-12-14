@@ -160,14 +160,14 @@ extension PhoneServer {
         switch b["what"] {
         case "take":
             guard let n = b["take"].flatMap(Int.init) else { return .error(400, "Which take?") }
-            if app?.isRecording == true { return .error(409, "Takes is recording. Trash it when the take is done.") }
+            if app?.captureFenced == true { return .error(409, "Takes is recording. Trash it when the take is done.") }
             guard let d = sessionDoc(s), d.meta.takes.contains(where: { $0.number == n }) else { return .error(404, "No such take") }
             // As the Assets menu: the player lets go of it first.
             if d.meta.takes.contains(where: { $0.number == n && d.fileURL($0) == app?.preview }) { app?.preview = nil }
             d.trashTake(n)
             return .encode(["ok": true])
         case "unstarred":
-            if app?.isRecording == true { return .error(409, "Takes is recording. Try again when the take is done.") }
+            if app?.captureFenced == true { return .error(409, "Takes is recording. Try again when the take is done.") }
             let n: Int
             if let lib = app?.library { n = lib.trashNonKeepers([Store.dir(s)]) } else {
                 guard let d = sessionDoc(s) else { return .error(404, "No such session") }
@@ -177,7 +177,7 @@ extension PhoneServer {
             }
             return .encode(["trashed": n])
         case "session":
-            if app?.isRecording == true, app?.library.current?.url.standardizedFileURL == s {
+            if app?.library.isCapturing(session: s) == true {
                 return .error(409, "Takes is recording in this session.")
             }
             if app?.chats.existing(s)?.running == true { return .error(409, "Takes is still replying in this session. Stop it first.") }
@@ -188,6 +188,9 @@ extension PhoneServer {
             }
             return .encode(["ok": true])
         case "file":
+            if app?.library.isCapturing(session: s) == true {
+                return .error(409, "Takes is recording in this session.")
+            }
             // Any other file the Files tab shows (an edit, a thumbnail, a still): Assets' "Move to Trash".
             guard let f = inLibrary(b["path"]), f.path.hasPrefix(s.path + "/"),
                   FileManager.default.fileExists(atPath: f.path), !f.hasDirectoryPath else { return .error(404, "No such file") }
@@ -206,7 +209,7 @@ extension PhoneServer {
     @MainActor private func trashProject(_ name: String?) -> PhoneResponse {
         guard let p = project(name) else { return .error(404, "No such project") }
         if let app = appModel {
-            if app.isRecording, app.library.current?.url.deletingLastPathComponent().standardizedFileURL == p {
+            if app.library.isCapturing(in: p) {
                 return .error(409, "Takes is recording in this project.")
             }
             if app.chats.all.contains(where: { $0.running && $0.session?.deletingLastPathComponent().standardizedFileURL == p }) {
@@ -237,18 +240,17 @@ extension PhoneServer {
         case "take":
             guard let n = b["take"].flatMap(Int.init) else { return .error(400, "Which take?") }
             guard let d = sessionDoc(s), d.meta.takes.contains(where: { $0.number == n }) else { return .error(404, "No such take") }
-            if appModel?.isRecording == true { return .error(409, "Takes is recording. Rename it when the take is done.") }
+            if appModel?.captureFenced == true { return .error(409, "Takes is recording. Rename it when the take is done.") }
             d.renameTake(n, to: name)
             return .encode(["ok": true])
         case "session":
             guard !name.isEmpty else { return .error(400, "A session needs a name") }
             if let e = busy(s) { return .error(409, e) }
             guard let d = sessionDoc(s) else { return .error(404, "No such session") }
-            if let app = appModel, app.library.current === d {
-                app.rename(d, to: name)
+            if let lib = appModel?.library {
+                lib.renameSession(d, to: name)
             } else {
                 d.rename(to: name)
-                appModel?.library.loadSessions()
             }
             return .encode(phoneSession(d.url.standardizedFileURL))
         default:
@@ -261,6 +263,7 @@ extension PhoneServer {
         let name = PhoneServer.projectName(raw)
         guard raw?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false else { return .error(400, "A project needs a name") }
         if let app = appModel {
+            if app.library.isCapturing(in: p) { return .error(409, "Takes is recording in this project.") }
             if app.chats.all.contains(where: { $0.running && $0.session?.deletingLastPathComponent().standardizedFileURL == p }) {
                 return .error(409, "Takes is still replying in this project. Rename it when it is done.")
             }
@@ -297,7 +300,7 @@ extension PhoneServer {
 
     /// Why a session cannot change its folder now, or nil.
     @MainActor private func busy(_ s: URL) -> String? {
-        if appModel?.isRecording == true, appModel?.library.current?.url.standardizedFileURL == s {
+        if appModel?.library.isCapturing(session: s) == true {
             return "Takes is recording in this session."
         }
         if appModel?.chats.existing(s)?.running == true { return "Takes is still replying in this session. Try again when it is done." }

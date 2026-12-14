@@ -81,7 +81,8 @@ struct ReleaseTests {
         let source = fixture.appending(path: "source")
         let publicRepo = fixture.appending(path: "takes-public")
         let commands = fixture.appending(path: "commands")
-        for directory in [checkout, source, publicRepo.appending(path: ".git"), commands] {
+        let home = fixture.appending(path: "home")
+        for directory in [checkout, source, publicRepo.appending(path: ".git"), commands, home] {
             try fm.createDirectory(at: directory, withIntermediateDirectories: true)
         }
 
@@ -98,6 +99,8 @@ from pathlib import Path
 Path(os.environ["MCPB_CALLED"]).write_text("called")
 raise SystemExit(23)
 """#.write(to: checkout.appending(path: "mcpb.py"), atomically: true, encoding: .utf8)
+        // Apple accepts the app and the DMG; the real upload and wait are tested in scripts/public/tests.
+        try "print('accepted')\n".write(to: checkout.appending(path: "notarize.py"), atomically: true, encoding: .utf8)
         try #"""
 #!/bin/bash
 mkdir -p build.noindex/Takes.app build.noindex/Takes.dSYM
@@ -127,6 +130,34 @@ exit 1
         try command("uvx", #"""
 #!/bin/bash
 touch "${@: -1}"
+"""#)
+        // Satisfy signing preflight locally: this test exercises the later MCP bundle failure.
+        try command("curl", #"""
+#!/bin/bash
+while [[ $# -gt 0 ]]; do
+  if [[ "$1" == "-o" ]]; then touch "$2"; exit 0; fi
+  shift
+done
+exit 1
+"""#)
+        try command("codesign", #"""
+#!/bin/bash
+for arg in "$@"; do
+  if [[ "$arg" == --extract-certificates=* ]]; then touch "${arg#--extract-certificates=}0"; fi
+done
+exit 0
+"""#)
+        // A Developer ID in the keychain, a notary profile that works, and Gatekeeper says yes.
+        try command("security", #"""
+#!/bin/bash
+echo '  1) ABC "Developer ID Application: Test (6WKMXP8G64)"'
+"""#)
+        try command("xcrun", "#!/bin/bash\nexit 0\n")
+        try command("spctl", "#!/bin/bash\nexit 0\n")
+        try command("hdiutil", "#!/bin/bash\nexit 0\n")
+        try command("shasum", #"""
+#!/bin/bash
+printf '%s\n' '73626d901fb7862b9af4bd4ef373befc587321fc719ae06e3ee2c994ae66e04b'
 """#)
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: publicRepo.appending(path: "build.sh").path)
 
@@ -178,13 +209,15 @@ touch "${@: -1}"
                       "· Clean: 76 files rewritten, no personal values left.", "▸ Testing the copy", "· Python tests",
                       "· Building the app", "· tests 1", "· tests 2"])
         #expect(r.steps.map(\.title) == ["Getting the latest main", "Removing personal data", "Testing the copy",
-                                         "Pushing the public repo", "Building the download", "Publishing the GitHub release"])
+                                         "Building the download", "Waiting for Apple's check", "Pushing the public repo",
+                                         "Publishing the GitHub release"])
         #expect(r.current?.title == "Testing the copy")
         #expect(r.detail == "Building the app")
         #expect(r.tests == 2)
         #expect(r.log == "/tmp/release.log")
         #expect(r.steps[0].ended != nil && r.steps[3].started == nil)
-        for l in ["▸ Pushing the public repo", "▸ Building the download", "▸ Publishing the GitHub release",
+        for l in ["▸ Building the download", "▸ Waiting for Apple's check", "▸ Pushing the public repo",
+                  "▸ Publishing the GitHub release",
                   "@tag v2026.10.6", "@url https://github.com/marvtub/takes-public/releases/tag/v2026.10.6",
                   "Released: v2026.10.6 (abc Release)"] { r.read(l, at: Self.t0.addingTimeInterval(200)) }
         r.end(ok: true, at: Self.t0.addingTimeInterval(300))
@@ -196,7 +229,7 @@ touch "${@: -1}"
     }
 
     @Test func nothingNewIsNotAFailure() {
-        var r = feed(["▸ Pushing the public repo", "Nothing new since the last release."])
+        var r = feed(["▸ Testing the copy", "Nothing new since the last release."])
         r.end(ok: true, at: Self.t0.addingTimeInterval(60))
         #expect(r.outcome == .nothingNew)
     }
@@ -254,7 +287,8 @@ touch "${@: -1}"
         let b = r.fraction(now: Self.t0.addingTimeInterval(200), estimates: e)
         #expect(a > 0.03 && a < b && b < 0.99)
         let left = r.remaining(now: Self.t0.addingTimeInterval(200), estimates: e) ?? 0
-        #expect(left > 150 && left < 400)
+        // Half the tests, then the build, Apple's check (about 6 min), the push and the release.
+        #expect(left > 450 && left < 1000)
     }
 
     /// The row and its popover in each state, as PNGs. TAKES_RELEASE_SHOTS=/tmp/shots ./test.sh --filter ReleaseTests
@@ -279,8 +313,8 @@ touch "${@: -1}"
                            "FAIL: test_voiceover_reads_the_script_into_a_versioned_wav_with_the_voice_noted (x)",
                            "FAILED (failures=2, skipped=4)", "MCP tests failed", "Tests failed in the public copy."])
         failed.end(ok: false, at: Self.t0.addingTimeInterval(170))
-        var done = feed(["▸ Getting the latest main", "▸ Removing personal data", "▸ Testing the copy", "▸ Pushing the public repo",
-                         "▸ Building the download", "▸ Publishing the GitHub release", "@tag v2026.10.6",
+        var done = feed(["▸ Getting the latest main", "▸ Removing personal data", "▸ Testing the copy", "▸ Building the download",
+                         "▸ Waiting for Apple's check", "▸ Pushing the public repo", "▸ Publishing the GitHub release", "@tag v2026.10.6",
                          "@url https://github.com/marvtub/takes-public/releases/tag/v2026.10.6"])
         done.end(ok: true, at: Self.t0.addingTimeInterval(80))
         let r = Releaser.shared

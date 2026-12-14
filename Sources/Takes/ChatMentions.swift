@@ -5,7 +5,7 @@ import SwiftUI
 // skills and files of this session, and the words after @ filter it. ↑ ↓ move, Return or Tab
 // picks, Esc closes. A pick writes "@Name " into the box, tinted like a chip; Backspace right after
 // it takes the whole name. On send, Takes adds what each name is for the agent: a style to switch
-// this video to (set_style), an effect to use (list_effects), a skill to read and follow, a file's
+// this video to (library action=set_style), an effect to use (list_effects), a skill to read and follow, a file's
 // path. The chat shows the message without it.
 // Design board, variant A "One list": https://claude.ai/artifact/2YE4US6uuJYdBBtvG8fXWo
 
@@ -66,10 +66,10 @@ enum Mentions {
         let lines = used.map { m -> String in
             switch m.kind {
             case .style:
-                let target = session.map { "this video (set_style with session \($0.path))" }
-                    ?? "the project I mean (set_style with project; ask which if it is not clear)"
+                let target = session.map { "this video (library action=set_style with session \($0.path))" }
+                    ?? "the project I mean (library action=set_style with project; ask which if it is not clear)"
                 return "- \(m.token): the style \"\(m.name)\". Switch \(target) to it, then make the work "
-                    + "in this message in that style: get_library gives its guide and parts."
+                    + "in this message in that style: library action=get gives its guide and parts."
             case .effect:
                 return "- \(m.token): the effect \"\(m.name)\". Use it in the work in this message: "
                     + "list_effects \(m.path.lastPathComponent) gives its README and source."

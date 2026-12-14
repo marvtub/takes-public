@@ -20,7 +20,7 @@ Takes shows each post the way LinkedIn, X, YouTube or Shorts will show it, so yo
 
 **[Download Takes for Mac (.dmg)](https://github.com/marvtub/takes-public/releases/latest/download/Takes.dmg)** · Apple silicon · macOS 15 or later
 
-Drag Takes to Applications. Takes is not notarized yet, so open System Settings > Privacy & Security and click **Open Anyway** once ([pictures of each step](https://gettakes.app/download)). Then click **Finish setup** in the sidebar.
+Drag Takes to Applications and open it. Apple has notarized Takes: when macOS asks, click **Open**. Then click **Finish setup** in the sidebar.
 
 Paste this in Terminal:
 

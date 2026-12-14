@@ -12,16 +12,22 @@ import SwiftUI
 // 2026-10-29 redesign (design: https://claude.ai/artifact/9hd9v7PyrWpQTAtUTnKJyQ): only the words
 // on the black. The controls hang in a pill under the panel before a take and go during it (point
 // at the panel for pause and stop). Mono, centred, read lines dim, a blue light under the text that
-// follows your voice. Status (the take's time, the voice meter) sits beside the camera. The panel
-// can move off the notch, and a menu bar item opens it.
+// follows your voice. Status sits below the words, keeping the menu bar clear (2026-11-13).
+// The panel can move off the notch, and a menu bar item opens it.
 
 /// Where the panel goes on a screen. Pure math, so a test can check it for any Mac.
 struct NotchLayout: Equatable {
     /// The window, in screen coordinates.
     var frame: CGRect
-    /// The black band behind the notch (zero on a screen with no notch).
+    /// The camera band excluded above the panel (zero on a screen with no notch).
     var band: CGFloat
     var notchWidth: CGFloat
+    /// The neck from the top of the screen down to the panel, the notch's own width, so the panel
+    /// hangs from the camera like the notch grown down while the menu bar beside it stays clear
+    /// (2026-12-11: a bare box under the menu bar read as a broken notch). 0: no neck.
+    var neck: CGFloat = 0
+    /// The neck's middle, from the panel's left edge.
+    var neckX: CGFloat = 0
 
     /// The width when you have not picked one: wide, so long lines fit (2026-10-29: The user kept it
     /// wider than the notch apps that hug the camera, and made it a setting).
@@ -34,24 +40,33 @@ struct NotchLayout: Equatable {
     /// `notch`: the gap between the two menu bar areas beside the camera, with the menu bar's
     /// height. Nil on a Mac or display with no notch: the panel sits under the menu bar.
     /// `width`: the width you picked; nil is the default.
-    static func make(screen: CGRect, visibleTop: CGFloat, notch: CGSize?, body: CGFloat, width: CGFloat? = nil) -> NotchLayout {
+    static func make(screen: CGRect, visibleTop: CGFloat, notch: CGSize?, body: CGFloat, width: CGFloat? = nil,
+                     notchCenterX: CGFloat? = nil, menuBarHeight: CGFloat = 24) -> NotchLayout {
         let notchWidth = notch?.width ?? 0
         let want = width.map { min(widths.upperBound, max(widths.lowerBound, $0)) } ?? max(minWidth, notchWidth + 2 * wing)
         let width = min(screen.width - 40, max(notchWidth + 120, want))
         let band = notch?.height ?? 0
-        let top = notch == nil ? visibleTop : screen.maxY
-        let height = band + body
-        return NotchLayout(frame: CGRect(x: (screen.midX - width / 2).rounded(), y: top - height, width: width, height: height),
-                           band: band, notchWidth: notchWidth)
+        // An auto-hidden menu bar still needs room when the pointer reveals it.
+        let top = min(visibleTop, screen.maxY - max(band, menuBarHeight))
+        let x = min(screen.maxX - width - 20, max(screen.minX + 20, (notchCenterX ?? screen.midX) - width / 2))
+        let neck = notchWidth > 0 ? screen.maxY - top : 0
+        return NotchLayout(frame: CGRect(x: x.rounded(), y: top - body, width: width, height: body),
+                           band: band, notchWidth: notchWidth, neck: neck,
+                           // Over the camera, but never past the panel's round top corners.
+                           neckX: min(width - notchWidth / 2 - 26, max(notchWidth / 2 + 26, (notchCenterX ?? screen.midX) - x.rounded())))
     }
 
     @MainActor
     static func make(for screen: NSScreen, body: CGFloat, width: CGFloat? = nil) -> NotchLayout {
-        var notch: CGSize?
-        if screen.safeAreaInsets.top > 0, let l = screen.auxiliaryTopLeftArea, let r = screen.auxiliaryTopRightArea {
-            notch = CGSize(width: screen.frame.width - l.width - r.width, height: screen.safeAreaInsets.top)
+        let inset = screen.safeAreaInsets.top
+        var notch: CGSize? = inset > 0 ? CGSize(width: 0, height: inset) : nil
+        var center: CGFloat?
+        if inset > 0, let l = screen.auxiliaryTopLeftArea, let r = screen.auxiliaryTopRightArea {
+            notch = CGSize(width: max(0, r.minX - l.maxX), height: inset)
+            center = (l.maxX + r.minX) / 2
         }
-        return make(screen: screen.frame, visibleTop: screen.visibleFrame.maxY, notch: notch, body: body, width: width)
+        return make(screen: screen.frame, visibleTop: screen.visibleFrame.maxY, notch: notch, body: body, width: width,
+                    notchCenterX: center, menuBarHeight: NSStatusBar.system.thickness)
     }
 
     /// Off the notch: the same panel with no band, its top left at `topLeft` (screen points).
@@ -65,11 +80,17 @@ struct NotchLayout: Equatable {
 /// notch grown down rather than a box under it. Off the notch: round on every corner.
 struct NotchShape: Shape {
     var floating = false
+    /// Hangs from a neck: round top corners, like the bottom ones but smaller.
+    var necked = false
     /// How far each curve reaches past the side: drawn in the clear margin round the panel.
     static let shoulder: CGFloat = 10
 
     func path(in r: CGRect) -> Path {
         if floating { return RoundedRectangle(cornerRadius: 18, style: .continuous).path(in: r) }
+        if necked {
+            return UnevenRoundedRectangle(cornerRadii: .init(topLeading: 16, bottomLeading: 22, bottomTrailing: 22, topTrailing: 16),
+                                          style: .continuous).path(in: r)
+        }
         let s = Self.shoulder, c: CGFloat = 22
         var p = Path()
         p.move(to: CGPoint(x: r.minX - s, y: r.minY))
@@ -85,32 +106,52 @@ struct NotchShape: Shape {
     }
 }
 
+/// The neck from the camera down to the panel: the notch's width, with a small inward curve
+/// on each side where it meets the panel. Its rect is the neck plus a curve on each side.
+struct NotchNeck: Shape {
+    static let curve: CGFloat = 10
+    func path(in r: CGRect) -> Path {
+        let c = Self.curve
+        var p = Path()
+        p.move(to: CGPoint(x: r.minX, y: r.maxY))
+        p.addQuadCurve(to: CGPoint(x: r.minX + c, y: r.maxY - c), control: CGPoint(x: r.minX + c * 0.9, y: r.maxY - c * 0.1))
+        p.addLine(to: CGPoint(x: r.minX + c, y: r.minY))
+        p.addLine(to: CGPoint(x: r.maxX - c, y: r.minY))
+        p.addLine(to: CGPoint(x: r.maxX - c, y: r.maxY - c))
+        p.addQuadCurve(to: CGPoint(x: r.maxX, y: r.maxY), control: CGPoint(x: r.maxX - c * 0.9, y: r.maxY - c * 0.1))
+        p.closeSubpath()
+        return p
+    }
+}
+
 /// The blue light round the panel, with the clear margin it spreads into. It shows only outside
 /// the panel: the panel is a little see-through, and blue under it lit the strip beside the
 /// camera, where the screen's notch cut it in two (2026-10-09).
 struct NotchGlow: View {
     let size: CGSize
     var floating = false
+    var necked = false
 
     var body: some View {
         let m = NotchView.margin
         ZStack {
-            NotchShape(floating: floating).fill(Theme.accent).blur(radius: 22).opacity(0.7)
-            NotchShape(floating: floating).stroke(Theme.accent, lineWidth: 3).blur(radius: 6)
+            NotchShape(floating: floating, necked: necked).fill(Theme.accent).blur(radius: 22).opacity(0.7)
+            NotchShape(floating: floating, necked: necked).stroke(Theme.accent, lineWidth: 3).blur(radius: 6)
         }
         .frame(width: size.width, height: size.height)
         .padding(.horizontal, m).padding(.bottom, m).padding(.top, floating ? m : 0)
-        .mask(Outside(margin: m, floating: floating).fill(style: FillStyle(eoFill: true)))
+        .mask(Outside(margin: m, floating: floating, necked: necked).fill(style: FillStyle(eoFill: true)))
     }
 
     /// All of the area but the panel.
     private struct Outside: Shape {
         let margin: CGFloat
         let floating: Bool
+        let necked: Bool
         func path(in r: CGRect) -> Path {
             var p = Path(r)
             let top = floating ? margin : 0
-            p.addPath(NotchShape(floating: floating).path(in: CGRect(x: margin, y: top, width: r.width - 2 * margin, height: r.height - margin - top)))
+            p.addPath(NotchShape(floating: floating, necked: necked).path(in: CGRect(x: margin, y: top, width: r.width - 2 * margin, height: r.height - margin - top)))
             return p
         }
     }
@@ -161,25 +202,24 @@ final class NotchPanel {
     /// Record opened it, not you: it closes again when you leave Record.
     private(set) var autoOpened = false
 
-    /// The notch and its tour wait for the first Record press (2026-10-12: on the first launch it
-    /// opened by itself over the welcome and the demo, and new users found it all too much).
-    /// Someone who took the tour, or opened the notch, has it armed already.
+    /// The notch waits for the first Record press (2026-10-12: on the first launch it opened by
+    /// itself over the welcome and the demo, and new users found it all too much). Someone who
+    /// opened the notch, or took the old tour ("notchIntroStep"), has it armed already.
     static let armedKey = "notchArmed"
     static var armed: Bool {
         let d = UserDefaults.standard
-        return d.bool(forKey: armedKey) || d.integer(forKey: NotchView.introKey) > 0
+        return d.bool(forKey: armedKey) || d.integer(forKey: "notchIntroStep") > 0
     }
 
-    /// The first Record press with a script: the notch opens with its tour, and the take waits.
-    /// The tour ends on ●. True when it opened.
-    func firstRecord(_ app: AppModel) -> Bool {
+    /// The first Record press with a script opens the notch, and the take starts as usual
+    /// (2026-12-12: the quick tour that made the take wait was too much).
+    func firstRecord(_ app: AppModel) {
         guard !Self.armed, Self.auto, !shown, !AppModel.testing,
               UserDefaults.standard.string(forKey: "rightTab") == SessionMode.record.rawValue,
-              !app.promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+              !app.promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         UserDefaults.standard.set(true, forKey: Self.armedKey)
         show(app)
         autoOpened = true
-        return true
     }
 
     /// The menu item, the menu bar item and the pill button: what you pick is what Record does
@@ -262,7 +302,6 @@ final class NotchPanel {
     func hide(animated: Bool = false) {
         autoOpened = false
         app?.notchOpen = false
-        app?.notchTour = false
         fade += 1
         guard animated, let p = panel, p.isVisible else { fading = false; panel?.orderOut(nil); return }
         let n = fade
@@ -290,17 +329,22 @@ final class NotchPanel {
     /// Set while `place` moves the window, so its own move is not saved as yours.
     private var placing = false
 
-    /// The gentle way in and out: a fade with a short drop from the notch, or a rise back into it.
+    /// Fade from below, never through the menu bar. Reduce Motion skips the movement.
     private func slide(_ p: NSPanel, in coming: Bool, then done: (() -> Void)?) {
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+            p.alphaValue = 1
+            done?()
+            return
+        }
         let rest = p.frame
-        let up = rest.offsetBy(dx: 0, dy: 14)
+        let lower = rest.offsetBy(dx: 0, dy: -14)
         placing = true
-        if coming { p.alphaValue = 0; p.setFrame(up, display: false) }
+        if coming { p.alphaValue = 0; p.setFrame(lower, display: false) }
         NSAnimationContext.runAnimationGroup { c in
             c.duration = coming ? 0.32 : 0.26
             c.timingFunction = CAMediaTimingFunction(name: coming ? .easeOut : .easeIn)
             p.animator().alphaValue = coming ? 1 : 0
-            p.animator().setFrame(coming ? rest : up, display: true)
+            p.animator().setFrame(coming ? rest : lower, display: true)
         } completionHandler: {
             MainActor.assumeIsolated {
                 self.placing = false
@@ -335,9 +379,9 @@ final class NotchPanel {
         NSScreen.screens.first { $0.safeAreaInsets.top > 0 } ?? NSScreen.main ?? NSScreen.screens.first
     }
 
-    /// The text part's height for a number of lines.
+    /// The script's height, padding and status row. Status never uses menu-bar space.
     static func body(lines: Int) -> CGFloat {
-        (CGFloat(lines) * line(fontSize)).rounded() + 24
+        (CGFloat(lines) * line(fontSize)).rounded() + 24 + NotchView.strip
     }
 
     /// One line of the prompter as it draws: the font's own line height plus the 0.35 spacing
@@ -353,24 +397,17 @@ final class NotchPanel {
     /// a soft blue light round the panel for a moment, to bring the eye up to the notch.
     func place(glow: Bool = false) {
         guard let panel, let app, let screen = Self.screen else { return }
-        var lines = UserDefaults.standard.object(forKey: "notchLines") as? Int ?? 3
-        // The tour needs five lines of room; the panel goes back to your size after it.
-        if UserDefaults.standard.integer(forKey: NotchView.introKey) < NotchView.intro.count { lines = max(lines, 5) }
+        let lines = UserDefaults.standard.object(forKey: "notchLines") as? Int ?? 3
         let floating = Self.floating
         var layout = NotchLayout.make(for: screen, body: Self.body(lines: lines), width: Self.width)
-        // No band beside a camera: a thin strip on top holds the status (and the grip, off the notch).
-        if layout.band == 0 || floating {
-            let body = Self.body(lines: lines) + NotchView.strip
-            if floating {
-                layout = NotchLayout.floating(topLeft: floatPlace(width: layout.frame.width, screen: screen), width: layout.frame.width, body: body)
-            } else {
-                layout = NotchLayout.make(for: screen, body: body, width: Self.width)
-            }
+        if floating {
+            layout = NotchLayout.floating(topLeft: floatPlace(width: layout.frame.width, screen: screen),
+                                          width: layout.frame.width, body: layout.frame.height)
         }
         let f = layout.frame
         let size = NotchView.window(for: layout, floating: floating)
         body = CGRect(x: f.minX, y: f.minY - NotchView.controls, width: f.width, height: f.height + NotchView.controls)
-        let top = floating ? NotchView.margin : 0
+        let top = floating ? NotchView.margin : layout.neck
         // The size first, then the view at that size (2026-10-14): the first time the window was
         // still zero wide, and the glow's animation on appear also grew the page in from the side.
         // Clear room round it for the glow and the controls. Clicks there go to the app under it.
@@ -420,11 +457,11 @@ final class NotchPanel {
 /// What the panel shows: the script, two to eight lines, on black. The controls hang under it.
 struct NotchView: View {
     @Environment(AppModel.self) private var app
+    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
     @AppStorage("notchLines") private var lines = 3
     @AppStorage(NotchPanel.fontKey) private var fontSize = 21.0
     @AppStorage(NotchPanel.monoKey) private var mono = true
     @AppStorage(NotchPanel.widthKey) private var width = 0.0
-    @AppStorage(NotchView.introKey) private var introStep = 0
     @State private var hover = false
     /// What the button under the pointer does. The panel never takes focus, so macOS does not
     /// show tooltips on it: a small label under the controls shows this text instead.
@@ -432,6 +469,8 @@ struct NotchView: View {
     let layout: NotchLayout
     var floating = false
     var glow = false
+    /// Preview motion preferences without changing the Mac's accessibility settings.
+    var reduceMotionOverride: Bool? = nil
     let close: () -> Void
     /// How bright the glow is now: 0 is off. A test can start it lit.
     @State var lit: Double = 0
@@ -442,7 +481,7 @@ struct NotchView: View {
     static func fill(band: CGFloat, height: CGFloat) -> Color { page }
     /// The clear room round the panel that the glow spreads into.
     static let margin: CGFloat = 28
-    /// The status strip on top where no notch band is (another display, or off the notch).
+    /// The status row below the script, or its top grip when floating.
     static let strip: CGFloat = 24
     /// The controls' room under the panel: a gap, the pill, and the tip under it.
     static let pill: CGFloat = 36
@@ -454,37 +493,36 @@ struct NotchView: View {
     /// The window round a panel: room for the glow, the controls and the tip.
     static func window(for l: NotchLayout, floating: Bool) -> CGSize {
         CGSize(width: max(l.frame.width + 2 * margin, leastWindow),
-               height: (floating ? margin : 0) + l.frame.height + controls + tipRoom + 8)
+               height: (floating ? margin : l.neck) + l.frame.height + controls + tipRoom + 8)
     }
 
-    /// The first-time tour: three steps, each with an icon and the buttons it talks about.
-    /// The other buttons go dim, so the eye goes to the one that matters (2026-10-07: the first
-    /// version was too quiet, and read as part of the panel, not as a tour).
-    static let introKey = "notchIntroStep"
-    static let intro: [(icon: String, title: String, text: String, buttons: Set<String>)] = [
-        ("eye", "Look here while you talk", "Your script sits right under the camera, so your eyes stay on the lens.", []),
-        ("waveform", "Press ▶ and just talk", "The text moves with your voice. There is no speed to set.", ["play", "voice"]),
-        ("record.circle", "Press ● to record a take", "Point at any button to see what it does.", ["record"]),
-    ]
-    private var introOn: Bool { introStep < Self.intro.count }
-    /// The band beside the camera, or the strip where there is none.
-    private var top: CGFloat { layout.band > 0 ? layout.band : Self.strip }
-
+    private var reduceMotion: Bool { reduceMotionOverride ?? systemReduceMotion }
+    private var necked: Bool { !floating && layout.neck > 0 }
     var body: some View {
         let size = Self.window(for: layout, floating: floating)
         ZStack(alignment: .top) {
-            NotchGlow(size: layout.frame.size, floating: floating).opacity(lit).allowsHitTesting(false)
+            NotchGlow(size: layout.frame.size, floating: floating, necked: necked).opacity(reduceMotion ? 0 : lit).allowsHitTesting(false)
+                .padding(.top, necked ? layout.neck : 0)
+            if necked {
+                let c = NotchNeck.curve
+                // One point into the panel, so no seam shows between them.
+                NotchNeck().fill(Self.page)
+                    .frame(width: layout.notchWidth + 2 * c, height: layout.neck + 1)
+                    // The panel is centred in the window, so the neck sits at its notch from the middle.
+                    .offset(x: layout.neckX - layout.frame.width / 2)
+                    .allowsHitTesting(false)
+            }
             VStack(spacing: 8) {
                 panel.frame(width: layout.frame.width, height: layout.frame.height)
                 controls.frame(height: Self.pill)
                 tipLabel.frame(height: Self.tipRoom - 8)
             }
-            .padding(.top, floating ? Self.margin : 0)
+            .padding(.top, floating ? Self.margin : (necked ? layout.neck : 0))
             .onHover { h in withAnimation(.easeOut(duration: 0.16)) { hover = h } }
         }
         .frame(width: size.width, height: size.height, alignment: .top)
         .onAppear {
-            guard glow else { return }
+            guard glow, !reduceMotion else { return }
             // Calm: it swells, holds a moment, and fades.
             withAnimation(.easeOut(duration: 0.6)) { lit = 1 }
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.1) {
@@ -498,9 +536,9 @@ struct NotchView: View {
         let lineHeight = NotchPanel.line(size)
         let shown = CGFloat(max(1, lines))
         return ZStack(alignment: .top) {
-            NotchVoiceLight(width: layout.frame.width)
+            NotchVoiceLight(reduceMotion: reduceMotion, width: layout.frame.width)
             VStack(spacing: 0) {
-                status.frame(height: top)
+                if floating { status.frame(height: Self.strip) }
                 Prompter(text: .constant(app.promptText), contentKey: "notch#" + app.promptKey, fontSize: size,
                          scrolling: app.scrolling && !hover, speed: app.speed * size / max(app.fontSize, 1),
                          editable: false, resetToken: app.resetToken, dark: true,
@@ -518,17 +556,16 @@ struct NotchView: View {
                         if case .countdown(let n) = app.phase {
                             Text("\(n)").font(.system(size: 34, weight: .bold, design: .rounded)).foregroundStyle(.white)
                                 .frame(maxWidth: .infinity, maxHeight: .infinity).background(.black)
-                        } else if introOn {
-                            introCard
                         } else if app.promptText.isEmpty {
                             Text("Write a script in Takes, and it shows here.")
                                 .font(Theme.sans(13)).foregroundStyle(.white.opacity(0.55))
                         }
                     }
+                if !floating { status.frame(height: Self.strip) }
             }
         }
-        .background(NotchShape(floating: floating).fill(Self.fill(band: layout.band, height: layout.frame.height)))
-        .clipShape(NotchShape(floating: floating))
+        .background(NotchShape(floating: floating, necked: necked).fill(Self.fill(band: layout.band, height: layout.frame.height)))
+        .clipShape(NotchShape(floating: floating, necked: necked))
         .environment(\.colorScheme, .dark)
         // The panel draws a new view for the new size: not in the middle of this one's update.
         .onChange(of: lines) { DispatchQueue.main.async { NotchPanel.shared.place() } }
@@ -536,18 +573,12 @@ struct NotchView: View {
         .onChange(of: fontSize) { DispatchQueue.main.async { NotchPanel.shared.place() } }
         .onChange(of: mono) { DispatchQueue.main.async { NotchPanel.shared.place() } }
         .onChange(of: width) { DispatchQueue.main.async { NotchPanel.shared.place() } }
-        .onChange(of: introOn) { _, on in DispatchQueue.main.async { NotchPanel.shared.place(glow: on) } }
-        .onChange(of: introOn, initial: true) { _, on in
-            let tour = on && app.notchOpen
-            DispatchQueue.main.async { if app.notchTour != tour { app.notchTour = tour } }
-        }
     }
 
-    /// Beside the camera: the take's time on the left, the voice meter on the right. Never over
-    /// the text. Off the notch, a grip in the middle to drag the panel by.
+    /// Below the words: the take's time on the left, voice meter on the right. A floating panel
+    /// keeps this row on top, with its drag grip in the middle.
     private var status: some View {
-        let wing = max(0, (layout.frame.width - layout.notchWidth) / 2)
-        return HStack(spacing: 0) {
+        HStack(spacing: 0) {
             HStack(spacing: 6) {
                 if case .recording(let since) = app.phase {
                     Circle().fill(Theme.danger).frame(width: 7, height: 7).shadow(color: Theme.danger.opacity(0.8), radius: 4)
@@ -560,71 +591,19 @@ struct NotchView: View {
                 Spacer(minLength: 0)
             }
             .padding(.leading, 20)
-            .frame(width: layout.notchWidth > 0 ? wing : nil)
-            .frame(maxWidth: layout.notchWidth > 0 ? nil : .infinity)
-            if layout.notchWidth > 0 {
-                Spacer(minLength: 0)
-            } else if floating {
+            .frame(maxWidth: .infinity)
+            if floating {
                 Capsule().fill(.white.opacity(0.28)).frame(width: 36, height: 4)
             }
             HStack(spacing: 0) {
                 Spacer(minLength: 0)
-                if app.following && app.scrolling { NotchMeter() }
+                if app.following && app.scrolling { NotchMeter(reduceMotion: reduceMotion) }
             }
             .padding(.trailing, 20)
-            .frame(width: layout.notchWidth > 0 ? wing : nil)
-            .frame(maxWidth: layout.notchWidth > 0 ? nil : .infinity)
+            .frame(maxWidth: .infinity)
         }
         .background { if floating { WindowDragArea() } }
     }
-
-    private var introCard: some View {
-        let step = Self.intro[min(introStep, Self.intro.count - 1)]
-        let last = introStep == Self.intro.count - 1
-        return VStack(alignment: .leading, spacing: 0) {
-            Text("QUICK TOUR · \(introStep + 1) OF \(Self.intro.count)")
-                .font(Theme.sans(10.5, .bold)).tracking(0.8).foregroundStyle(Theme.accent)
-                .padding(.horizontal, 8).frame(height: 20)
-                .background(Theme.accent.opacity(0.18), in: Capsule())
-            HStack(alignment: .center, spacing: 14) {
-                Image(systemName: step.icon).font(.system(size: 20, weight: .semibold)).foregroundStyle(.white)
-                    .frame(width: 46, height: 46)
-                    .background(Theme.accent, in: Circle())
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(step.title).font(Theme.sans(17, .semibold)).foregroundStyle(.white)
-                    Text(step.text).font(Theme.sans(13)).foregroundStyle(.white.opacity(0.7))
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            .padding(.top, 12)
-            Spacer(minLength: 8)
-            HStack(spacing: 10) {
-                Button("Skip tour") { introStep = Self.intro.count }
-                    .buttonStyle(.plain).font(Theme.sans(12)).foregroundStyle(.white.opacity(0.5))
-                    .opacity(last ? 0 : 1)
-                Spacer()
-                Button { withAnimation(Theme.motion) { introStep += 1 } } label: {
-                    HStack(spacing: 5) {
-                        Text(last ? "Start using it" : "Next")
-                        if !last { Image(systemName: "arrow.right").font(.system(size: 10, weight: .bold)) }
-                    }
-                    .font(Theme.sans(12.5, .semibold)).foregroundStyle(.white)
-                    .padding(.horizontal, 14).frame(height: 28)
-                    .background(Theme.accent, in: Capsule())
-                    .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(.horizontal, 24).padding(.top, 10).padding(.bottom, 10)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(.black)
-    }
-
-    /// During the tour, the buttons a step does not name go dim.
-    private func dim(_ id: String) -> Double { introOn && !ring(id) ? 0.3 : 1 }
-
-    private func ring(_ id: String) -> Bool { introOn && Self.intro[introStep].buttons.contains(id) }
 
     /// Before a take: every control, always in sight. During it: none, and pause and stop when
     /// you point at the panel (2026-10-29: buttons over a take only pull the eye off the lens).
@@ -632,9 +611,9 @@ struct NotchView: View {
     /// words, its other controls come when you point at it, and none of the pill's come twice
     /// (2026-10-29: "overwhelming and redundant" in a screen recording).
     @ViewBuilder private var controls: some View {
-        let quiet = app.screenPillOpen && !introOn
+        let quiet = app.screenPillOpen
         if !app.isRecording, !quiet || hover {
-            pillBox { allButtons }.transition(.opacity.combined(with: .offset(y: -6)))
+            pillBox { allButtons }.transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: -6)))
         } else if hover, case .recording = app.phase {
             pillBox {
                 button(app.scrolling ? "pause.fill" : "play.fill", app.scrolling ? "Pause the text" : "Go on with the text") {
@@ -642,7 +621,7 @@ struct NotchView: View {
                 }
                 if !app.screenPillOpen { record }
             }
-            .transition(.opacity.combined(with: .offset(y: -6)))
+            .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: -6)))
         } else {
             Color.clear
         }
@@ -658,8 +637,7 @@ struct NotchView: View {
     }
 
     @ViewBuilder private var allButtons: some View {
-        // The tour still points at it.
-        if !app.screenPillOpen || introOn {
+        if !app.screenPillOpen {
             record
             divider
         }
@@ -701,7 +679,6 @@ struct NotchView: View {
         button(floating ? "pip.enter" : "pip.exit", floating ? "Back to the notch" : "Move it off the notch. Drag it by its top.") {
             NotchPanel.shared.setFloating(!floating)
         }
-        button("questionmark", "Take the quick tour again", id: "tour") { introStep = 0 }
         if !app.screenPillOpen {
             button("xmark", "Close. The waveform in the menu bar opens it again (⌥⌘N).") { close() }
         }
@@ -734,8 +711,7 @@ struct NotchView: View {
             .frame(width: 28, height: 28).contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .overlay { if ring("record") { Ring().frame(width: 30, height: 30) } }
-        .opacity(dim("record"))
+        .accessibilityLabel(app.isRecording ? "Stop the take" : "Record a take with your camera and mic")
         .onHover { tipFor(app.isRecording ? "Stop the take" : "Record a take with your camera and mic", $0) }
         .animation(Theme.motion, value: app.isRecording)
     }
@@ -755,8 +731,7 @@ struct NotchView: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .overlay { if ring(id) { Ring().frame(width: 30, height: 30) } }
-        .opacity(id == "tour" ? 1 : dim(id))
+        .accessibilityLabel(help)
         .onHover { tipFor(help, $0) }
     }
 }
@@ -766,13 +741,14 @@ struct NotchView: View {
 /// second, not the text.
 struct NotchVoiceLight: View {
     @Environment(AppModel.self) private var app
+    let reduceMotion: Bool
     let width: CGFloat
     /// A test draws the light at this level without a microphone.
     nonisolated(unsafe) static var testLevel: Double?
 
     var body: some View {
-        let on = Self.testLevel != nil || (app.following && app.scrolling)
-        let level = Self.testLevel ?? (on ? Double(app.voice.level) : 0)
+        let on = !reduceMotion && (Self.testLevel != nil || (app.following && app.scrolling))
+        let level = on ? Self.testLevel ?? Double(app.voice.level) : 0
         let w = min(width * 0.62, 360)
         Ellipse()
             .fill(RadialGradient(colors: [Theme.accent, Theme.accent.opacity(0.6), Theme.accent.opacity(0)],
@@ -783,20 +759,21 @@ struct NotchVoiceLight: View {
             .opacity(on ? max(0.1, min(1, level * 1.2)) : 0)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
             .offset(y: 82)
-            .animation(.linear(duration: 0.12), value: level)
-            .animation(.easeOut(duration: 0.4), value: on)
+            .animation(reduceMotion ? nil : .linear(duration: 0.12), value: level)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.4), value: on)
             .allowsHitTesting(false)
     }
 }
 
-/// Five small bars beside the camera that move with your voice while Takes listens.
+/// Five small bars in the status row that move with your voice while Takes listens.
 struct NotchMeter: View {
     @Environment(AppModel.self) private var app
+    let reduceMotion: Bool
     private static let shape: [Double] = [0.55, 0.9, 1, 0.75, 0.5]
 
     var body: some View {
-        let level = Double(app.voice.level)
-        let talking = level > 0.08
+        let talking = app.voice.level > 0.08
+        let level = reduceMotion ? 0 : Double(app.voice.level)
         HStack(spacing: 2.5) {
             ForEach(Self.shape.indices, id: \.self) { i in
                 Capsule().fill(talking ? Theme.accent : .white.opacity(0.35))
@@ -804,7 +781,7 @@ struct NotchMeter: View {
             }
         }
         .frame(height: 16)
-        .animation(.linear(duration: 0.1), value: level)
+        .animation(reduceMotion ? nil : .linear(duration: 0.1), value: level)
     }
 }
 
@@ -817,17 +794,6 @@ struct WindowDragArea: NSViewRepresentable {
     final class Grip: NSView {
         override var mouseDownCanMoveWindow: Bool { true }
         override func mouseDown(with event: NSEvent) { window?.performDrag(with: event) }
-    }
-}
-
-/// A soft pulsing ring round the button an intro step talks about.
-private struct Ring: View {
-    @State private var big = false
-    var body: some View {
-        Circle().strokeBorder(Theme.accent, lineWidth: 2)
-            .scaleEffect(big ? 1.12 : 0.92).opacity(big ? 0.5 : 1)
-            .allowsHitTesting(false)
-            .onAppear { withAnimation(.easeInOut(duration: 0.8).repeatForever(autoreverses: true)) { big = true } }
     }
 }
 

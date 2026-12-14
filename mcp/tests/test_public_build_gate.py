@@ -1,12 +1,12 @@
 """Run the build gate with fake toolchains; never build or touch the user's cache."""
 import os
-from pathlib import Path
 import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 
 
 SOURCE = Path(__file__).resolve().parents[2] / "scripts/public/check-public-build.sh"
@@ -31,7 +31,8 @@ class PublicBuildGate(unittest.TestCase):
         self.stub("seq", "printf '1\\n2\\n'")
         self.stub("sleep", ":")
         self.stub("git", 'echo git >> "$HOME/touched"; case "$*" in *--git-path*) echo index;; *write-tree*) echo tree;; esac')
-        self.stub("python3", 'if [[ "$*" == *export.py* ]]; then mkdir -p "${@: -2:1}/copy"; fi')
+        self.stub("phone-logic", 'if [[ -n "${PHONE_LOGIC_ERROR:-}" ]]; then echo "$PHONE_LOGIC_ERROR"; exit 1; fi')
+        self.stub("python3", 'if [[ "$*" == *export.py* ]]; then out="${@: -2:1}"; mkdir -p "$out/ios"; printf "#!/bin/bash\\nexec phone-logic\\n" > "$out/ios/check-scroll.sh"; chmod +x "$out/ios/check-scroll.sh"; fi')
         self.stub("rsync", ":")
         self.stub("swift", 'if [[ -n "${SWIFT_ERROR:-}" ]]; then printf "%s\\n" "$SWIFT_ERROR"; exit 1; fi')
         self.stub("xcode-select", 'echo /Library/Developer/CommandLineTools')
@@ -64,6 +65,14 @@ class PublicBuildGate(unittest.TestCase):
         self.assertIn("Full log:", result.stderr)
         self.assertEqual((self.cache / "mac.log").read_text(), "toolchain disappeared\n")
         self.assertFalse(Path(str(self.cache) + ".lock").exists())
+
+    def test_public_phone_logic_failure_stops_the_gate_and_keeps_its_log(self):
+        self.env["PHONE_LOGIC_ERROR"] = "private source is missing"
+        result = self.run_gate()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("phone logic checks", result.stderr)
+        self.assertEqual((self.cache / "phone-logic.log").read_text(), "private source is missing\n")
+        self.assertFalse((self.cache / "mac.log").exists())
 
     def test_large_failure_log_does_not_abort_diagnostics(self):
         # The same 210 KB (well over pipe capacity), without 10,000 shell printf calls.

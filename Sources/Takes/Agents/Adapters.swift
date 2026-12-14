@@ -35,8 +35,9 @@ struct CodexAdapter: AgentAdapter {
 
     func arguments(_ r: AgentRequest) -> [String] {
         // Codex has no switch to turn its tools off: read-only is the least it gets.
+        // mcp_servers={} leaves out configured MCP servers on background runs (2026-12-11).
         var a = ["exec", "--json", "--skip-git-repo-check", "--ephemeral", "-s", "read-only",
-                 "-c", "approval_policy=\"never\""]
+                 "-c", "approval_policy=\"never\"", "-c", "mcp_servers={}"]
         if let m = Agents.model(.codex, r.speed) { a += ["-m", m] }
         return a + ["-"]
     }
@@ -69,7 +70,9 @@ struct PiAdapter: AgentAdapter {
     var kind: AgentKind { .pi }
 
     func arguments(_ r: AgentRequest) -> [String] {
-        ["-p", "--mode", "json", "--no-session"] + (r.tools == .read ? ["--tools", "read"] : ["--no-tools"])
+        // Strip extensions, MCP, skills and prompt templates on background runs (2026-12-11).
+        ["-p", "--mode", "json", "--no-session", "--no-extensions", "--no-mcp", "--no-skills", "--no-prompt-templates"]
+            + (r.tools == .read ? ["--tools", "read"] : ["--no-tools"])
     }
 
     func reply(out: String, err: String, status: Int32) -> AgentReply {

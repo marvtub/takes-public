@@ -10,7 +10,13 @@ Takes cuts the takes (`rough_cut`, `cut_take`) and builds each version of the ed
 are in `references/ffmpeg-recipes.md`. Title cards, lower thirds, animated captions and other motion
 graphics are HyperFrames compositions: see [Motion graphics](#motion-graphics-hyperframes).
 
-## The one rule
+## Editing defaults
+
+**Keep the original footage colour.** On the first cut and later edits, skip colour correction,
+grading, LUTs and automatic enhancements unless the user explicitly asks for them. A style,
+a caption request or “polish this” is not permission. Use the style palette for graphics and text.
+When copying a template, leave out any filters or vignettes it applies to the footage. Keep an
+already approved grade on revisions.
 
 **A command that ran proves nothing about how it looks.** Text truncates, fonts fall back,
 captions land late, crops cut off heads, all without an error. After any cut, crop, text or
@@ -33,13 +39,13 @@ time in a chat; `get_rules area=edit,thumbnail` gives them all. A rule the user 
    line them up by their audio if they drift.
 4. **`stills/` and `assets/` belong to the user.** Read them, never write there. `stills/` holds
    frames the user saved from a take: try them first for the thumbnail.
-5. **Style:** call `get_library session=<session>` before you design captions, a thumbnail or a
+5. **Style:** call `library action=get session=<session>` before you design captions, a thumbnail or a
    title. Use its `tokens` (colours, type) and `template` if the user picked a style. No style:
    use plain, readable defaults (see below).
 6. **Music and sound effects:** mix them into a new version of the edit with ffmpeg, under the
    voice. Takes plays only the file: it never adds a song or an effect while a video plays, so
    what the user hears is what posts. Find files with `list_music` (`tag` narrows it to the user's
-   tags, such as Education; tag new finds with `tag_sounds`). The Sound page's Use button
+   tags, such as Education; tag new finds with `list_music action=tag`). The Sound page's Use button
    sends you the file, and for an effect the video and second. No song asked for: suggest two
    or three from `list_music` and ask first. Nothing fits, or the user describes a song:
    `make_music` makes one with ElevenLabs (seconds = the edit's length) into the Made tab;
@@ -87,7 +93,7 @@ synced `_work` clip and `.wav`, or from the take with the `audio_offset_s` that 
    line once (the last full try) and drops false starts, stutters, ums and long pauses. It returns
    the clip, `cut` (the segments), `dropped` (each with `why`) and `missing` (script lines that no
    take has). Show the user the clip with `open_in_app` and tell them in plain words what you
-   dropped and what is missing. The rough cut is only a first draft: improve it freely.
+   dropped and what is missing. Refine the timing without changing the footage colour.
 2. **Any other cut:** `cut_take` with `segments: [{take, in, out}]`, seconds of the take. To
    change the rough cut, edit its `cut` and send it to `cut_take`. A cut point inside a word moves
    to the word's edge (`moved`). The clean voice goes in when `clean_voice` is done.
@@ -121,7 +127,7 @@ These tools need an ElevenLabs key in Takes › Plugins › Voices. When a tool 
 tell the user to open that page. Each call costs ElevenLabs characters (about one per letter), so
 make one call per ask.
 
-- **Fix what was said:** `fix_words` with `take` (or `file`), `old` (the words exactly as said; the
+- **Fix what was said:** `voiceover action=fix` with `take` (or `file`), `old` (the words exactly as said; the
   transcript has them) and `new`. Takes says the new words in the voice, using the sentences around
   them so the tone matches. It cuts them in at the word edges, using the take's cleaned voice when
   there is one. When the new words fit the old time (0.8–1.25×), the result is the same length as
@@ -131,11 +137,11 @@ make one call per ask.
 - **Voice-over:** `voiceover` reads `text`, or by default `script.md`. It writes
   `generated/<name>-vN.wav` at −14 LUFS. Treat it like a cleaned voice: trim, fade and mix it, but
   do not compress it again.
-- **Another voice:** `change_voice` says a take or a part of it (`start`/`end`) again in another
+- **Another voice:** `voiceover action=change` says a take or a part of it (`start`/`end`) again in another
   voice, with the same words and timing.
 - **Voices:** `voice` takes a name or the start of one. Leave it out to use the default voice the
   user picked. `voices` lists the voices, and `voices search=...` finds voices in the ElevenLabs
-  library. `design_voice` makes three samples from a description for the user to choose from.
+  library. `voices action=design` makes three samples from a description for the user to choose from.
 
 ## Cut
 
@@ -160,7 +166,7 @@ skill owns the edit; HyperFrames makes only the layers that go over it.
 
 - **Not installed** (no `hyperframes` skill): tell the user to switch on HyperFrames in Takes ›
   Plugins › Skills, then go on with plain ffmpeg text for now. Rendering needs Node.js (`npx`).
-- **Style first:** `get_library session=<session>` gives the style's tokens (colours, fonts) and its
+- **Style first:** `library action=get session=<session>` gives the style's tokens (colours, fonts) and its
   saved parts (title cards, lower thirds, captions). Start from a saved part when one fits. Write
   new ones in the style's tokens.
 - **Where:** the composition goes in `_edit/<name>/`. Read the `hyperframes` skill before you
@@ -178,7 +184,7 @@ skill owns the edit; HyperFrames makes only the layers that go over it.
   `src/` into `_edit/<name>/` and change the copy; set its frame (`data-width`/`data-height`) to the
   edit's size, since each effect lays itself out for 9:16, 4:5, 1:1 or 16:9. Never add an effect by yourself, and do not let
   them shape a design the user did not ask for. Asked for ideas, you may name one that fits.
-- **Keep what works:** after the user likes a part, `save_to_library` with the render, a one-line
+- **Keep what works:** after the user likes a part, `library action=save` with the render, a one-line
   `note` and `source_dir` (the composition), so the next video starts from it.
 
 ## Fast full-picture renders and 3D (Raea, optional)
@@ -203,12 +209,14 @@ it covers the cut while `render_edit` keeps the voice, music, sound and loudness
 render as always. Not installed (no `raea` command): tell the user to switch on Raea in Takes ›
 Plugins › Skills; never run raea's own installer.
 
-## Reframe, grade, captions
+## Reframe, captions and sound
 
 - **9:16 reframe:** crop around the face, not the frame centre. Keep head and shoulders in every
   frame, never cut the top of the head or the chin. Check stills at several points in the take.
   A 9:16 cut gets its own name (`<slug>-vertical`).
-- **Grade:** stay close to the raw footage. Small contrast and saturation changes at most.
+- **Colour correction, only on request:** test the requested change on a short sample. Show matching
+  before and after frames in representative lighting. Check skin tones, whites and shadows before
+  applying it across the video. If only a caption is hard to read, change the caption instead.
 - **Captions:** build them from the word times of the *final* edit, not the raw take. Short lines
   (2–5 words), sentence case, a bold sans-serif font, white with a dark outline or shadow, in the
   lower third and clear of the face. Each line appears on its first word. Burn them with the
@@ -218,7 +226,7 @@ Plugins › Skills; never run raea's own installer.
 - **Final mux:** add `-map_chapters -1 -dn`. Some music files carry chapter tracks that make the
   video report the wrong length.
 
-Order that works: cut, then reframe, then grade, then audio, then captions.
+Default order: cut, reframe, audio, captions.
 
 ## Where files go
 
@@ -282,11 +290,11 @@ image area, or on selected script text. `get_session` shows `open_comments`.
    full, give the new rule `merge_into` (the closest rule) and `merged` (one sentence for both):
    the user approves the merge on the Feedback board. When a rule comes back again and a number can test it
    (loudness, peak, pauses, length), give it a `check` with `set_rule`.
-4. Script comments: fix with `update_session` or `update_variant`, then reply.
+4. Script comments: fix with `update_session` or `variants action=update`, then reply.
 
 ## When it is live
 
-When the user says the video is posted, call `set_published` with `session`, `platform` and
+When the user says the video is posted, call `set_post_status action=published` with `session`, `platform` and
 `url`, once per platform. Do not delete session files yourself: the user cleans up in the app.
 
 ## Report back

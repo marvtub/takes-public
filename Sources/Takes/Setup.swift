@@ -34,6 +34,23 @@ final class Setup {
     var left: Int { [agent, signedIn, ffmpeg, devTools].filter { $0 != .ok }.count }
 
     nonisolated static var home: String { FileManager.default.homeDirectoryForCurrentUser.path }
+
+    /// A tool can start Takes with its own HOME and TMPDIR (2026-11-27: a test fixture's
+    /// `open takes://…` started the real app with a scratch HOME). Every agent Takes runs inherits
+    /// them, so `claude auth status` looked in an empty home and Finish setup asked to sign in again
+    /// after each sign-in. Takes always works for the user who is logged in: their own home.
+    nonisolated static func restoreHome() {
+        guard let pw = getpwuid(getuid()), let dir = pw.pointee.pw_dir else { return }
+        for (k, v) in homeFixes(env: ProcessInfo.processInfo.environment, home: String(cString: dir)) {
+            if let v { setenv(k, v, 1) } else { unsetenv(k) }
+        }
+    }
+
+    /// The changes when HOME is not the user's home: HOME back, TMPDIR gone (macOS gives the user's own).
+    nonisolated static func homeFixes(env: [String: String], home: String) -> [String: String?] {
+        guard let h = env["HOME"], h != home else { return [:] }
+        return ["HOME": home, "TMPDIR": nil]
+    }
     nonisolated static var localBin: String { home + "/.local/bin" }
 
     /// ffmpeg or ffprobe: Homebrew, the usual places, or the copy Takes downloads.

@@ -399,24 +399,45 @@ struct SkillsSettings: View {
     @State private var fetching: String?
     /// Packs whose tool (Node.js) this Mac lacks, found in the background.
     @State private var lacking: Set<String> = []
+    @Environment(\.boardLayouts) private var layouts
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            ForEach(Array(packs.enumerated()), id: \.element.id) { i, p in
-                if i > 0 { Rule().opacity(0.5) }
-                row(p)
+            // Mod sections (board settings.skills, 2026-11-11): switches and the Add field stay native.
+            BoardSections(board: "settings.skills", available: Self.sectionIDs, region: "list", snapshots: { snapshots }) { id in
+                switch id {
+                case "settings.skills.packs":
+                    ForEach(Array(packs.enumerated()), id: \.element.id) { i, p in
+                        if i > 0 { Rule().opacity(0.5) }
+                        row(p)
+                    }
+                case "settings.skills.skills":
+                    ForEach(Array((catalog + added).enumerated()), id: \.element.id) { i, s in
+                        // The line under the packs goes with them when a layout hides them (2026-11-15).
+                        if i > 0 || (!packs.isEmpty && layouts.draws("settings.skills", ["settings.skills.packs"])) { Rule().opacity(0.5) }
+                        row(s)
+                    }
+                default:
+                    footer.padding(.vertical, 10)  // the line over it is the board's (BoardChromeTable)
+                }
             }
-            ForEach(Array((catalog + added).enumerated()), id: \.element.id) { i, s in
-                if i > 0 || !packs.isEmpty { Rule().opacity(0.5) }
-                row(s)
-            }
-            Rule().opacity(0.5)
-            footer.padding(.vertical, 10)
         }
         .task {
             reload()
             await checkTools()
         }
+    }
+
+    nonisolated static let sectionIDs = ["settings.skills.packs", "settings.skills.skills", "settings.skills.footer"]
+
+    private var snapshots: [String: [String: Any]] {
+        ["settings.skills.packs": ["packs": packs.map { ["id": $0.id, "title": $0.title, "what": $0.what, "repo": $0.repo,
+                                                         "status": "\(packStatus[$0.id] ?? .missing)", "fetching": fetching == $0.id] as [String: Any] }],
+         "settings.skills.skills": ["skills": (catalog + added).prefix(50).map { ["name": $0.name, "folder": $0.folder.path,
+                                                                                "status": statuses[$0.name].map { "\($0)" } ?? NSNull()] as [String: Any] },
+                                    "count": catalog.count + added.count],
+         "settings.skills.footer": ["own": own.prefix(50).map(\.name), "own_count": own.count, "adding": adding, "busy": busy,
+                                    "note": note?.text ?? NSNull()]]
     }
 
     /// Packs whose tool this Mac lacks, again after a switch (Raea's switch installs its engine).

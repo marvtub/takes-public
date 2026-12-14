@@ -379,6 +379,31 @@ class Bases(Base):
         t.t_render_edit({"session": self.s, "recipe": {"name": "hook-tall", "cut": self.CUT}})
         self.assertEqual(len(started), 1)
 
+    def test_running_render_next_text_matches_caller(self):
+        self.stub_start()
+        old = {k: os.environ.get(k) for k in ("TAKES_CHAT", "TAKES_BOARD")}
+        self.addCleanup(lambda: [os.environ.__setitem__(k, v) if v is not None else os.environ.pop(k, None)
+                                 for k, v in old.items()])
+
+        os.environ.pop("TAKES_CHAT", None)
+        os.environ.pop("TAKES_BOARD", None)
+        outside = t.t_render_edit({"session": self.s, "recipe": {"name": "hook-a", "cut": self.CUT}})
+        self.assertEqual(outside["status"], "running")
+        self.assertIn("get_job id=%s wait_s=50 until it is done." % outside["job"], outside["next"])
+        self.assertIn("publish_edit render=%s" % outside["job"], outside["next"])
+
+        os.environ["TAKES_CHAT"] = "1"
+        in_chat = t.t_render_edit({"session": self.s, "recipe": {"name": "hook-b", "cut": self.CUT}})
+        self.assertEqual(in_chat["status"], "running")
+        self.assertIn("end your turn", in_chat["next"])
+        self.assertIn("Takes sends you a note when it ends", in_chat["next"])
+        self.assertNotIn("wait_s=50", in_chat["next"])
+        self.assertIn("publish_edit render=%s" % in_chat["job"], in_chat["next"])
+
+        os.environ["TAKES_BOARD"] = "performance"
+        board = t.t_render_edit({"session": self.s, "recipe": {"name": "hook-c", "cut": self.CUT}})
+        self.assertIn("get_job id=%s wait_s=50 until it is done." % board["job"], board["next"])
+
     def test_a_crop_larger_than_the_take_is_refused(self):
         self.stub_start()
         with self.assertRaises(ValueError) as e:
@@ -824,8 +849,20 @@ class Render(Base):
                           "accept": [{"rule": x.split(" ")[0], "why": "Music."} for x in r2["checks"].get("failed", [])]})
         v2 = self.recipe("edits/hook-v2.recipe.json")
         self.assertEqual(v2["parent"], "edits/hook-v1.mp4")
+        self.assertEqual(v1["picture"]["key"], v2["picture"]["key"])
+        self.assertFalse(any(t.picture_codec()[1] in c for c in v2["commands"]))
+        self.assertTrue(any("voice.wav" in " ".join(c) for c in v2["commands"]))
+        def streams(n):
+            path = os.path.join(self.s, "edits/hook-v%d.mp4" % n)
+            self.assertEqual(t.media_digest(path), (v1 if n == 1 else v2)["picture"]["sha256"])
+            data = subprocess.check_output([t.need_ffmpeg(), "-v", "error", "-i", path, "-map", "0", "-c", "copy",
+                                            "-f", "streamhash", "-"], text=True)
+            return [x for x in data.splitlines() if x.startswith(("0,", "1,"))]
+        a, b = streams(1), streams(2)
+        self.assertEqual(a[0], b[0])
+        self.assertNotEqual(a[1], b[1])
         allowed = {"music[0].gain_db", "parent", "edit", "made", "note", "render_id", "src", "fixed", "accepted",
-                   "started", "rendered", "commands", "checks", "inputs", "mix"}
+                   "started", "rendered", "commands", "checks", "inputs", "mix", "picture"}
         diff = {k if k.startswith("music") else re.split(r"[.\[]", k)[0] for k in t.recipe_diff(v1, v2)}
         self.assertTrue(diff <= allowed, diff - allowed)
         # Same recipe, same inputs: same commands (job paths aside) and the same loudness.
@@ -842,6 +879,46 @@ class Render(Base):
         t.write_meta(self.s, meta)
         r4 = self.render(base="hook", changes={"cover": None, "music": []})
         self.assertAlmostEqual(r4["length_s"], 4.0, delta=0.04)
+        v4 = self.recipe(os.path.join(t.RENDERS, r4["job"] + t.RECIPE_EXT))
+        self.assertTrue(any(t.picture_codec()[1] in c for c in v4["commands"]))
+
+    def test_picture_key_tracks_media_and_refuses_dynamic_pictures(self):
+        self.add_take()
+        p = os.path.join(self.s, "take-01-camera.mov")
+        image = self.thumb()
+        r = t.norm_recipe(self.s, {"name": "hook", "cut": self.CUT, "cover": {"image": image}})
+        def key():
+            return t.picture_key(self.s, r, [p], [t.take_clock(p)])
+        before = key()
+        self.assertTrue(before)
+        r["music"] = [{"file": "song"}]
+        self.assertEqual(before, key())
+        with open(os.path.join(self.s, image), "ab") as f:
+            f.write(b"changed")
+        self.assertNotEqual(before, key())
+        changed = key()
+        st = os.stat(p)
+        os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns + 1000000))
+        self.assertNotEqual(changed, key())
+        r["over"] = [{"file": image, "at": 0, "hide_in_silence": True}]
+        self.assertIsNone(key())
+        r["over"] = []
+        r["zoom"] = {"auto": True}
+        self.assertIsNone(key())
+        r["zoom"] = {}
+        r["cut"][0]["kind"] = "screen"
+        self.assertIsNone(key())
+
+    def test_changed_parent_falls_back_to_full_render(self):
+        self.add_take()
+        r = self.render(recipe={"name": "hook", "cut": self.CUT})
+        t.t_publish_edit({"session": self.s, "render": r["job"], "note": "First cut.",
+                          "accept": [{"rule": x.split(" ")[0], "why": "Fixture."} for x in r["checks"].get("failed", [])]})
+        with open(os.path.join(self.s, "edits/hook-v1.mp4"), "ab") as f:
+            f.write(b"changed")
+        r2 = self.render(base="hook", changes={"music": [{"file": self.music()}]})
+        v2 = self.recipe(os.path.join(t.RENDERS, r2["job"] + t.RECIPE_EXT))
+        self.assertTrue(any(t.picture_codec()[1] in c for c in v2["commands"]))
 
     def test_steps_and_an_alpha_layer(self):
         self.add_take()

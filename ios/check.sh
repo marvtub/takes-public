@@ -24,6 +24,9 @@ if [[ -f TakesPhone/Private/ArticleSchemeRequests.swift ]]; then
     swiftc TakesPhone/Private/ArticleSchemeRequests.swift tests/ArticleSchemeRequestsTests.swift \
       -o "$ARTICLE_CHECK_TMP/article-scheme-requests"
     "$ARTICLE_CHECK_TMP/article-scheme-requests"
+    swiftc TakesPhone/Private/ArticleRenderState.swift tests/ArticleRenderStateTests.swift \
+      -o "$ARTICLE_CHECK_TMP/article-render-state"
+    "$ARTICLE_CHECK_TMP/article-render-state"
   )
 fi
 xcodegen generate -q
@@ -38,7 +41,8 @@ standin() {
 if [[ "${1:-}" == "offline" || "${1:-}" == "chat" || "${1:-}" == "parity" ]]; then
   standin "${PORT:-8798}"
   if [[ "$1" == "chat" ]]; then
-    ONLY=(-only-testing:TakesPhoneUITests/ScreensTests/testChatStaysPut)
+    ONLY=(-only-testing:TakesPhoneUITests/ScreensTests/testChatStaysPut
+          -only-testing:TakesPhoneUITests/ScreensTests/testEarlierMessagesKeepReadingPlace)
   elif [[ "$1" == "parity" ]]; then
     ONLY=(-only-testing:TakesPhoneUITests/${2:-ParityTests})
   else

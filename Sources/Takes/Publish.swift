@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 // A session is "published" once its video is live on social media. The user marks it in the header
-// (or Claude does, with the MCP tool set_published). Then "Clean up" trashes what is no longer
+// (or Claude does, with the MCP tool set_post_status action=published). Then "Clean up" trashes what is no longer
 // needed: by default everything except the newest edit, after a confirmation sheet where he can
 // pick what else to keep.
 //
@@ -13,7 +13,7 @@ struct Post: Codable, Hashable {
     var platform: String?
     var url: String?
     var at: Date
-    /// Numbers over time, oldest first. Claude adds one with set_post_stats.
+    /// Numbers over time, oldest first. Claude adds one with set_post_status action=stats.
     var stats: [PostStat]?
 
     var label: String { platform ?? "Published" }

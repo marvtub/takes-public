@@ -89,9 +89,6 @@ struct BoardRail: View {
         .frame(maxHeight: .infinity, alignment: .top)
         // The session list's post dots read the post plan.
         .onAppear { app.posts.scanInBackground(app.library.root) }
-        .onReceive(NotificationCenter.default.publisher(for: .takesFilesChanged)) { n in
-            if let paths = n.object as? [String], PostQueue.matters(paths) { app.posts.scanInBackground(app.library.root) }
-        }
     }
 }
 
@@ -148,12 +145,7 @@ struct PerformanceRail: View {
         let reach = board.items.compactMap(\.post.latest?.reach).reduce(0, +)
         RailButton(icon: "chart.bar.xaxis", title: reach > 0 ? "Performance · \(Num.short(reach))" : "Performance",
                    key: "⇧⌘J", selected: selected, action: open)
-            .onAppear { board.scan(app.library.root) }
-            .onReceive(NotificationCenter.default.publisher(for: .takesFilesChanged)) { n in
-                if let paths = n.object as? [String], PerfBoard.matters(paths, root: app.library.root) {
-                    board.scan(app.library.root)
-                }
-            }
+            .onAppear { board.scan(app.library.root, grouped: app.library.grouped) }
     }
 }
 

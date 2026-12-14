@@ -11,7 +11,7 @@ import SwiftUI
 //
 // The number in front of a folder only sets the order. Each clip carries its description and
 // keywords in its own metadata (title, description, keywords), written when Gemini sorted the
-// clips; the MCP's list_broll reads the same tags. "Add to session" puts an APFS clone in
+// clips; the MCP's broll action=list reads the same tags. "Add to session" puts an APFS clone in
 // <session>/broll/, so it shows on the Assets tab and costs no disk space.
 
 struct BrollClip: Identifiable, Hashable {
@@ -95,9 +95,21 @@ enum BrollLib {
     // MARK: Info and frames
 
     @MainActor private static var infos: [URL: BrollInfo] = [:]
-    @MainActor private static var posters: [URL: NSImage] = [:]
+    /// Bounded so browsing a large B-roll library does not retain hundreds of MB of decoded frames (2026-12-11).
+    @MainActor static let posterCacheLimit = 128
+    @MainActor private static let posters: NSCache<NSURL, NSImage> = {
+        let c = NSCache<NSURL, NSImage>()
+        c.countLimit = posterCacheLimit
+        c.totalCostLimit = 64 * 1024 * 1024
+        return c
+    }()
 
-    @MainActor static func cachedPoster(_ url: URL) -> NSImage? { posters[url] }
+    @MainActor static func cachedPoster(_ url: URL) -> NSImage? { posters.object(forKey: url as NSURL) }
+    @MainActor static func storePoster(_ img: NSImage, for url: URL) {
+        let cost = max(1, Int(img.size.width) * Int(img.size.height) * 4)
+        posters.setObject(img, forKey: url as NSURL, cost: cost)
+    }
+    @MainActor static func clearPosterCache() { posters.removeAllObjects() }
     @MainActor static func cachedInfo(_ url: URL) -> BrollInfo? { infos[url] }
 
     @MainActor static func info(_ url: URL) async -> BrollInfo {
@@ -119,7 +131,7 @@ enum BrollLib {
 
     /// A frame a third of the way in, at most 480 px.
     @MainActor static func poster(_ url: URL) async -> NSImage? {
-        if let hit = posters[url] { return hit }
+        if let hit = cachedPoster(url) { return hit }
         let asset = AVURLAsset(url: url)
         let secs = (try? await asset.load(.duration).seconds) ?? 0
         let gen = AVAssetImageGenerator(asset: asset)
@@ -128,7 +140,7 @@ enum BrollLib {
         let at = CMTime(seconds: secs.isFinite && secs > 0 ? secs / 3 : 0, preferredTimescale: 600)
         guard let cg = try? await gen.image(at: at).image else { return nil }
         let img = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
-        posters[url] = img
+        storePoster(img, for: url)
         return img
     }
 
@@ -250,30 +262,64 @@ struct BrollPane: View {
 
     var body: some View {
         let _ = Perf.body("BrollPane")
+        let ids = Self.sectionIDs(empty: folders.isEmpty, folder: openFolder != nil, playing: playing != nil)
         VStack(alignment: .leading, spacing: 0) {
-            header
-            if folders.isEmpty {
-                empty
-            } else if let open, let f = folders.first(where: { $0.url == open }) {
-                clips(f)
-            } else {
-                grid
-            }
+            // Named sections (2026-11-11): a mod can hide, move or replace each one (mods/layouts/broll.json).
+            BoardSections(board: "broll", available: ids.page, snapshots: { sectionSnapshots }) { section($0) }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .overlay {
-            if let playing {
-                BrollPlayer(clip: playing, added: inSession.contains(playing.url.lastPathComponent),
-                            add: { add(playing) }, remove: { remove(playing) },
-                            trash: { trash(playing) }, close: { self.playing = nil })
-                    .transition(.opacity)
-            }
+            BoardSections(board: "broll", available: ids.over, snapshots: { sectionSnapshots }) { section($0) }
         }
         .animation(Theme.motion, value: playing)
         .task(id: doc.url) { scan() }
         .onFilesChanged(in: dir) { scan() }
         .onFilesChanged(in: BrollLib.sessionDir(doc.url)) { scanSession() }
         .onChange(of: shown) { _, on in if !on { playing = nil } }
+    }
+
+    /// The open folder, while it still exists.
+    private var openFolder: BrollFolder? { open.flatMap { o in folders.first { $0.url == o } } }
+
+    /// The sections on screen (2026-11-11): the page, then the player over it.
+    nonisolated static func sectionIDs(empty: Bool, folder: Bool, playing: Bool) -> (page: [String], over: [String]) {
+        (["broll.header", empty ? "broll.empty" : folder ? "broll.clips" : "broll.folders"], playing ? ["broll.player"] : [])
+    }
+
+    @ViewBuilder private func section(_ id: String) -> some View {
+        switch id {
+        case "broll.header": header
+        case "broll.empty": empty
+        case "broll.folders": grid
+        case "broll.clips": if let f = openFolder { clips(f) }
+        case "broll.player":
+            if let playing {
+                BrollPlayer(clip: playing, added: inSession.contains(playing.url.lastPathComponent),
+                            add: { add(playing) }, remove: { remove(playing) },
+                            trash: { trash(playing) }, close: { self.playing = nil })
+                    .transition(.opacity)
+            }
+        default: EmptyView()
+        }
+    }
+
+    /// What a mod reads as data.section, built only when a mod asks for a B-roll section (2026-11-11).
+    private var sectionSnapshots: [String: [String: Any]] {
+        let f = openFolder
+        let folderData: Any = f.map { ["name": $0.name, "path": $0.url.path] as [String: Any] } ?? NSNull()
+        func clip(_ c: BrollClip) -> [String: Any] {
+            ["title": c.title, "file": c.url.path, "month": c.month ?? NSNull(), "vertical": c.vertical ?? NSNull(),
+             "added": inSession.contains(c.url.lastPathComponent)]
+        }
+        return [
+            "broll.header": ["folder": folderData, "clips": folders.reduce(0) { $0 + $1.clips.count }, "folders": folders.count,
+                             "in_session": inSession.count, "library": dir.path],
+            "broll.empty": ["library": dir.path],
+            "broll.folders": ["folders": folders.prefix(50).map { ["name": $0.name, "path": $0.url.path, "count": $0.clips.count] as [String: Any] },
+                              "count": folders.count],
+            "broll.clips": ["folder": folderData, "clips": (f?.clips ?? []).prefix(50).map(clip), "count": f?.clips.count ?? 0],
+            "broll.player": ["clip": playing.map(clip) ?? NSNull()],
+        ]
     }
 
     private func scan() {
@@ -574,6 +620,22 @@ struct BrollPlayer: View {
     let trash: () -> Void
     let close: () -> Void
     @State private var info: BrollInfo?
+    static let detailsWidth: CGFloat = 280
+
+    var actions: some View {
+        VStack(alignment: .leading, spacing: DS.Space.s10) {
+            Button(added ? "Remove from session" : "Add to session", action: added ? remove : add)
+                .buttonStyle(AccentButtonStyle(kind: added ? .quiet : .accent))
+            HStack(spacing: DS.Space.s10) {
+                Button("Show in Finder") { NSWorkspace.shared.revealSoon([clip.url]) }
+                    .buttonStyle(AccentButtonStyle(kind: .quiet))
+                Spacer(minLength: 0)
+                Button(action: trash) { Image(systemName: "trash") }
+                    .buttonStyle(AccentButtonStyle(kind: .quiet))
+                    .help("Move this clip to the Trash (out of the library)")
+            }
+        }
+    }
 
     var body: some View {
         ZStack {
@@ -597,18 +659,9 @@ struct BrollPlayer: View {
                         Text(k).font(Theme.sans(11.5)).foregroundStyle(Theme.faint)
                     }
                     Spacer(minLength: 0)
-                    HStack(spacing: 10) {
-                        Button(added ? "Remove from session" : "Add to session", action: added ? remove : add)
-                            .buttonStyle(AccentButtonStyle(kind: added ? .quiet : .accent))
-                        Button("Show in Finder") { NSWorkspace.shared.revealSoon([clip.url]) }
-                            .buttonStyle(AccentButtonStyle(kind: .quiet))
-                        Spacer(minLength: 0)
-                        Button(action: trash) { Image(systemName: "trash") }
-                            .buttonStyle(AccentButtonStyle(kind: .quiet))
-                            .help("Move this clip to the Trash (out of the library)")
-                    }
+                    actions
                 }
-                .frame(width: 280)
+                .frame(width: Self.detailsWidth)
                 .frame(maxHeight: .infinity, alignment: .top)
             }
             .padding(24)

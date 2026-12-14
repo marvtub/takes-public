@@ -2,7 +2,7 @@ import SwiftUI
 
 /// Consistency (2026-10-09): a coach that helps you show up on the days you said you would.
 /// You pick your posting days and a time once, in a few taps; Takes keeps them in
-/// <root>/_library/plan.json, the same file the MCP reads (get_plan, set_plan). Each plan day in the
+/// <root>/_library/plan.json, the same file the MCP reads (plan action=get, plan action=set). Each plan day in the
 /// next two weeks is a slot. A ready, scheduled or posted post with a time on that day fills it.
 ///
 /// The board shows the next open slot, the buffer (filled slots before the first open one), the
@@ -15,7 +15,7 @@ import SwiftUI
 /// the takes streak on the phone, the team board.
 ///
 /// Plan (2026-10-10): the board is called Plan, and it plans videos too. A video card is a session
-/// put on a day (plan.json "videos", in order), by the chat (plan_video) or by dragging the card to
+/// put on a day (plan.json "videos", in order), by the chat (plan action=video) or by dragging the card to
 /// another day. A card covers its slot as planned; a post with a time fills it (2026-10-10: the
 /// buffer stayed 0 with seven videos planned, so cards count now). "Add a week" shows more
 /// weeks (plan.json "weeks", 2 to 12). The plugin id stays "consistency", for the files and the phone.
@@ -32,13 +32,13 @@ enum Consistency {
 
     static let plugin = TakesPlugin(
         id: "consistency", title: "Plan", icon: "calendar", key: "c",
-        help: "Plan your videos on a calendar. Pick the days you post, and Takes shows your next slot, your buffer and your streak (⇧⌘C)",
+        help: "Pick a posting goal in Basecamp or plan videos on a calendar (⇧⌘C)",
         badge: { _ in AnyView(EmptyView()) },
         board: { app in
             let root = app.library.root
             attach(app)
             let library = app.library
-            return AnyView(ConsistencyBoard(hub: app.chats, root: root, choices: { PlanChoice.all(library) },
+            return AnyView(ConsistencyBoard(hub: app.chats, root: root, library: library, choices: { PlanChoice.all(library) },
                                             open: { url in
                                                 app.board = nil
                                                 app.library.select(url)
@@ -59,25 +59,34 @@ enum Consistency {
         self.app = app
         ConsistencyStore.hub = app.chats
         ClaudeChat.boardContexts["consistency"] = { context(r) }
-        ClaudeChat.boardIntros["consistency"] = intro
+        ClaudeChat.boardIntros["consistency"] = (
+            title: "Pick your pace.",
+            line: "Basecamp tracks a posting goal. The calendar is optional.",
+            asks: [("What’s a good first goal?", "Help me choose a small posting goal for Basecamp. Don’t set up a schedule."),
+                   ("How do check-ins work?", "Explain what Basecamp counts and when to use I posted."),
+                   ("How does the calendar work?", "Explain the optional calendar in three short lines.")])
     }
 
-    /// What the empty Plan chat says and offers, on the Mac and the phone (2026-10-26).
+    /// The phone still opens the calendar.
     static let intro = (
         title: "Plan your next videos.",
         line: "Takes knows your posting days and your videos. It puts a video on each day, moves them when plans change, and says what to record next.",
-        asks: [("Fill my open days", "Put a video on each of my open posting days in the next two weeks with plan_video. Pick the ones closest to done first, and tell me why in one line each."),
+        asks: [("Fill my open days", "Put a video on each of my open posting days in the next two weeks with plan action=video. Pick the ones closest to done first, and tell me why in one line each."),
                ("What should I record next?", "Which video should I record next to keep my posting days covered? Pick one, with one line why."),
                ("How does Plan work?", "Explain the Plan board in four short lines: posting days, putting a video on a day, the week rings and the week streak.")])
 
     @MainActor static func context(_ root: URL) -> String {
-        """
-        The user is talking to you from the Plan board inside the Takes app: a calendar of the next weeks. \
-        It shows the posting days (get_plan; change them with set_plan when the user asks), a chart of videos \
+        let goal = Basecamp.shared(root).round.map { "\($0.count) of \($0.posts), \($0.period.title), \($0.dates)." } ?? "No goal yet."
+        return """
+        The Mac Plan board starts with Basecamp: a one-time commitment. \(goal) \
+        It counts published posts anywhere plus manual “I posted” check-ins. A check-in never schedules or publishes. \
+        Do not ask for days, platforms or videos unless the user asks for the separate calendar. \
+        The optional calendar shows the next weeks. \
+        It shows the posting days (plan action=get; change them with plan action=set when the user asks), a chart of videos \
         per week (posted, scheduled, planned, against the goal), the open posting days and the planned video \
-        cards. Each card says Posted or Scheduled from its post: when the user says a video went \
-        live, call set_post_status with status posted (and the url if given); the card turns green. \
-        Say "posting day", not "slot" or "buffer". Put a session on a day with plan_video \
+        cards. Only when the user identifies a specific Takes post as live, call set_post_status with status posted \
+        (and the url if given); the card turns green. Never do this for a manual Basecamp check-in. \
+        Say "posting day", not "slot" or "buffer". Put a session on a day with plan action=video \
         when the user asks to plan videos (several in one go is fine; a day with no slot is fine too); the user drags \
         the cards to change the order. Help fill the next open slot with what is there: a ready post \
         without a time, a draft close to done, or a quick take in a cheap format. Ask before you schedule \
@@ -470,11 +479,6 @@ enum CoachWords {
         s.takesThisWeek == 0 ? "No takes yet this week." : "\(s.takesThisWeek) take\(s.takesThisWeek == 1 ? "" : "s") this week."
     }
 
-    static func streakNote(_ s: ConsistencyStats) -> String {
-        if s.streak == 0 { return "Record one take this week to start" }
-        if !s.recordedThisWeek { return "One take this week keeps it going" }
-        return "\(s.takesThisWeek) take\(s.takesThisWeek == 1 ? "" : "s") this week"
-    }
 
     static func day(_ d: Date) -> String {
         let f = DateFormatter()
@@ -625,6 +629,7 @@ final class ConsistencyStore {
 struct ConsistencyBoard: View {
     var hub: ChatHub
     let root: URL
+    let library: Library
     /// The sessions the user can put on a day himself (a day's +).
     var choices: () -> [PlanChoice] = { [] }
     /// Opens a session (a card's click).
@@ -636,7 +641,7 @@ struct ConsistencyBoard: View {
     var body: some View {
         let target = ChatTarget(chat: hub.boardChat("consistency"), title: "Plan", session: nil)
         ChatSlot(hub: hub, target: target) {
-            ConsistencyPage(store: store, root: root, choices: choices, open: open, openPost: openPost)
+            ConsistencyPage(store: store, root: root, choices: choices, open: open, openPost: openPost, library: library)
         }
         .overlay(alignment: .bottomTrailing) {
             BoardChatCorner(hub: hub, target: target).padding(18)
@@ -665,66 +670,23 @@ struct ConsistencyPage: View {
     var openPost: (URL) -> Void = { _ in }
     /// Tests pass the brand file: they have no app bundle.
     var mascot: NSImage? = Mascot.image
+    var library: Library?
+    @State private var calendar: Bool?
+    private var camp: Basecamp { .shared(root) }
+    private var showsCalendar: Bool { calendar ?? (store.plan != nil && camp.round?.dismissed != false) }
     @State private var editing = false
     @State private var celebrate = false
 
     var body: some View {
+        let ids = Self.sectionIDs(loaded: store.loaded, plan: store.plan != nil && showsCalendar, editing: editing,
+                                  ready: Plugins.planReady != nil || !store.stats.readyWithoutTime.isEmpty)
         VStack(spacing: 0) {
-            if store.plan != nil || !store.loaded {
-                header
-                Rule()
-            }
+            BoardSections(board: "plan", available: ids.top, region: "top", snapshots: { snapshots }) { section($0) }
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     // A plugin's part at the top (2026-11-06, the admin Mods slot "plan").
-                    if let slot = Plugins.slot("plan", open: open) { slot }
-                    if store.loaded {
-                        if store.plan == nil {
-                            FirstPlan(mascot: mascot) { plan in
-                                store.save(root, plan)
-                                celebrate = true
-                            }
-                            .arrive(0)
-                        } else if editing {
-                            CommitCard(start: store.plan, first: false, root: root) { plan in
-                                store.save(root, plan)
-                                withAnimation(.page) { editing = false }
-                            } cancel: {
-                                withAnimation(.page) { editing = false }
-                            }
-                            .arrive(0)
-                        } else if let plan = store.plan {
-                            // The flame from Change days, on the page itself (the user, 2026-10-11).
-                            let level = FireLevel(days: plan.days.count)
-                            HStack(spacing: 16) {
-                                FireMascot(level: level, size: 58, image: mascot)
-                                    .onTapGesture { withAnimation(.page) { editing = true } }
-                                    .help("\(level.name). Click to change your days.")
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(CoachWords.headline(store.stats))
-                                        .font(Theme.display(26)).foregroundStyle(Theme.ink)
-                                        .swapIn(CoachWords.headline(store.stats))
-                                    Text("\(level.name). \(CoachWords.perMonth(plan.days.count))")
-                                        .font(Theme.sans(13)).foregroundStyle(Theme.muted)
-                                }
-                            }
-                            .arrive(0)
-                            PlanWeeks(weeks: store.stats.weeks, goal: store.stats.goal,
-                                      note: CoachWords.recording(store.stats), game: store.game, open: open)
-                                .card(padding: 16).arrive(1)
-                            SlotStrip(stats: store.stats, weeks: plan.weekCount, choices: choices, open: open,
-                                      place: { store.place(root, $0, on: $1, before: $2) },
-                                      remove: { store.remove(root, $0) },
-                                      setWeeks: { store.setWeeks(root, $0) })
-                                .card(padding: 16).arrive(2)
-                            // A plugin can show the posts themselves here (admin Ready posts, 2026-10-30).
-                            if let feed = Plugins.planReady {
-                                feed(PlanReadyContext(root: root, plan: plan, stats: store.stats, openPost: openPost)).arrive(3)
-                            } else if !store.stats.readyWithoutTime.isEmpty {
-                                ready.arrive(3)
-                            }
-                        }
-                    }
+                    if let slot = Plugins.slot("plan", open: open) { slot.boardChild("slot", board: "plan") }
+                    BoardSections(board: "plan", available: ids.page, region: "page", snapshots: { snapshots }) { section($0) }
                 }
                 .padding(.horizontal, 28).padding(.vertical, 22)
                 .frame(maxWidth: 1100, alignment: .leading)
@@ -741,6 +703,123 @@ struct ConsistencyPage: View {
         }
     }
 
+    // MARK: Mod sections (2026-11-11)
+
+    /// The sections on screen, in order: the heading over the scroll view (top), then the page.
+    /// The admin Mods slot "plan" stays above the page's sections.
+    nonisolated static func sectionIDs(loaded: Bool, plan: Bool, editing: Bool, ready: Bool) -> (top: [String], page: [String]) {
+        let top = plan || !loaded ? ["plan.header"] : []
+        guard loaded else { return (top, []) }
+        if !plan { return (top, ["plan.first"]) }
+        if editing { return (top, ["plan.edit"]) }
+        return (top, ["plan.headline", "plan.weeks", "plan.slots"] + (ready ? ["plan.ready"] : []))
+    }
+
+    @ViewBuilder private func section(_ id: String) -> some View {
+        switch id {
+        case "plan.header":
+            header  // its line is the board's (BoardChromeTable)
+        case "plan.first":
+            if showsCalendar {
+                Button("Back to Basecamp") { calendar = false }.buttonStyle(BracketButtonStyle())
+                FirstPlan(mascot: mascot) { plan in
+                    store.save(root, plan)
+                    celebrate = true
+                }.arrive(0)
+            } else {
+                BasecampView(camp: camp, library: library, mascot: mascot, calendar: { calendar = true })
+                    .arrive(0)
+            }
+        case "plan.edit":
+            CommitCard(start: store.plan, first: false, root: root) { plan in
+                store.save(root, plan)
+                withAnimation(.page) { editing = false }
+            } cancel: {
+                withAnimation(.page) { editing = false }
+            }
+            .arrive(0)
+        case "plan.headline":
+            if let plan = store.plan {
+                // The flame from Change days, on the page itself (the user, 2026-10-11).
+                let level = FireLevel(days: plan.days.count)
+                HStack(spacing: 16) {
+                    FireMascot(level: level, size: 58, image: mascot)
+                        .onTapGesture { withAnimation(.page) { editing = true } }
+                        .help("\(level.name). Click to change your days.")
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(CoachWords.headline(store.stats))
+                            .font(Theme.display(26)).foregroundStyle(Theme.ink)
+                            .swapIn(CoachWords.headline(store.stats))
+                        Text("\(level.name). \(CoachWords.perMonth(plan.days.count))")
+                            .font(Theme.sans(13)).foregroundStyle(Theme.muted)
+                    }
+                }
+                .arrive(0)
+            }
+        case "plan.weeks":
+            PlanWeeks(weeks: store.stats.weeks, goal: store.stats.goal,
+                      note: CoachWords.recording(store.stats), game: store.game, open: open)
+                .card(padding: 16).arrive(1)
+        case "plan.slots":
+            if let plan = store.plan {
+                SlotStrip(stats: store.stats, weeks: plan.weekCount, choices: choices, open: open,
+                          place: { store.place(root, $0, on: $1, before: $2) },
+                          remove: { store.remove(root, $0) },
+                          setWeeks: { store.setWeeks(root, $0) })
+                    .card(padding: 16).arrive(2)
+            }
+        case "plan.ready":
+            // A plugin can show the posts themselves here (admin Ready posts, 2026-10-30).
+            if let plan = store.plan, let feed = Plugins.planReady {
+                feed(PlanReadyContext(root: root, plan: plan, stats: store.stats, openPost: openPost)).arrive(3)
+            } else if !store.stats.readyWithoutTime.isEmpty {
+                ready.arrive(3)
+            }
+        default: EmptyView()
+        }
+    }
+
+    /// What a mod needs to draw each section: only values the board already holds.
+    var snapshots: [String: [String: Any]] {
+        let iso = ISO8601DateFormatter()
+        let ymd = DateFormatter()
+        ymd.dateFormat = "yyyy-MM-dd"
+        let day = { (d: Date) in ymd.string(from: d) }
+        let s = store.stats
+        let plan: Any = store.plan.map { p -> [String: Any] in
+            ["days": p.days, "time": p.time, "platforms": p.platforms, "weeks": p.weekCount, "since": p.since ?? NSNull()]
+        } ?? NSNull()
+        let level = store.plan.map { FireLevel(days: $0.days.count) }
+        let cards: [[String: Any]] = s.videos.keys.sorted().flatMap { d in
+            (s.videos[d] ?? []).map { c -> [String: Any] in
+                var status: Any = NSNull()
+                switch c.status {
+                case .posted?: status = "posted"
+                case .scheduled(let at)?: status = ["scheduled": iso.string(from: at)]
+                case nil: break
+                }
+                return ["day": day(d), "id": c.id, "title": c.title, "path": c.url.path, "poster": c.poster?.path ?? NSNull(),
+                        "late": c.late, "status": status, "step": c.step ?? NSNull()]
+            }
+        }
+        return [
+            "plan.header": ["title": "Plan", "subtitle": subtitle, "plan": plan, "editing": editing],
+            "plan.first": ["loaded": store.loaded],
+            "plan.edit": ["plan": plan],
+            "plan.headline": ["headline": CoachWords.headline(s), "level": level?.name ?? NSNull(),
+                              "per_month": store.plan.map { CoachWords.perMonth($0.days.count) } ?? NSNull(),
+                              "streak": s.streak, "recorded_this_week": s.recordedThisWeek, "takes_this_week": s.takesThisWeek,
+                              "kept": s.kept, "due": s.due],
+            "plan.weeks": ["weeks": s.weeks.map { ["start": day($0.start), "posted": $0.posted, "scheduled": $0.scheduled, "planned": $0.planned] as [String: Any] },
+                           "goal": s.goal, "note": CoachWords.recording(s)],
+            "plan.slots": ["days": s.days.map { ["day": day($0.date), "planned": $0.planned] as [String: Any] },
+                           "slots": s.slots.map { ["day": day($0.date), "filled": $0.filled, "filled_by": $0.filledBy, "planned": $0.planned, "open": $0.open] as [String: Any] },
+                           "cards": Array(cards.prefix(50)), "count": cards.count, "buffer": s.buffer, "buffer_ready": s.bufferReady,
+                           "weeks": store.plan?.weekCount ?? NSNull()],
+            "plan.ready": ["titles": Array(s.readyWithoutTime.prefix(50)), "count": s.readyWithoutTime.count, "plugin": Plugins.planReady != nil],
+        ]
+    }
+
     private var header: some View {
         HStack(spacing: 14) {
             VStack(alignment: .leading, spacing: 1) {
@@ -749,6 +828,7 @@ struct ConsistencyPage: View {
             }
             Spacer(minLength: 12)
             if store.plan != nil && !editing {
+                Button("Basecamp") { calendar = false }.buttonStyle(BracketButtonStyle())
                 Button("Change days") { withAnimation(.page) { editing = true } }.buttonStyle(BracketButtonStyle())
             }
         }
@@ -923,7 +1003,7 @@ struct CommitCard: View {
     private var perMonth: String { days.isEmpty ? "Pick at least one day." : CoachWords.perMonth(days.count) }
 }
 
-/// The Plan board's first open (design picked 2026-10-26): one calm, centred screen with
+/// Optional calendar setup (2026-12-12): one screen with
 /// everything the plan needs. The flame grows with the days, time and places sit in one card, a
 /// strip shows the next two weeks, and one line says what comes next. Change days keeps CommitCard.
 struct FirstPlan: View {

@@ -42,7 +42,7 @@ import Testing
         let used = Mentions.used([green, hyper, edit], in: text)
         #expect(used == [green, hyper])
         let note = Mentions.note(used, session: URL(fileURLWithPath: "/m/Takes/p/s"))
-        #expect(note.contains("set_style with session /m/Takes/p/s"))
+        #expect(note.contains("library action=set_style with session /m/Takes/p/s"))
         #expect(note.contains("\"Green Room\""))
         #expect(note.contains("/home/.claude/skills/hyperframes/SKILL.md"))
         #expect(Mentions.note([], session: nil) == "")

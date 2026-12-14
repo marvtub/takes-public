@@ -94,7 +94,9 @@ extension AppModel {
             board = b
         } else {
             board = nil
-            if let u = s.session, library.current?.url != u { library.select(u) }
+            if let u = s.session {
+                if library.current?.url != u { library.select(u) }
+            } else { showHome() }
             if let m = SessionMode(rawValue: s.tab) { SessionMode.set(m) }
         }
         // The views answer the change after this returns (ContentView shuts the board when the

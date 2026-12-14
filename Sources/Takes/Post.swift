@@ -561,6 +561,7 @@ struct PostPane: View {
 /// One platform's post as its feed card. Click the text to edit it. Select text to comment.
 struct PlatformPostPane: View {
     @Environment(AppModel.self) var app
+    @Environment(\.boardLayouts) private var layouts
     @Environment(\.paneShown) private var paneShown
     var doc: SessionDoc
     let platform: PostPlatform
@@ -636,36 +637,22 @@ struct PlatformPostPane: View {
 
     var body: some View {
         let _ = Perf.body("PlatformPostPane")
+        let ids = sectionIDs
         ZStack(alignment: .top) {
             Group {
+            // Named sections (2026-11-11): a mod can hide, move or replace each one (mods/layouts/post.json).
             if post.content == nil {
-                empty.padding(.top, 56)
+                BoardSections(board: "post", available: ids.main, region: "main", snapshots: { sectionSnapshots }) { section($0) }
             } else {
-                feedView
+                BoardSections(board: "post", available: ids.main, region: "main", snapshots: { sectionSnapshots }) { section($0) }
                     .overlay(alignment: .topTrailing) {
-                        PostSideTabs(hooks: hooks, current: HookStore.current(post.text, hooks.hooks),
-                                     comments: postComments, focused: focused,
-                                     preview: { h in withAnimation(Theme.motion) { previewHook = h } },
-                                     use: { h in
-                                         previewHook = nil
-                                         withAnimation(Theme.spring) {
-                                             post.use(h, known: hooks.hooks.map(\.text))
-                                             hooks.markChosen(h, in: doc.url)
-                                         }
-                                     },
-                                     pickComment: { c in
-                                         withAnimation(Theme.motion) {
-                                             draft = nil; draftSlide = nil; focused = c.id
-                                             if let n = c.slide { slide = max(0, n - 1) } else { expanded = true }
-                                         }
-                                         if let q = c.quote { reveal = (q, (reveal?.token ?? 0) + 1) }
-                                     })
-                            .padding(.top, 110).padding(.trailing, 16)
+                        BoardSections(board: "post", available: ids.side, region: "side", snapshots: { sectionSnapshots }) { section($0) }
                     }
             }
             }
             .reveal(on: post.draft, ready: loaded, settle: media == nil ? 0 : 0.18)
-            toolbar
+            // The bar goes whole when a layout hides every part of it (2026-11-15).
+            if layouts.draws("post", Self.barIDs) { toolbar(ids) }
         }
         .background(Theme.canvas)
         .onAppear { load() }
@@ -704,7 +691,7 @@ struct PlatformPostPane: View {
 
     /// The slides down the left while they are on (CarouselRail).
     @ViewBuilder private var rail: some View {
-        if slidesOn { CarouselRail(store: carousel, platform: platform, picked: $slide, say: say).padding(.top, 60) }
+        if slidesOn { CarouselRail(store: carousel, platform: platform, picked: $slide, say: say).padding(.top, barRoom(60)) }
     }
 
     private func editSlide(_ i: Int, _ s: CarouselSlide) {
@@ -848,7 +835,7 @@ struct PlatformPostPane: View {
                         post.update { $0.meta["category"] = Article.categories.first { $0.lowercased() == c } }
                     },
                     insert: insertComponent)
-        .padding(.top, 52)
+        .padding(.top, barRoom(52))
         .overlay(alignment: .bottomTrailing) { commentPill }
         .overlay(alignment: .bottomLeading) { card.padding(12) }
         .animation(Theme.motion, value: selection.isEmpty)
@@ -900,62 +887,12 @@ struct PlatformPostPane: View {
     }
 
     /// The one bar of the post: platform, versions, length, and three quiet actions. It floats.
-    private var toolbar: some View {
+    private func toolbar(_ ids: SectionIDs) -> some View {
         HStack(spacing: 14) {
-            PostSideSwitch(doc: doc, current: platform.rawValue, from: from, pick: { post.close(); pick($0) })
+            BoardSections(board: "post", available: ids.bar, region: "bar", snapshots: { sectionSnapshots }) { section($0) }
             if post.content != nil {
-                PostDraftBar(post: post, showHistory: $showHistory)
-                if CarouselFile.platforms.contains(platform) {
-                    CarouselMediaSwitch(platform: platform, on: slidesOn) { on in
-                        guard on != slidesOn else { return }
-                        withAnimation(Theme.motion) { carousel.set(platform, on: on, title: doc.meta.title) }
-                        say(on ? "The \(platform == .linkedin ? "LinkedIn post is now a carousel (PDF)" : "vertical post is now photos")"
-                               + " with \(carousel.file?.slides.count ?? 0) slides"
-                             : "The \(platform.name) post shows its video again")
-                    }
-                    if slidesOn {
-                        CarouselSlidesMenu(store: carousel, picked: slide, title: doc.meta.title, say: say)
-                            .transition(.opacity)
-                        CarouselExportButton(store: carousel, platform: platform, places: post.content?.places ?? VerticalPlace.allCases, say: say)
-                            .transition(.opacity)
-                    }
-                }
                 Spacer(minLength: 8)
-                counter
-                HStack(spacing: 2) {
-                    if platform == .article {
-                        Button { showComponents.toggle() } label: { Image(systemName: "square.stack.3d.up").frame(width: 30, height: 28) }
-                            .help("Put one of the blog's components in, after the paragraph with the cursor")
-                            .takesPopover(isPresented: $showComponents) {
-                                ArticleComponentsHelp { md in
-                                    showComponents = false
-                                    insertComponent = (md, (insertComponent?.token ?? 0) + 1)
-                                }
-                            }
-                    } else {
-                    Button {
-                        withAnimation(Theme.motion) { expanded.toggle() }
-                        if expanded { focusToken += 1 } else { releaseKeys() }
-                    } label: {
-                        Image(systemName: expanded ? "eye" : "pencil").frame(width: 30, height: 28)
-                            .contentTransition(.symbolEffect(.replace))
-                    }
-                    .help(expanded ? "Feed view: cut after three lines, as the feed does" : "Show the whole post and edit it")
-                    }
-                    if platform != .article, !slidesOn, let media, Asset.kind(of: media) == .video {
-                        CoverPicker(session: doc.url, platform: platform, video: media)
-                    }
-                    Button { startComment() } label: { Image(systemName: "text.bubble").frame(width: 30, height: 28) }
-                        .help("Comment for Takes: on the selected text, or on the whole post")
-                    Button {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(post.text.trimmingCharacters(in: .whitespacesAndNewlines), forType: .string)
-                        app.show(toast: "Post copied")
-                    } label: { Image(systemName: "doc.on.doc").frame(width: 30, height: 28) }
-                        .help(platform == .article ? "Copy the article's markdown" : "Copy the post text, to paste into \(platform.name)")
-                }
-                .buttonStyle(IconButtonStyle())
-                .font(.system(size: 13))
+                BoardSections(board: "post", available: ids.tools, region: "tools", snapshots: { sectionSnapshots }) { section($0) }
             } else {
                 Spacer()
             }
@@ -963,6 +900,158 @@ struct PlatformPostPane: View {
         .padding(.horizontal, 20).frame(height: 52)
         .background(.bar)
         .overlay(alignment: .bottom) { Rule().opacity(0.6) }
+    }
+
+    /// The sections on screen (2026-11-11), the same ids on every platform: the bar's left group, its
+    /// right group, the post or the empty state, and the drawers beside the post.
+    typealias SectionIDs = (bar: [String], tools: [String], main: [String], side: [String])
+    private var sectionIDs: SectionIDs {
+        Self.sectionIDs(content: post.content != nil, slides: CarouselFile.platforms.contains(platform))
+    }
+    /// Every section of the floating bar. The room the page keeps under the bar follows these.
+    nonisolated static let barIDs = ["post.switch", "post.variants", "post.slides", "post.counter", "post.actions"]
+    /// The room the page keeps for the bar, or none when a layout hides the whole bar.
+    private func barRoom(_ size: CGFloat) -> CGFloat { layouts.draws("post", Self.barIDs) ? size : 0 }
+
+    nonisolated static func sectionIDs(content: Bool, slides: Bool) -> SectionIDs {
+        guard content else { return (["post.switch"], [], ["post.empty"], []) }
+        return (["post.switch", "post.variants"] + (slides ? ["post.slides"] : []), ["post.counter", "post.actions"], ["post.feed"], ["post.side"])
+    }
+
+    @ViewBuilder private func section(_ id: String) -> some View {
+        switch id {
+        case "post.switch": PostSideSwitch(doc: doc, current: platform.rawValue, from: from, pick: { post.close(); pick($0) })
+        case "post.variants": PostDraftBar(post: post, showHistory: $showHistory)
+        case "post.slides": slideControls
+        case "post.counter": counter
+        case "post.actions": barActions
+        case "post.empty": empty  // its room under the bar is the board's (BoardChromeTable)
+        case "post.feed": feedView
+        case "post.side": sideTabs
+        default: EmptyView()
+        }
+    }
+
+    /// What a mod reads as data.section, built only when a mod asks for a Post section (2026-11-11).
+    private var sectionSnapshots: [String: [String: Any]] {
+        var all: [String: [String: Any]] = [
+            "post.switch": ["sides": PostPlatform.shown.map { ["id": $0.rawValue, "name": $0.name, "on": $0 == platform] as [String: Any] },
+                            "plugin_sides": Plugins.postSides.map { ["id": $0.id, "name": $0.name] as [String: Any] }],
+            "post.variants": ["draft": post.draft, "history": post.historyCount,
+                              "variants": post.variants.map { ["slug": $0.slug, "name": $0.name, "author": $0.author, "note": $0.note] as [String: Any] }],
+            "post.slides": ["on": slidesOn, "count": carousel.file?.slides.count ?? 0],
+            "post.counter": counterData,
+            "post.actions": ["expanded": expanded, "video": media.map { Asset.kind(of: $0) == .video } ?? false, "text": post.text],
+            "post.empty": ["title": platform == .vertical ? "No vertical post yet" : "No \(platform.name) post yet",
+                           "hint": emptyHint, "ask": draftAsk],
+            "post.feed": ["draft": post.draft, "title": post.content?.title ?? NSNull(), "text": shownText.wrappedValue,
+                          "media": media?.path ?? NSNull(), "slides": slidesOn, "expanded": expanded,
+                          "first_comment": platform == .linkedin ? firstComment : NSNull(),
+                          "comments": postComments.filter(\.open).count],
+            "post.side": ["hooks": hooks.hooks.prefix(50).map { h in
+                              ["id": h.id, "text": h.text, "note": h.note ?? NSNull(),
+                               "current": HookStore.current(post.text, hooks.hooks)?.id == h.id] as [String: Any] },
+                          "count": hooks.hooks.count,
+                          "comments": postComments.prefix(50).map { c in
+                              ["id": c.id, "quote": c.quote ?? NSNull(), "text": c.text, "open": c.open] as [String: Any] },
+                          "comment_count": postComments.count],
+        ]
+        for k in all.keys { all[k]?["platform"] = platform.rawValue; all[k]?["path"] = doc.url.path }
+        return all
+    }
+
+    /// The numbers the counter shows, as data.
+    private var counterData: [String: Any] {
+        switch platform {
+        case .article:
+            let words = Article.words(shownText.wrappedValue)
+            return ["words": words, "minutes": Article.minutes(words: words)]
+        case .x:
+            let ts = PostFile.tweets(post.text)
+            let longest = ts.map(\.count).max() ?? 0
+            return ["posts": ts.count, "longest": longest, "limit": PostPlatform.x.limit, "over": longest > PostPlatform.x.limit]
+        default:
+            let count = shownText.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).count
+            let limit = platform == .linkedin ? PostFile.limit : platform.limit
+            return ["chars": count, "limit": limit, "over": count > limit]
+        }
+    }
+
+    /// Hooks and comments in the right gutter (PostSideTabs).
+    private var sideTabs: some View {
+        PostSideTabs(hooks: hooks, current: HookStore.current(post.text, hooks.hooks),
+                     comments: postComments, focused: focused,
+                     preview: { h in withAnimation(Theme.motion) { previewHook = h } },
+                     use: { h in
+                         previewHook = nil
+                         withAnimation(Theme.spring) {
+                             post.use(h, known: hooks.hooks.map(\.text))
+                             hooks.markChosen(h, in: doc.url)
+                         }
+                     },
+                     pickComment: { c in
+                         withAnimation(Theme.motion) {
+                             draft = nil; draftSlide = nil; focused = c.id
+                             if let n = c.slide { slide = max(0, n - 1) } else { expanded = true }
+                         }
+                         if let q = c.quote { reveal = (q, (reveal?.token ?? 0) + 1) }
+                     })
+            .padding(.top, 110).padding(.trailing, 16)
+    }
+
+    /// The slides switch, and its menu and export while the slides are on.
+    @ViewBuilder private var slideControls: some View {
+        CarouselMediaSwitch(platform: platform, on: slidesOn) { on in
+            guard on != slidesOn else { return }
+            withAnimation(Theme.motion) { carousel.set(platform, on: on, title: doc.meta.title) }
+            say(on ? "The \(platform == .linkedin ? "LinkedIn post is now a carousel (PDF)" : "vertical post is now photos")"
+                   + " with \(carousel.file?.slides.count ?? 0) slides"
+                 : "The \(platform.name) post shows its video again")
+        }
+        if slidesOn {
+            CarouselSlidesMenu(store: carousel, picked: slide, title: doc.meta.title, say: say)
+                .transition(.opacity)
+            CarouselExportButton(store: carousel, platform: platform, places: post.content?.places ?? VerticalPlace.allCases, say: say)
+                .transition(.opacity)
+        }
+    }
+
+    /// Edit or feed view, components, cover, comment and copy.
+    private var barActions: some View {
+        HStack(spacing: 2) {
+            if platform == .article {
+                Button { showComponents.toggle() } label: { Image(systemName: "square.stack.3d.up").frame(width: 30, height: 28) }
+                    .help("Put one of the blog's components in, after the paragraph with the cursor")
+                    .takesPopover(isPresented: $showComponents) {
+                        ArticleComponentsHelp { md in
+                            showComponents = false
+                            insertComponent = (md, (insertComponent?.token ?? 0) + 1)
+                        }
+                    }
+            } else {
+            Button {
+                withAnimation(Theme.motion) { expanded.toggle() }
+                if expanded { focusToken += 1 } else { releaseKeys() }
+            } label: {
+                Image(systemName: expanded ? "eye" : "pencil").frame(width: 30, height: 28)
+                    .contentTransition(.symbolEffect(.replace))
+            }
+            .help(expanded ? "Feed view: cut after three lines, as the feed does" : "Show the whole post and edit it")
+            }
+            if platform != .article, !slidesOn, let media, Asset.kind(of: media) == .video {
+                CoverPicker(session: doc.url, platform: platform, video: media)
+            }
+            Button { startComment() } label: { Image(systemName: "text.bubble").frame(width: 30, height: 28) }
+                .help("Comment for Takes: on the selected text, or on the whole post")
+            Button {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(post.text.trimmingCharacters(in: .whitespacesAndNewlines), forType: .string)
+                app.show(toast: "Post copied")
+            } label: { Image(systemName: "doc.on.doc").frame(width: 30, height: 28) }
+                .help(platform == .article ? "Copy the article's markdown" : "Copy the post text, to paste into \(platform.name)")
+        }
+        .buttonStyle(IconButtonStyle())
+        .font(.system(size: 13))
     }
 
     /// LinkedIn: characters of 3,000, with a ring. X: posts in the thread and the longest one.

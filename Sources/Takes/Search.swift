@@ -28,7 +28,7 @@ final class MediaSearch {
     }
 
     struct Hit: Identifiable, Equatable {
-        var id: String { kind + ":" + (title ?? "") + path.path + "#\(start)" }
+        var id: String { kind + ":" + (title ?? "") + path.path + "#\(start)" + (command ?? "") }
         var path: URL
         var kind: String          // video, image, speech, script, name; session, project, board
         var start: Double
@@ -36,6 +36,7 @@ final class MediaSearch {
         var title: String? = nil  // session, project and board rows show this, not the file name
         var board: AppModel.Board? = nil
         var rank: Double? = nil   // how far it stands out in its kind (z-score); nil = a name match
+        var command: String? = nil  // a plugin's command (PluginCommand.id): the row runs it
     }
 
     /// Only hits that stand out. The index scores every file, so without a cut a chip lists them all:
@@ -91,6 +92,8 @@ final class MediaSearch {
 
     /// True when the hit passes the chip and the project picked in the menu (nil = every project).
     nonisolated static func keeps(_ hit: Hit, _ filter: Filter, project: URL?) -> Bool {
+        // A plugin's command is in no project and under no chip: it shows under All, whatever project is picked.
+        if hit.command != nil { return filter == .all }
         if filter != .all, Self.filter(of: hit) != filter { return false }
         guard let project else { return true }
         if hit.board != nil { return false }
@@ -491,6 +494,23 @@ final class MediaSearch {
         }.prefix(limit).map(\.element.0)
     }
 
+    /// The plugins' commands (a mod's command()) whose title has every word of the query, for the Mac's
+    /// panel only: the phone's search uses `places` and must not list them. ">" in front shows only
+    /// commands, and alone it lists them all.
+    @MainActor static func commands(_ q: String, app: AppModel) -> [Hit] {
+        commands(q, from: Plugins.commands(app), root: app.library.root)
+    }
+
+    static func commands(_ q: String, from list: [PluginCommand], root: URL, limit: Int = 8) -> [Hit] {
+        let arrow = q.hasPrefix(">")
+        let words = q.drop { $0 == ">" }.lowercased().split(separator: " ").map(String.init)
+        guard arrow || !words.isEmpty else { return [] }
+        let found = list.filter { c in let t = c.title.lowercased(); return words.allSatisfy(t.contains) }
+        return found.prefix(arrow ? found.count : limit).map { c in
+            Hit(path: root, kind: "command", start: 0, text: c.keys.map { "\(c.owner) · \($0)" } ?? c.owner, title: c.title, command: c.id)
+        }
+    }
+
     /// Before the model is ready: file names, scripts and transcripts that contain every word.
     nonisolated static func byName(_ q: String, root: URL?, limit: Int) async -> [Hit] {
         guard let root else { return [] }
@@ -660,32 +680,21 @@ struct SearchPalette: View {
             ZStack(alignment: .top) {
                 Color.black.opacity(expanded ? 0 : 0.28).ignoresSafeArea()
                     .onTapGesture { close() }
+                // Mod sections (board search, 2026-11-11): one call per container, the same order as before.
+                let ids = Self.sectionIDs(empty: hits.isEmpty, expanded: expanded, preview: current != nil)
                 VStack(spacing: 0) {
-                    header
-                    chips
-                    Rule()
+                    BoardSections(board: "search", available: ids.top, snapshots: { snapshots }) { section($0) }
                     if hits.isEmpty {
-                        Text(query.isEmpty ? search.statusLine : (busy ? " " : filtered ? "Nothing found here. Pick All or All projects to search everything." : "Nothing found."))
-                            .font(Theme.sans(12.5)).foregroundStyle(Theme.muted)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(16)
-                            .transition(.opacity)
-                        if expanded { Spacer(minLength: 0) }
+                        BoardSections(board: "search", available: ids.body, snapshots: { snapshots }) { section($0) }
                     } else {
                         HStack(alignment: .top, spacing: 0) {
-                            list
-                                .frame(width: expanded ? 440 : nil)
-                            if expanded, let current {
-                                Rule(vertical: true)
-                                SearchPreview(hit: current, root: app.library.root,
-                                              moments: hits.filter { $0.path == current.path && $0.title == nil }) { h in open(h) }
-                                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(x: 24)).animation(grow.delay(0.08)))
-                            }
+                            BoardSections(board: "search", available: ids.body, snapshots: { snapshots }) { section($0) }
                         }
                         .frame(maxHeight: expanded ? .infinity : nil, alignment: .top)
                         .transition(.opacity)
-                        if !expanded { footer }
+                        if !ids.foot.isEmpty {
+                            BoardSections(board: "search", available: ids.foot, snapshots: { snapshots }) { section($0) }
+                        }
                     }
                 }
                 .frame(maxWidth: expanded ? .infinity : 680, maxHeight: expanded ? .infinity : nil, alignment: .top)
@@ -726,7 +735,11 @@ struct SearchPalette: View {
                 // The page shows more of them than the panel.
                 let limit = expanded ? 200 : 40
                 let keep = { (h: MediaSearch.Hit) in MediaSearch.keeps(h, filter, project: project) }
-                let places = filter == .all ? MediaSearch.places(query, app: app, limit: project == nil ? 6 : 40).filter(keep) : []
+                // A mod's commands: here, not in `places`, which the phone's search reads too.
+                let commands = filter == .all ? MediaSearch.commands(query, app: app) : []
+                // ">" asks for commands only: no media search.
+                if query.hasPrefix(">") { show(commands); return }
+                let places = (filter == .all ? MediaSearch.places(query, app: app, limit: project == nil ? 6 : 40).filter(keep) : []) + commands
                 if let found, found.query == query {
                     show(places + MediaSearch.relevant(found.hits.filter(keep)).prefix(limit))
                     return
@@ -740,6 +753,75 @@ struct SearchPalette: View {
                 found = (query, all)
                 show(places + MediaSearch.relevant(all.filter(keep)).prefix(limit))
             }
+        }
+    }
+
+    /// The sections on screen, in Takes's order (2026-11-11): above the line, the results or the
+    /// empty line, then the panel's foot. The preview shows on the page only.
+    nonisolated static func sectionIDs(empty: Bool, expanded: Bool, preview: Bool) -> (top: [String], body: [String], foot: [String]) {
+        (["search.field", "search.filters"],
+         empty ? ["search.empty"] : ["search.results"] + (expanded && preview ? ["search.preview"] : []),
+         empty || expanded ? [] : ["search.footer"])
+    }
+
+    private var emptyLine: String {
+        query.isEmpty ? search.statusLine : (busy ? " " : filtered ? "Nothing found here. Pick All or All projects to search everything." : "Nothing found.")
+    }
+
+    private static func row(_ h: MediaSearch.Hit, root: URL) -> [String: Any] {
+        ["id": h.id, "kind": h.kind, "title": h.title ?? NSNull(), "path": h.path.path, "start": h.start,
+         "text": h.text ?? NSNull(), "place": h.title == nil ? SearchRow.place(h, root: root) : "",
+         "board": h.board.map { "\($0)" } ?? NSNull()]
+    }
+
+    /// Only when a mod draws: values the panel already holds.
+    private var snapshots: [String: [String: Any]] {
+        let root = app.library.root
+        let shown = sections
+        let rows = shown.flatMap(\.hits)
+        return [
+            "search.field": ["query": query, "busy": busy, "expanded": expanded,
+                             "count": MediaSearch.countLine(rows.count, project: project?.lastPathComponent)],
+            "search.filters": ["filter": filter.rawValue, "filters": MediaSearch.Filter.allCases.map { ["id": $0.rawValue, "title": $0.title] },
+                               "project": project?.path ?? NSNull(),
+                               "projects": app.library.projects.map { ["name": $0.name, "path": $0.url.path] },
+                               "sort": sort.rawValue, "expanded": expanded],
+            "search.empty": ["line": emptyLine, "query": query, "busy": busy, "filtered": filtered, "status": search.statusLine],
+            "search.results": ["rows": rows.prefix(50).map { Self.row($0, root: root) }, "count": rows.count,
+                               "groups": shown.map { ["title": $0.title as Any? ?? NSNull(), "count": $0.hits.count] as [String: Any] },
+                               "picked": current?.id as Any? ?? NSNull(), "sort": sort.rawValue, "expanded": expanded],
+            "search.preview": ["hit": current.map { Self.row($0, root: root) } as Any? ?? NSNull(),
+                               "moments": current.map { c in hits.filter { $0.path == c.path && $0.title == nil }.prefix(50).map { Self.row($0, root: root) } } ?? []],
+            "search.footer": ["status": search.statusLine, "ready": search.model == .ready, "keys": ["↑↓ Move", "⌘⏎ Open", "⏎ See all results"]],
+        ]
+    }
+
+    @ViewBuilder private func section(_ id: String) -> some View {
+        switch id {
+        case "search.field": header
+        case "search.filters":
+            chips
+            Rule()
+        case "search.empty":
+            Text(emptyLine)
+                .font(Theme.sans(12.5)).foregroundStyle(Theme.muted)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(16)
+                .transition(.opacity)
+            if expanded { Spacer(minLength: 0) }
+        case "search.results":
+            list
+                .frame(width: expanded ? 440 : nil)
+        case "search.preview":
+            if expanded, let current {
+                Rule(vertical: true)
+                SearchPreview(hit: current, root: app.library.root,
+                              moments: hits.filter { $0.path == current.path && $0.title == nil }) { h in open(h) }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(x: 24)).animation(grow.delay(0.08)))
+            }
+        case "search.footer": footer
+        default: EmptyView()
         }
     }
 
@@ -926,7 +1008,9 @@ struct SearchPalette: View {
 
     private func open(_ h: MediaSearch.Hit) {
         close()
-        if let b = h.board {
+        if let id = h.command {
+            Plugins.commands(app).first { $0.id == id }?.run()
+        } else if let b = h.board {
             app.board = b
         } else if h.kind == "session" || h.kind == "project" {
             app.follow(h.path)
@@ -958,7 +1042,7 @@ struct SearchRow: View {
             Image(systemName: icon).font(.system(size: 13)).foregroundStyle(Theme.muted).frame(width: 22)
             Text(title).font(Theme.sans(13, .medium)).foregroundStyle(Theme.ink).lineLimit(1)
             Spacer(minLength: 8)
-            Text(hit.kind == "session" ? hit.text ?? "" : hit.kind == "project" ? "Project" : "Board")
+            Text(hit.kind == "session" || hit.kind == "command" ? hit.text ?? "" : hit.kind == "project" ? "Project" : "Board")
                 .font(Theme.sans(11.5)).foregroundStyle(Theme.faint).lineLimit(1)
         }
         .padding(.horizontal, 10).frame(height: 38)
@@ -1013,6 +1097,7 @@ struct SearchRow: View {
         case "session": return "rectangle.stack"
         case "project": return "folder"
         case "board": return "square.grid.2x2"
+        case "command": return "command"
         default: return "film"
         }
     }
@@ -1061,11 +1146,33 @@ struct SearchPage: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
+                BoardSections(board: "settings.search", available: Self.sectionIDs, snapshots: { snapshots }) { section($0) }
+            }
+            .padding(.horizontal, 32).padding(.vertical, 28)
+        }
+    }
+
+    /// Mod sections of Settings › Search (2026-11-11): the model card's buttons stay native.
+    nonisolated static let sectionIDs = ["settings.search.heading", "settings.search.model", "settings.search.about"]
+
+    private var snapshots: [String: [String: Any]] {
+        var progress: Any = NSNull()
+        if case .downloading(let p) = search.model { progress = p }
+        return ["settings.search.heading": ["title": "Search", "keys": "⌘K"],
+                "settings.search.model": ["title": title, "status": search.statusLine, "ready": search.model == .ready, "download": progress,
+                                          "indexing": search.indexing, "index_done": search.indexDone, "index_total": search.indexTotal],
+                "settings.search.about": ["title": "About the model"]]
+    }
+
+    @ViewBuilder private func section(_ id: String) -> some View {
+        switch id {
+        case "settings.search.heading":
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Search").font(Theme.display(26)).foregroundStyle(Theme.ink)
                     Text("Press ⌘K and describe what you look for: \u{201C}hands typing\u{201D}, \u{201C}walking outside\u{201D}, \u{201C}where I talk about pricing\u{201D}. Takes finds clips by what they show, stills, and the words in transcripts and scripts. It runs on this Mac. Nothing leaves it.")
                         .font(Theme.sans(12.5)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
                 }
+        case "settings.search.model":
                 VStack(alignment: .leading, spacing: 12) {
                     HStack(alignment: .top, spacing: 10) {
                         Image(systemName: icon).font(.system(size: 15)).foregroundStyle(search.model == .ready ? Theme.accent : Theme.muted)
@@ -1084,13 +1191,13 @@ struct SearchPage: View {
                 .padding(16)
                 .background(RoundedRectangle(cornerRadius: Theme.radius).fill(Theme.paper))
                 .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border))
+        case "settings.search.about":
                 VStack(alignment: .leading, spacing: 8) {
                     Text("About the model").font(Theme.sans(13, .semibold)).foregroundStyle(Theme.ink)
                     Text("EmbeddingGemma 2 by Google DeepMind (Apache 2.0), about 510 MB. Takes downloads it once in the background, never over Low Data Mode, and checks every file. The index of your library is a few MB in _library/search.")
                         .font(Theme.sans(12)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
                 }
-            }
-            .padding(.horizontal, 32).padding(.vertical, 28)
+        default: EmptyView()
         }
     }
 

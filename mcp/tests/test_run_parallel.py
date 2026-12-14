@@ -1,10 +1,16 @@
 """run_parallel.py: a chunk leaves the environment as it found it (2026-10-22)."""
 import os
+import shutil
+import subprocess
 import sys
+import tempfile
 import unittest
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import run_parallel  # noqa: E402
+
+REPO = Path(__file__).resolve().parents[2]
 
 
 class Leaky(unittest.TestCase):
@@ -30,6 +36,42 @@ class RunParallel(unittest.TestCase):
         finally:
             os.environ.clear()
             os.environ.update(keep)
+
+    def test_filtered_test_sh_runs_only_swift_and_metal_runs_once(self):
+        test_sh = REPO / "test.sh"
+        src = test_sh.read_text()
+        self.assertEqual(src.count("-scheme TakesEmbed"), 1)
+        syntax = subprocess.run(["bash", "-n", str(test_sh)], capture_output=True, text=True)
+        self.assertEqual(syntax.returncode, 0, syntax.stderr)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "scripts").mkdir()
+            (root / "ios").mkdir()
+            (root / "bin").mkdir()
+            shutil.copy2(test_sh, root / "test.sh")
+            (root / "scripts/test-queue.sh").write_text(
+                'LOW=(env)\ntakes_on_exit() { :; }\nqueue_wait() { echo queue >> "$LOG"; }\ntook() { :; }\n'
+            )
+            for rel in ("scripts/test-queue-tests.sh", "ios/check-outbox.sh", "ios/check-voice-polling.sh"):
+                p = root / rel
+                p.write_text('#!/bin/bash\necho "%s" >> "$LOG"\n' % rel)
+                p.chmod(0o755)
+            for name, body in (
+                ("python3", 'echo "python3 $*" >> "$LOG"'),
+                ("swift", 'echo "swift $*" >> "$LOG"'),
+                ("xcode-select", 'echo /Applications/Xcode.app/Contents/Developer'),
+            ):
+                p = root / "bin" / name
+                p.write_text("#!/bin/bash\n" + body + "\n")
+                p.chmod(0o755)
+            log = root / "calls.log"
+            env = dict(os.environ, PATH=str(root / "bin") + ":/usr/bin:/bin", LOG=str(log))
+            res = subprocess.run(["bash", str(root / "test.sh"), "--filter", "Demo"],
+                                 cwd=root, env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            lines = log.read_text().splitlines()
+            self.assertEqual(lines, ["swift test --filter Demo"])
 
 
 if __name__ == "__main__":

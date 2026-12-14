@@ -272,10 +272,11 @@ final class PhoneServer: PhoneHandler, @unchecked Sendable {
         phones = (try? JSONDecoder.iso.decode([PairedPhone].self, from: Data(contentsOf: Self.phonesFile))) ?? []
     }
 
-    /// For tests: a server over one folder, with no app. Not started. `login` is the Mac's
+    /// For tests: a server over one folder. Not started. `login` is the Mac's
     /// Tailscale login and `tokens` the paired phones (none by default).
     /// `demo` (the README's phone pictures): any caller on 127.0.0.1 may ask, and pairing needs no click.
-    init(root: URL, demo: Bool = false, login: String? = nil, tokens: [String] = []) {
+    init(root: URL, demo: Bool = false, login: String? = nil, tokens: [String] = [], app: AppModel? = nil) {
+        self.app = app
         self.root = root.standardizedFileURL
         self.demo = demo
         self.login = login
@@ -534,7 +535,7 @@ final class PhoneServer: PhoneHandler, @unchecked Sendable {
             guard let s = session(req.query["id"]) else { return .error(404, "No such session") }
             let i = Int(req.query["index"] ?? "") ?? -1
             await MainActor.run {
-                if let c = self.app?.chats.existing(s), c.queued.indices.contains(i) { c.queued.remove(at: i) }
+                self.app?.chats.existing(s)?.unqueue(at: i)
             }
             return .encode(["ok": true])
         case ("POST", "/api/chat/read"):
@@ -1347,7 +1348,7 @@ final class PhoneServer: PhoneHandler, @unchecked Sendable {
             let duration = try? await AVURLAsset(url: part, options: [AVURLAssetOverrideMIMETypeKey: "video/quicktime"]).load(.duration).seconds
             let file: String? = await MainActor.run {
                 guard let doc = self.doc(s) else { return nil }
-                let n = doc.nextTakeNumber
+                let n = self.app?.library.numberForImportedTake(in: doc) ?? doc.nextTakeNumber
                 let f = SessionDoc.takeFile(number: n, slug: "", kind: .camera, ext: ext.isEmpty ? "mov" : ext)
                 guard (try? FileManager.default.moveItem(at: part, to: s.appending(path: f))) != nil else { return nil }
                 var t = Take(number: n, kind: .camera, file: f, startedAt: Date())
@@ -1357,8 +1358,9 @@ final class PhoneServer: PhoneHandler, @unchecked Sendable {
                 if let shot = req.query["shot"], Storyboard.read(s)?.shots.contains(where: { $0.id == shot }) == true {
                     t.shot = shot
                 }
-                doc.addTakes([t])
+                doc.addTakes([t], prepare: !AppModel.testing)
                 if t.shot != nil { doc.fileShotTake(n) }
+                Plugins.emit("take_added", AppModel.takeAdded(doc, n, source: "phone"))
                 self.app?.library.reload()
                 self.app?.show(toast: "Take \(n) came from the phone")
                 return doc.meta.takes.first { $0.number == n }?.file ?? f

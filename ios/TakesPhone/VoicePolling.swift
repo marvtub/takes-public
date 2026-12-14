@@ -10,7 +10,7 @@ enum VoicePolling {
     ) async rethrows {
         while !Task.isCancelled && isRunning() {
             try await delay()
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, isRunning() else { return }
             try await load()
         }
     }

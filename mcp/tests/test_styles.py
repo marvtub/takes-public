@@ -1,6 +1,7 @@
 """Styles: picked per video or per project, new ones from an example, edit parts kept with notes."""
 import json
 import os
+from pathlib import Path
 import shutil
 import sys
 import tempfile
@@ -23,6 +24,17 @@ class Styles(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.root)
         os.environ.pop("TAKES_ROOT", None)
+
+    def test_shipped_graphics_do_not_grade_the_footage(self):
+        styles = Path(__file__).resolve().parents[2] / "styles"
+        for name in ("Bold Captions", "Cinematic"):
+            parts = list((styles / name / "src").glob("*/index.html"))
+            self.assertTrue(parts, name)
+            for part in parts:
+                with self.subTest(part=part):
+                    html = part.read_text(encoding="utf-8")
+                    self.assertNotRegex(html, r"(?:contrast|saturate|sepia|hue-rotate|brightness)\(")
+                    self.assertNotIn('id="vig"', html)
 
     def test_session_pick_wins_over_project(self):
         t.t_create_style({"name": "Bold", "description": "Big yellow type", "source": "https://example.com/p"})

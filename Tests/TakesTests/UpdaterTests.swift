@@ -12,6 +12,18 @@ struct UpdaterTests {
     static let api = "https://api.github.com/repos/marvtub/takes-public"
     static let hint = URL(string: "https://gettakes.x.test/latest")!
 
+    @Test @MainActor func theUpdateWaitsForWorkAndSkipsPermanentHelpers() {
+        let mods: pid_t = 101, search: pid_t = 102, work: pid_t = 103, swap: pid_t = 104
+        func busy(_ children: [pid_t], recording: Bool = false, swapPID: pid_t? = nil) -> String? {
+            Updater.busy(recording: { recording }, swapPID: swapPID, children: { children }, searchHelperPID: { search },
+                         pluginHelperPIDs: { [mods] })
+        }
+        #expect(busy([mods, search]) == nil)
+        #expect(busy([mods, search, work]) == "a chat reply or an export")
+        #expect(busy([mods, search], recording: true) == "the recording")
+        #expect(busy([mods, search, swap], swapPID: swap) == nil)
+    }
+
     @Test func onlyThePublicReleasesTakesDMGIsADownload() {
         let tag = "v2026.10.7"
         #expect(Updater.isReleaseAsset(URL(string: "\(Self.repo)/\(tag)/Takes.dmg")!, tag: tag))

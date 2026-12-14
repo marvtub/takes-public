@@ -40,7 +40,7 @@
     "intro" : {
       "asks" : [
         {
-          "ask" : "Put a video on each of my open posting days in the next two weeks with plan_video. Pick the ones closest to done first, and tell me why in one line each.",
+          "ask" : "Put a video on each of my open posting days in the next two weeks with plan action=video. Pick the ones closest to done first, and tell me why in one line each.",
           "label" : "Fill my open days"
         },
         {
@@ -322,7 +322,7 @@
     "intro" : {
       "asks" : [
         {
-          "ask" : "Put a video on each of my open posting days in the next two weeks with plan_video. Pick the ones closest to done first, and tell me why in one line each.",
+          "ask" : "Put a video on each of my open posting days in the next two weeks with plan action=video. Pick the ones closest to done first, and tell me why in one line each.",
           "label" : "Fill my open days"
         },
         {

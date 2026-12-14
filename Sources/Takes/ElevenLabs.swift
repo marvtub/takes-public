@@ -4,7 +4,7 @@ import Observation
 import SwiftUI
 
 /// ElevenLabs in Takes (2026-10-06): voice-overs, fixed words and other voices. The takes MCP does the
-/// work (tools voices, design_voice, voiceover, fix_words, change_voice), for the chat and for this page
+/// work (tools voices, voices action=design, voiceover, voiceover action=fix, voiceover action=change), for the chat and for this page
 /// alike (`takes_mcp.py --eleven <tool> <json>`). The key sits in the login Keychain ("Takes ElevenLabs"),
 /// written and read by the security tool, so neither the app nor the chat ever asks for it again.
 @MainActor @Observable
@@ -142,8 +142,8 @@ final class ElevenLabs {
 
     // MARK: Asks for the chat
 
-    nonisolated static func fixDraft(_ rel: String) -> String { "Fix words in \(rel) with fix_words: change \"" }
-    nonisolated static func voiceDraft(_ rel: String) -> String { "Say \(rel) again in another voice with change_voice: " }
+    nonisolated static func fixDraft(_ rel: String) -> String { "Fix words in \(rel) with voiceover action=fix: change \"" }
+    nonisolated static func voiceDraft(_ rel: String) -> String { "Say \(rel) again in another voice with voiceover action=change: " }
     nonisolated static let voiceoverAsk = "Make a voice-over of the script with the voiceover tool, in my default voice."
 }
 

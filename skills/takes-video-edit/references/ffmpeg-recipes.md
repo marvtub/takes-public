@@ -34,12 +34,6 @@ ffmpeg -i CUT.mp4 -vf "crop=ih*9/16:ih:X:0,scale=1080:1920,setsar=1" -c:a copy v
 Find X from stills (`ffmpeg -ss T -i CUT.mp4 -frames:v 1 s.png`) at several points. If the person
 moves a lot, split into pieces with their own X, or use a face tracker to build a smooth path.
 
-## Grade (light)
-
-```bash
--vf "eq=contrast=1.03:saturation=1.03"
-```
-
 ## Captions
 
 Write an `.srt` from the final edit's word times (2–5 words per line). Then:

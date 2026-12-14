@@ -22,12 +22,12 @@ extension Notification.Name {
     static let takesChatIdle = Notification.Name("de.marvinaziz.takes.chatIdle")
 }
 
-enum JobStatus: String {
+enum JobStatus: String, Codable, Sendable {
     case starting, running, done, failed, stopped, lost
     var live: Bool { self == .starting || self == .running }
 }
 
-struct Job: Identifiable, Hashable {
+struct Job: Identifiable, Hashable, Codable, Sendable {
     var id: String
     var label: String
     var outputs: [String]
@@ -206,16 +206,29 @@ final class JobBoard {
     func reload(_ session: URL) {
         let s = session.standardizedFileURL
         let jobs = Self.load(s)
+        let before = bySession[s] ?? []
         bySession[s] = jobs.isEmpty ? nil : jobs
         // An end shows its files on Assets at once: the job folder itself sends no file change.
         var folders: Set<String> = []
         for j in jobs where !j.status.live && !announced.contains(j.key) {
             announced.insert(j.key)
+            if Self.justEnded(j, before: before) {
+                Plugins.emit("job_done", ["session": s.path, "id": j.id, "label": j.label, "status": j.status.rawValue,
+                                          "outputs": j.outputs, "error": j.error as Any? ?? NSNull()])
+            }
             for o in j.outputs { folders.insert(s.appending(path: o).deletingLastPathComponent().path) }
         }
         if !folders.isEmpty { NotificationCenter.default.post(name: .takesFilesChanged, object: Array(folders)) }
         tell(s)
         tick()
+    }
+
+    /// A job that ended now, for the job_done event: it was live in this session's list before, or it ended
+    /// in the last 10 s (a short job is never seen live). Not every job new to `announced`: its key holds
+    /// the folder's name, so the old jobs of a renamed session look new.
+    nonisolated static func justEnded(_ j: Job, before: [Job], now: Date = Date()) -> Bool {
+        if before.contains(where: { $0.id == j.id && $0.started == j.started && $0.status.live }) { return true }
+        return j.ended.map { now.timeIntervalSince($0) < 10 && now.timeIntervalSince($0) > -10 } ?? false
     }
 
     /// While a job runs, look again every 5 s: a runner that died writes nothing, and a job that
@@ -452,36 +465,64 @@ struct StopArm {
 
 /// The session's jobs above the message box: what runs, and an end the chat does not hear about.
 struct JobsRow: View {
-    @Environment(AppModel.self) var app
+    @Environment(AppModel.self) var app: AppModel?
     let session: URL
+    var marks = false
+    var only: Job?
+    var valid: @MainActor () -> Bool = { true }
+    var frozen: [Job]?
+    var frozenAt: Date?
     @State private var arm = StopArm()
 
     var body: some View {
-        let jobs = app.jobs.row(session)
-        if !jobs.isEmpty {
+        let jobs = rows(at: .now)
+        if let frozenAt {
+            list(jobs, at: frozenAt)
+        } else if !jobs.isEmpty {
             // Each second while something is young or about to go; else every 30 s.
             let fast = jobs.contains { j in
                 j.status == .stopped || j.status == .starting || (j.started.map { -$0.timeIntervalSinceNow < 60 } ?? true)
             } || arm.armed != nil
             TimelineView(.periodic(from: .now, by: fast ? 1 : 30)) { ctx in
-                let now = app.jobs.row(session, now: ctx.date)
-                VStack(alignment: .leading, spacing: 4) {
-                    ForEach(Array(now.prefix(3).enumerated()), id: \.element.key) { i, j in
-                        row(j, now: ctx.date).arrive(i)
-                    }
-                    if now.count > 3 {
-                        Text(now.count == 4 ? "+1 more job" : "+\(now.count - 3) more jobs").font(Theme.sans(11)).foregroundStyle(Theme.faint)
-                            .padding(.leading, 12)
-                    }
-                }
+                list(rows(at: ctx.date), at: ctx.date)
             }
             .transition(.opacity.combined(with: .offset(y: 4)))
         }
     }
 
+    private func rows(at date: Date) -> [Job] {
+        let values = frozen ?? app?.jobs.row(session, now: date) ?? []
+        return only.map { item in values.filter { $0.sameRun(as: item) } } ?? values
+    }
+
+    private func list(_ values: [Job], at date: Date) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(Array(values.prefix(3).enumerated()), id: \.element.key) { i, job in
+                if frozen != nil { marked(job, at: date) }
+                else { marked(job, at: date).arrive(i) }
+            }
+            if values.count > 3 {
+                Text(values.count == 4 ? "+1 more job" : "+\(values.count - 3) more jobs").font(Theme.sans(11))
+                    .foregroundStyle(Theme.faint).padding(.leading, 12)
+            }
+        }
+    }
+
+    @ViewBuilder private func marked(_ job: Job, at date: Date) -> some View {
+        if marks {
+            row(job, now: date)
+                .modifier(BoardMark(kind: "part", id: "chat.job", board: "chat", owner: "chat.jobs", key: job.id))
+        } else { row(job, now: date) }
+    }
+
+    private func current(_ job: Job) -> Job? {
+        guard valid() else { return nil }
+        return app?.jobs.row(session).first { $0.sameRun(as: job) }
+    }
+
     private func row(_ j: Job, now: Date) -> some View {
-        let woken = app.jobs.woken.contains(j.key)
-        let again = app.jobs.capped.contains(j.key)
+        let woken = app?.jobs.woken.contains(j.key) == true
+        let again = app?.jobs.capped.contains(j.key) == true
         let text = JobBoard.line(j, woken: woken, again: again, now: now)
         let whole = j.status == .failed || j.status == .lost  // the line names the job itself
         return VStack(spacing: 0) {
@@ -519,15 +560,15 @@ struct JobsRow: View {
             let asking = arm.asking(j.key, now: now)
             textButton(asking ? "Stop it?" : "Stop", accent: asking,
                        help: asking ? "Click again to stop this job" : "Stop this job") {
-                if arm.click(j.key) { app.jobs.stop(j) }
+                if let current = current(j), arm.click(j.key) { app?.jobs.stop(current) }
             }
         case .done:
             textButton("Show", accent: true, help: "Play the file on the stage") { show(j) }
         case .failed:
-            if !woken { textButton("Ask Takes", accent: true, help: "Ask Takes to look at it") { app.jobs.ask(j) } }
+            if !woken { textButton("Ask Takes", accent: true, help: "Ask Takes to look at it") { if let current = current(j) { app?.jobs.ask(current) } } }
             close(j)
         case .lost:
-            textButton("Run again", accent: true, help: "Ask Takes to start this job again") { app.jobs.ask(j) }
+            textButton("Run again", accent: true, help: "Ask Takes to start this job again") { if let current = current(j) { app?.jobs.ask(current) } }
             close(j)
         default:
             EmptyView()
@@ -547,7 +588,7 @@ struct JobsRow: View {
     }
 
     private func close(_ j: Job) -> some View {
-        Button { withAnimation(Theme.motion) { app.jobs.dismiss(j) } } label: {
+        Button { if let current = current(j) { withAnimation(Theme.motion) { app?.jobs.dismiss(current) } } } label: {
             Image(systemName: "xmark").font(.system(size: 9.5, weight: .semibold)).foregroundStyle(Theme.faint)
                 .frame(width: 18, height: 18).contentShape(Rectangle())
         }
@@ -565,9 +606,9 @@ struct JobsRow: View {
     }
 
     private func show(_ j: Job) {
-        guard let first = j.outputs.first else { app.jobs.seen(j); return }
-        app.jobs.seen(j)
-        app.follow(session.appending(path: first))
+        guard let app, let job = current(j) else { return }
+        app.jobs.seen(job)
+        if let first = job.outputs.first { app.follow(session.appending(path: first)) }
     }
 }
 

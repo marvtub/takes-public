@@ -287,9 +287,10 @@ struct ReleaseRun: Equatable {
     }
     enum Outcome: Equatable { case running, released, nothingNew, failed, stopped }
 
+    // The push comes after the download is notarized (2026-12-11): a failed check leaves nothing public.
     static let plan = ["Getting the latest main", "Drawing the README pictures", "Removing personal data",
-                       "Testing the copy", "Pushing the public repo", "Building the download",
-                       "Publishing the GitHub release"]
+                       "Testing the copy", "Building the download", "Waiting for Apple's check",
+                       "Pushing the public repo", "Publishing the GitHub release"]
 
     var steps: [Step]
     let started: Date
@@ -460,6 +461,7 @@ struct ReleaseEstimates {
     static let defaults: [String: Double] = [
         "Getting the latest main": 6, "Drawing the README pictures": 90, "Removing personal data": 15,
         "Testing the copy": 420, "Pushing the public repo": 6, "Building the download": 150,
+        "Waiting for Apple's check": 360,
         "Publishing the GitHub release": 25,
     ]
     var times: [String: Double]

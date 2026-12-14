@@ -354,18 +354,101 @@ struct AgentCommandTests {
         #expect(AgentCommands.clock(3729) == "1:02:09")
     }
 
+    @Test func aReparentedProcessMayKeepItsIdentityButAReusedPIDDoesNot() {
+        let original = AgentCommands.Identity(pid: 37, parent: 12, seconds: 1000, micros: 300)
+        let reparented = AgentCommands.Identity(pid: 37, parent: 1, seconds: 1000, micros: 300)
+        let reused = AgentCommands.Identity(pid: 37, parent: 12, seconds: 1000, micros: 301)
+        #expect(original.sameProcess(as: reparented))
+        #expect(!original.sameProcess(as: reused))
+        #expect(!original.sameProcess(as: nil))
+    }
+
+    @Test func listSkipsProcessTableWhenNoChildIsOldEnough() throws {
+        let idle = Process()
+        idle.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        idle.arguments = ["60"]
+        try idle.run()
+        defer { if idle.isRunning { kill(idle.processIdentifier, SIGKILL) } }
+        var tableCalls = 0
+        let found = AgentCommands.list(under: idle.processIdentifier) {
+            tableCalls += 1
+            return []
+        }
+        #expect(found.isEmpty)
+        #expect(tableCalls == 0, "a process with no children skips /bin/ps")
+    }
+
+    @MainActor @Test func anAcceptedStopEscalatesAfterThePanelCloses() async throws {
+        let input = Pipe(), output = Pipe()
+        let shell = Process()
+        shell.executableURL = URL(fileURLWithPath: "/bin/sh")
+        shell.arguments = ["-c", #"trap '' TERM; /bin/sleep 60 & printf '%010d' "$!"; read -r line"#]
+        shell.standardInput = input
+        shell.standardOutput = output
+        try shell.run()
+        defer {
+            try? input.fileHandleForWriting.close()
+            if shell.isRunning { kill(shell.processIdentifier, SIGKILL) }
+        }
+        let ready = try await Task.detached {
+            try output.fileHandleForReading.read(upToCount: 10)
+        }.value
+        let childPID = try #require(ready.flatMap { pid_t(String(decoding: $0, as: UTF8.self)) })
+        let child = try #require(AgentCommands.identity(childPID))
+        defer { AgentCommands.signal([child], SIGKILL) }
+        let command = AgentCommand(pid: shell.processIdentifier, command: "read", seconds: 0,
+                                   identity: AgentCommands.identity(shell.processIdentifier), parent: AgentCommands.identity(getpid()))
+        let run = ClaudeChat.AgentRun(pid: getpid(), process: ObjectIdentifier(shell))
+        let rows = ChatCommandRows()
+        let poll = Task { await rows.poll(run, currentRun: { run }, list: { _ in [command] }) }
+        defer { poll.cancel() }
+        try await CaptureTestRig.until { rows.hasRows }
+        @MainActor final class EscalationGate {
+            var resume: CheckedContinuation<Void, Never>?
+            func wait() async { await withCheckedContinuation { resume = $0 } }
+        }
+        let gate = EscalationGate()
+        let stop = try #require(rows.act(command, currentRun: { run }, valid: { true }, waitForEscalation: {
+            await gate.wait()
+        }))
+        try await CaptureTestRig.until { gate.resume != nil }
+        #expect(shell.isRunning)
+        rows.close()
+        gate.resume?.resume()
+        await stop.value
+        // The test owns the pipe. Closing it lets a broken Stop finish normally and fail the signal check.
+        try input.fileHandleForWriting.close()
+        await Task.detached { shell.waitUntilExit() }.value
+        #expect(shell.terminationReason == .uncaughtSignal)
+        #expect(shell.terminationStatus == SIGKILL)
+        try await CaptureTestRig.until { !child.sameProcess(as: AgentCommands.identity(childPID)) }
+    }
+
     @Test func aRealServerUnderAParentShowsWithItsPort() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "chat-server-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let log = folder.appending(path: "server.log")
+        try Data().write(to: log)
+        let output = try FileHandle(forWritingTo: log)
+        defer { try? output.close() }
+        // Let the OS pick a port so an existing server cannot make this shell exit at startup.
+        let command = "python3 -u -m http.server 0 --bind 127.0.0.1"
         // A shell under this test process stands in for the agent's Bash call.
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        p.arguments = ["-c", "eval 'python3 -m http.server 47391 --bind 127.0.0.1' < /dev/null"]
-        p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
+        p.arguments = ["-c", "eval '\(command)' < /dev/null"]
+        p.currentDirectoryURL = folder
+        p.standardOutput = output; p.standardError = output
         try p.run()
-        defer { if p.isRunning { p.terminate() } }
+        defer { if p.isRunning { AgentCommands.stop(p.processIdentifier) } }
         try await Task.sleep(for: .seconds(Double(AgentCommands.shownAfter) + 1.5))
+        let startup = try String(contentsOf: log, encoding: .utf8)
+        let marker = try #require(startup.range(of: " port "), "\(startup)")
+        let port = try #require(Int(startup[marker.upperBound...].prefix(while: \.isNumber)), "\(startup)")
         let found = AgentCommands.list(under: getpid()).first { $0.pid == p.processIdentifier }
-        #expect(found?.command == "python3 -m http.server 47391 --bind 127.0.0.1")
-        #expect(found?.port == 47391)
+        #expect(found?.command == command)
+        #expect(found?.port == port)
         AgentCommands.stop(p.processIdentifier)
         try await Task.sleep(for: .seconds(1))
         #expect(!p.isRunning)

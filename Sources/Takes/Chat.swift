@@ -16,8 +16,8 @@ import SwiftUI
 // Since 2026-10-11 the chat also runs on Codex, since 2026-10-12 on pi (ChatAgents.swift). Since 2026-10-12 this file names no
 // agent: the CLI's arguments and output lines are its ChatAdapter's (Agents/ChatAdapters.swift).
 
-struct ChatMessage: Codable, Identifiable, Hashable {
-    enum Role: String, Codable { case user, claude, tool, error }
+struct ChatMessage: Codable, Identifiable, Hashable, Sendable {
+    enum Role: String, Codable, Sendable { case user, claude, tool, error }
     var id = UUID()
     var role: Role
     var text: String
@@ -322,6 +322,13 @@ final class ClaudeChat {
         guard let dot = board.firstIndex(of: "."), dot != board.startIndex else { return nil }
         let key = board[board.index(after: dot)...]
         return key.isEmpty ? nil : (String(board[..<dot]), String(key))
+    }
+    /// A goal may pick another model of the same agent (2026-11-12). The conversation and Settings stay put.
+    static func turnModel(_ agent: ChatAgent, picked: String?) -> String {
+        if let picked, !picked.isEmpty, agent == .pi || agent.models.contains(where: { $0.id == picked }) {
+            return picked
+        }
+        return agent.model.id
     }
     /// What a plugin board's empty chat says, and the asks it offers (label, ask), by board name.
     /// Without one, the empty chat spoke about the Performance board's numbers (2026-10-07).
@@ -657,11 +664,34 @@ final class ClaudeChat {
         if log.draft != (draft.isEmpty ? nil : draft) { save() }
     }
 
-    var queued: [String] = [] {
+    struct QueueItem: Identifiable, Equatable {
+        let id = UUID()
+        let text: String
+    }
+
+    private(set) var queuedItems: [QueueItem] = [] {
         didSet {
-            let p = queued.isEmpty ? nil : queued
-            if log.pending != p { log.pending = p; save() }
+            let pending = queuedItems.isEmpty ? nil : queued
+            if log.pending != pending { log.pending = pending; save() }
         }
+    }
+
+    var queued: [String] {
+        get { queuedItems.map(\.text) }
+        set { queuedItems = newValue.map(QueueItem.init(text:)) }
+    }
+
+    @discardableResult
+    func unqueue(at index: Int, matching id: UUID? = nil) -> Bool {
+        guard queuedItems.indices.contains(index), id == nil || queuedItems[index].id == id else { return false }
+        queuedItems.remove(at: index)
+        return true
+    }
+
+    @discardableResult
+    func unqueue(_ id: UUID) -> Bool {
+        guard let index = queuedItems.firstIndex(where: { $0.id == id }) else { return false }
+        return unqueue(at: index, matching: id)
     }
 
     /// Tests point this at a fake claude.
@@ -738,7 +768,7 @@ final class ClaudeChat {
         // /compact must be the whole message: as a steer it would become "I interrupted you.
         // /compact", which Claude reads as text and nothing compacts (2026-10-03).
         if running && (!now || compacting || Self.isCompact(text)) {
-            queued.append(text)
+            queuedItems.append(QueueItem(text: text))
             if fresh { freshNext = true }
             return
         }
@@ -862,8 +892,8 @@ final class ClaudeChat {
             context = """
             The user is talking to you from the Styles board inside the Takes app. It shows the named \
             styles (~/Movies/Takes/_library/styles/) side by side: each style's preview.mp4, its \
-            guide, tokens and parts, with your notes. Use the takes MCP tools: get_library, \
-            create_style, save_to_library, get_comments and reply_comment with library \
+            guide, tokens and parts, with your notes. Use the takes MCP tools: library action=get, \
+            library action=create_style, library action=save, get_comments and reply_comment with library \
             'style:<Name>'. A change to a part is a new version, never an overwrite. The user often works \
             elsewhere while you run: never open files or apps on the user's screen \
             (hyperframes preview needs --no-open). The user reads your replies in a narrow panel: keep them short, no tables, no headings.
@@ -909,9 +939,13 @@ final class ClaudeChat {
         if !log.started { log.agent = agent.rawValue }
         let canWarm = agent == .claude && Warm.on && !Self.isCompact(text) && (Self.claudeOverride.map { $0.hasSuffix("/claude-warm") } ?? true)
         let board = session == nil ? boardName : nil
+        let family = board.flatMap { Self.family($0) }
+        let modelPicker = family.flatMap { Plugins.builtChatPlugin($0.name)?.chatModel }
+        let picked = family.flatMap { modelPicker?($0.key) }
         var turn = ChatTurn(
-            context: context, model: agent.model.id, conversation: log.conversation, thread: log.thread,
+            context: context, model: Self.turnModel(agent, picked: picked), conversation: log.conversation, thread: log.thread,
             started: log.started, access: Self.access, board: board, warm: canWarm)
+        turn.resolveDefaultModel = modelPicker != nil
         // Public view (2026-10-22): the takes server hides the admin tools and text. Admin boards keep
         // them, so their jobs run on. A flip changes the warm key, so it applies at the next message.
         turn.publicView = Self.publicView(board: board)
@@ -964,6 +998,7 @@ final class ClaudeChat {
         let args: [String]
         let env: [String: String]
         let key: String
+        var error: Error? = nil
     }
 
     enum Started: @unchecked Sendable {
@@ -998,13 +1033,19 @@ final class ClaudeChat {
     /// Tests: called on the thread that sets a run up.
     nonisolated(unsafe) static var startProbe: (@Sendable (Bool) -> Void)?
 
-    nonisolated private static func prepare(_ s: ChatStart) -> Ready {
+    nonisolated static func prepare(_ s: ChatStart) -> Ready {
         var turn = s.turn
+        if turn.resolveDefaultModel {
+            do { turn.model = try s.adapter.resolveModel(turn.model, folder: s.folder) }
+            catch { return Ready(args: [], env: [:], key: "", error: error) }
+        }
         turn.mcpConfig = s.mcp ? ChatMCP.config(folder: s.folder) : nil
         var env = environment(board: turn.board)
         // The takes server knows the chat by it (rules seen, jobs). Claude Code sets its own
         // CLAUDE_CODE_SESSION_ID, the same id; pi hands its environment to its MCP servers.
         env["TAKES_CHAT_ID"] = turn.conversation
+        env["TAKES_AGENT"] = s.adapter.kind.rawValue
+        env["TAKES_MODEL"] = turn.model
         env[PublicView.envKey] = turn.publicView ? "1" : nil
         let args = s.adapter.chatArguments(turn)
         turn.started = true  // the key leaves out how the process found the conversation
@@ -1013,6 +1054,7 @@ final class ClaudeChat {
     }
 
     nonisolated private static func spawn(_ s: ChatStart, _ r: Ready, gen: Int, chat: ClaudeChat?) -> Started {
+        if let error = r.error { return .failed(error) }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: s.exe)
         p.arguments = r.args
@@ -1301,7 +1343,7 @@ final class ClaudeChat {
         let process = detach() ?? (pending ? spawned.take() : nil)
         guard process != nil || pending else { return }
         // A steer that did not go out yet waits in the queue, which is saved: it goes next launch.
-        if let steer { queued.append(steer.replacingOccurrences(of: "I interrupted you.\n", with: "")) }
+        if let steer { queuedItems.append(QueueItem(text: steer.replacingOccurrences(of: "I interrupted you.\n", with: ""))) }
         steer = nil
         process?.terminate()
         if var parser {
@@ -1317,7 +1359,7 @@ final class ClaudeChat {
         messages.append(ChatMessage(role: .error, text: Self.cutOff))
         // It goes on by itself at the next launch (2026-10-10: an update quit Takes under two
         // chats, and the user found his asks undone hours later). ChatHub.resume opens this chat.
-        queued.insert(Self.goOn, at: 0)
+        queuedItems.insert(QueueItem(text: Self.goOn), at: 0)
         save()
     }
 
@@ -1473,9 +1515,28 @@ final class ClaudeChat {
     }
 
     /// The agent's process while it is open, so the panel can show the commands it runs.
-    var agentPID: pid_t? {
+    var messagePlaceholder: String {
+        if compacting { return "Queue a message: it goes after compacting" }
+        return running ? "Queue a message (⌘Return: Takes stops and reads it now)" : "Message Takes"
+    }
+
+    var agentPID: pid_t? { agentRun?.pid }
+
+    struct AgentRun: Equatable, Sendable {
+        let pid: pid_t
+        let process: ObjectIdentifier
+    }
+
+    var agentRun: AgentRun? {
         guard let p = process ?? warm?.process, p.isRunning else { return nil }
-        return p.processIdentifier
+        return AgentRun(pid: p.processIdentifier, process: ObjectIdentifier(p))
+    }
+
+    /// Only poll running shell commands while a turn is active or rows are already shown, so a
+    /// parked warm process does not poll /bin/ps every 2 s while idle (2026-12-11).
+    func commandPollRun(showingRows: Bool) -> AgentRun? {
+        guard running || showingRows else { return nil }
+        return agentRun
     }
 
     /// The open process's id, for tests.
@@ -1591,11 +1652,11 @@ final class ClaudeChat {
         guard !queued.isEmpty else { return }
         let next: String
         if Self.isCompact(queued[0]) {
-            next = queued.removeFirst()
+            next = queuedItems.removeFirst().text
         } else {
             let n = queued.firstIndex(where: Self.isCompact) ?? queued.count
             next = queued[..<n].joined(separator: "\n\n")
-            queued.removeFirst(n)
+            queuedItems.removeFirst(n)
         }
         // A message the panel shows already (a steer saved at a quit) is not shown twice.
         if messages.last(where: { $0.role == .user })?.text != next { append(ChatMessage(role: .user, text: next)) }
@@ -1806,6 +1867,13 @@ struct ChatTarget {
     let title: String
     let session: URL?
 
+    struct Identity: Hashable {
+        let chat: ObjectIdentifier
+        let session: URL?
+    }
+
+    var identity: Identity { Identity(chat: ObjectIdentifier(chat), session: session?.standardizedFileURL) }
+
     init(chat: ClaudeChat, title: String, session: URL?) {
         self.chat = chat; self.title = title; self.session = session
     }
@@ -1895,7 +1963,7 @@ private struct DockedChat: View {
     let target: ChatTarget
     var body: some View {
         ChatPanel(hub: hub, chat: target.chat, target: target, docked: true)
-            .id(target.session?.path ?? target.chat.boardName)
+            .id(target.identity)
             .onAppear { target.chat.unread = false }
     }
 }
@@ -1927,6 +1995,7 @@ private struct ChatCornerBody: View {
         VStack(alignment: .trailing, spacing: 12) {
             if hub.open && !hub.docked {
                 ChatPanel(hub: hub, chat: chat, target: target)
+                    .id(target.identity)
                     .transition(.scale(scale: 0.92, anchor: .bottomTrailing).combined(with: .opacity))
             }
             HStack(spacing: 10) {
@@ -2040,12 +2109,16 @@ private struct ChatCornerBody: View {
     }
 }
 
-private struct ChatPanel: View {
+struct ChatPanel: View {
     @Environment(AppModel.self) var app
     var hub: ChatHub
     var chat: ClaudeChat
     let target: ChatTarget
     var docked = false
+    @Environment(\.boardLayouts) private var layouts
+    @Environment(\.boardShot) private var shot
+    @Environment(\.chatProbeOverride) private var probeOverride
+    @Environment(\.chatLive) private var live
     @State private var openComments = 0
     @State private var tools = false
     /// Hides the tools 2.5 s after the pointer leaves them, unless it comes back first.
@@ -2054,15 +2127,48 @@ private struct ChatPanel: View {
     @AppStorage("claudeAccess") private var access = "bypassPermissions"
     @State private var dropping = false
 
+    @State private var owner = UUID()
+    @State private var commands = ChatCommandRows()
+    @State private var viewport = ChatViewportReading()
+
     var body: some View {
         let _ = Perf.body("ChatPanel")
-        VStack(spacing: 0) {
-            header
-            Rule()
-            messages
-            // Its own view: a typed letter or a dictated word redraws the box, not the panel and
-            // its transcript (ChatPanel built 60 times in 10 s while the user dictated; 2026-10-03).
-            ChatComposer(chat: chat, target: target, openComments: openComments)
+        let jobRows = live ? target.session.map { app.jobs.row($0) } ?? [] : []
+        let offered = live ? ChatSections.pictureOffer(empty: !chat.hasMessages, rows: chat.hasMessages || chat.running,
+                                                       jobs: !jobRows.isEmpty, commands: commands.hasRows,
+                                                       queued: !chat.queuedItems.isEmpty) : ChatSections.panel
+        let plan = BoardRouting.chatPlan(offered: offered, layout: live ? layouts.of("chat") : nil)
+        let _ = shot?.offer("chat", plan.offered)
+        let _ = shot?.plans.updateValue(plan, forKey: "chat")
+        return VStack(spacing: 0) {
+            if live { lane("header", ids: plan.children["header"] ?? []) }
+            BoardRegion(board: "chat", name: "viewport", resolved: true) {
+                decoration("chat.transcript", region: "viewport", at: .before, plan: plan)
+                messages(plan)
+                    .modifier(BoardMark(kind: "section", id: "chat.transcript", board: "chat"))
+                decoration("chat.transcript", region: "viewport", at: .after, plan: plan)
+            }
+            BoardRegion(board: "chat", name: "composer", resolved: true) {
+                decoration("chat.composer", region: "composer", at: .before, plan: plan)
+                ChatComposer(chat: chat, target: target, openComments: openComments) {
+                    lane("tray", ids: plan.children["tray"] ?? [])
+                }
+                .modifier(BoardMark(kind: "section", id: "chat.composer", board: "chat"))
+                decoration("chat.composer", region: "composer", at: .after, plan: plan)
+            }
+        }
+        .environment(\.boardPlan, plan)
+        .background {
+            if live {
+                let offered = Set(plan.owners.keys).subtracting(plan.fallbacks.keys)
+                if let probeOverride { probeOverride(scope, offered) }
+                else { Plugins.chatProbe(scope, offered: offered) }
+            }
+        }
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { viewport.size = $0 }
+        .task(id: live ? chat.commandPollRun(showingRows: commands.hasRows) : nil) {
+            let run = live ? chat.commandPollRun(showingRows: commands.hasRows) : nil
+            await commands.poll(run, currentRun: { chat.agentRun })
         }
         .frame(width: docked ? nil : 390, height: docked ? nil : 560)
         .frame(maxWidth: docked ? .infinity : nil, maxHeight: docked ? .infinity : nil)
@@ -2077,6 +2183,139 @@ private struct ChatPanel: View {
             if let session = target.session, FileWatch.touches(n, session) { countComments() }
         }
         .background { if let session = target.session { SeenNotices(session: session) } }
+        .onDisappear { hideTools?.cancel(); commands.close() }
+    }
+
+    private var scope: ChatSectionScope {
+        ChatSectionScope(owner: owner, target: target, snapshot: { id in snapshots(id)[id] }, part: nativePart,
+                         picture: frozen)
+    }
+
+    private func frozen() -> ChatReading {
+        ChatReading(session: target.session?.path, board: target.session == nil ? chat.boardName : nil,
+                    title: target.title, agent: chat.agent.name, context: chat.context?.fraction, docked: docked,
+                    running: chat.running, focused: KeyRouter.isTyping(NSApp?.keyWindow?.firstResponder),
+                    placeholder: chat.messagePlaceholder, draft: String(chat.draft.prefix(16_384)),
+                    attachmentNames: chat.attachments.prefix(16).map(\.lastPathComponent),
+                    messages: Array(chat.messages.suffix(120)),
+                    jobs: Array((target.session.map { app.jobs.row($0) } ?? []).prefix(50)),
+                    commands: Array(commands.rows.prefix(50)), pid: chat.agentPID,
+                    queue: chat.queuedItems.prefix(50).map { .init(id: $0.id.uuidString, text: CopilotAsk.shown($0.text)) },
+                    width: viewport.size.width, height: viewport.size.height, offset: viewport.offset, now: .now)
+    }
+
+    @ViewBuilder private func lane(_ name: String, ids: [String]) -> some View {
+        if !ids.isEmpty {
+            BoardRegion(board: "chat", name: name, resolved: true) {
+                ChatAccessoryLane(ids: ids, region: name, height: viewport.size.height) { id, laneHeight in
+                    BoardSections(board: "chat", available: [id], region: name,
+                                  snapshotSource: source(laneHeight: laneHeight)) { _ in native(id) }
+                }
+                .transaction { $0.animation = nil }
+            }
+        }
+    }
+
+    private func source(_ placement: BoardSnapshotSource.Placement? = nil, laneHeight: CGFloat? = nil) -> BoardSnapshotSource {
+        var source = BoardSnapshotSource { [:] }
+        source.placement = placement
+        source.chat = scope
+        source.chatLaneHeight = laneHeight
+        return source
+    }
+
+    @ViewBuilder private func decoration(_ id: String, region: String, at placement: BoardSnapshotSource.Placement,
+                                        plan: BoardPlan) -> some View {
+        if live, plan.fallbacks[id] == nil {
+            ChatAccessoryLayout(spacing: 0, limit: ChatAccessoryLayout.placementLimit(viewport.size.height)) {
+                BoardSections(board: "chat", available: [id], region: region, snapshotSource: source(placement)) { _ in EmptyView() }
+            }
+            .clipped().contentShape(Rectangle())
+        }
+    }
+
+    @ViewBuilder private func native(_ id: String) -> some View {
+        switch id {
+        case "chat.header": header
+        case "chat.jobs": if let session = target.session { JobsRow(session: session, marks: true) }
+        case "chat.commands":
+            VStack(spacing: 6) {
+                ForEach(commands.rows) { command in commandChip(command) }
+            }
+        case "chat.queued":
+            VStack(spacing: 8) {
+                ForEach(chat.queuedItems) { item in queueChip(item) }
+            }
+        default: empty
+        }
+    }
+
+    private func commandChip(_ command: AgentCommand, valid: @escaping @MainActor () -> Bool = { true }) -> some View {
+        AgentCommandChip(command: command, open: { url in
+            commands.act(command, currentRun: { chat.agentRun }, valid: valid, open: url)
+        }) {
+            commands.act(command, currentRun: { chat.agentRun }, valid: valid)
+        }
+        .modifier(BoardMark(kind: "part", id: "chat.command", board: "chat", owner: "chat.commands", key: command.id))
+    }
+
+    private func queueChip(_ item: ClaudeChat.QueueItem, valid: @escaping @MainActor () -> Bool = { true }) -> some View {
+        QueuedChip(text: CopilotAsk.shown(item.text), help: "Queued: sent when Takes is done") {
+            if valid() { chat.unqueue(item.id) }
+        }
+        .modifier(BoardMark(kind: "part", id: "chat.queued_item", board: "chat", owner: "chat.queued", key: item.id.uuidString))
+    }
+
+    private func nativePart(_ name: String, _ key: String?, valid: @escaping @MainActor () -> Bool) -> AnyView? {
+        switch name {
+        case "chat.header_tools": return AnyView(headerTools.disabled(!valid()))
+        case "chat.agent": return AnyView(agentLine.disabled(!valid()))
+        case "chat.job":
+            guard let session = target.session, let job = app.jobs.row(session).first(where: { $0.id == key }) else { return nil }
+            return AnyView(JobsRow(session: session, marks: true, only: job, valid: valid))
+        case "chat.command":
+            return commands.rows.first { $0.id == key }.map { AnyView(commandChip($0, valid: valid)) }
+        case "chat.queued_item":
+            return chat.queuedItems.first { $0.id.uuidString == key }.map { AnyView(queueChip($0, valid: valid)) }
+        default: return nil
+        }
+    }
+
+    /// Read only the fields requested by the target.
+    private func snapshots(_ id: String) -> BoardSnapshotSource.Values {
+        guard live else { return [:] }
+        let values: [String: Any]
+        switch id {
+        case "chat.header":
+            values = ["title": target.title, "agent": chat.agent.name, "running": chat.running,
+                      "context": chat.context?.fraction ?? NSNull(), "docked": docked]
+        case "chat.empty":
+            let intro = ClaudeChat.boardIntros[chat.boardName].map { i in
+                ["title": i.title, "line": i.line, "asks": i.asks.map { ["label": $0.0, "ask": $0.1] }] as [String: Any]
+            }
+            values = ["agent": chat.agent.name, "open_comments": openComments, "intro": intro ?? NSNull()]
+        case "chat.transcript", "chat.rows":
+            let last = chat.messages.suffix(50).map(\.sectionRow)
+            values = ["count": chat.messages.count, "messages": last, "running": chat.running]
+        case "chat.composer":
+            values = ["draft": ChatSections.sampleText(chat.draft, bytes: 16_384), "running": chat.running, "queued": chat.queuedItems.count,
+                      "attachments": chat.attachments.count]
+        case "chat.jobs":
+            let jobs = target.session.map { app.jobs.row($0) } ?? []
+            guard !jobs.isEmpty else { return [:] }
+            values = ["count": jobs.count, "jobs": jobs.prefix(50).map { $0.chatSample }]
+        case "chat.commands":
+            let rows = commands.sectionRows
+            guard !rows.isEmpty else { return [:] }
+            values = ["pid": chat.agentPID.map { Int($0) } ?? NSNull(), "commands": rows.prefix(50).map { $0.chatSample }]
+        case "chat.queued":
+            let items = chat.queuedItems.prefix(50)
+            guard !items.isEmpty else { return [:] }
+            values = ["count": chat.queuedItems.count, "rows": items.map { ChatSections.sampleText(CopilotAsk.shown($0.text)) },
+                      "items": items.map { ["id": $0.id.uuidString, "text": ChatSections.sampleText(CopilotAsk.shown($0.text))] }]
+        default: return [:]
+        }
+        return [id: ChatSections.who(chat, target).merging(values) { _, value in value }]
     }
 
     private var header: some View {
@@ -2084,21 +2323,31 @@ private struct ChatPanel: View {
             PanelMascot(chat: chat)
             VStack(alignment: .leading, spacing: 1) {
                 Text("Takes").font(Theme.display(20))
-                if chat.boardName.hasPrefix("comments") {
-                    LaneSwitch(hub: hub, find: hub.comments, post: hub.commentsPost)
-                } else {
-                    // Which agent and model work here (2026-10-11): a click picks another. The
-                    // session's title moved to the line's tooltip; the panel sits on that session.
-                    AgentLine(chat: chat).help(target.title)
-                }
+                agentLine
             }
             Spacer()
             // Always there once the chat has a conversation (2026-10-03: hidden under 20%, the
             // Comments chat had no way to see or compact its context).
             if chat.hasMessages { ContextMeter(chat: chat, send: send).transition(.opacity) }
-            // One "…" (2026-10-02): the tools slide out to its left on hover or a click, and stay
-            // 2.5 s after the pointer leaves (2026-10-03), so reaching for one does not lose them.
-            HStack(spacing: 10) {
+            headerTools
+        }
+        .padding(.horizontal, 16).padding(.vertical, 12)
+        .animation(Theme.motion, value: chat.running)
+    }
+
+    @ViewBuilder private var agentLine: some View {
+        Group {
+            if chat.boardName.hasPrefix("comments") {
+                LaneSwitch(hub: hub, find: hub.comments, post: hub.commentsPost)
+            } else {
+                AgentLine(chat: chat).help(target.title)
+            }
+        }
+        .modifier(BoardMark(kind: "part", id: "chat.agent", board: "chat", owner: "chat.header"))
+    }
+
+    private var headerTools: some View {
+        HStack(spacing: 10) {
             if tools {
                 HStack(spacing: 10) {
                 if chat.hasMessages {
@@ -2159,11 +2408,9 @@ private struct ChatPanel: View {
             }
             .buttonStyle(IconButtonStyle())
             .help(tools ? "Hide the tools" : "New chat, history, script beside, layout, close")
-            }
-            .onHover(perform: hoverTools)
         }
-        .padding(.horizontal, 16).padding(.vertical, 12)
-        .animation(Theme.motion, value: chat.running)
+        .onHover(perform: hoverTools)
+        .modifier(BoardMark(kind: "part", id: "chat.header_tools", board: "chat", owner: "chat.header"))
     }
 
     private func hoverTools(_ inside: Bool) {
@@ -2190,20 +2437,38 @@ private struct ChatPanel: View {
     /// without an animated scroll per word.
     /// A message you send scrolls to the very bottom, also when you had scrolled up: your
     /// message and the working mascot under it are in sight (2026-10-09).
-    private var messages: some View {
+    private func messages(_ plan: BoardPlan) -> some View {
         ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
-                    if !chat.hasMessages { empty }
-                    ChatRows(chat: chat)
+                    if plan.children["messages"]?.contains("chat.empty") == true {
+                        BoardSections(board: "chat", available: ["chat.empty"], region: "messages",
+                                      snapshotSource: source()) { _ in empty }
+                    }
+                    if live ? plan.children["messages"]?.contains("chat.rows") == true : true {
+                        ChatRows(chat: chat)
+                            .modifier(BoardMark(kind: "section", id: "chat.rows", board: "chat"))
+                    }
                     Color.clear.frame(height: 1).id(Self.end)
+                        .modifier(BoardMark(kind: "child", id: "chat.end", board: "chat", owner: "chat.transcript"))
                 }
+                .environment(\.boardRegion, BoardRegionName(board: "chat", name: "messages"))
                 .padding(16)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .environment(\.openURL, ChatReply.links(app))
+            .modifier(BoardMark(kind: "region", id: "messages", board: "chat"))
+            .onScrollGeometryChange(for: ChatViewportReading.Position.self) { geometry in
+                .init(offset: geometry.contentOffset.y + geometry.contentInsets.top,
+                      atEnd: geometry.visibleRect.maxY >= geometry.contentSize.height - 1)
+            } action: { _, position in
+                if live {
+                    viewport.offset = position.offset
+                    if viewport.atEnd != position.atEnd { viewport.atEnd = position.atEnd }
+                }
+            }
             .defaultScrollAnchor(.bottom, for: .initialOffset)
-            .defaultScrollAnchor(.bottom, for: .sizeChanges)
+            .defaultScrollAnchor(viewport.atEnd ? .bottom : .top, for: .sizeChanges)
             .onChange(of: chat.sent) { _, _ in
                 // Once now, once after the new row and the mascot are laid out.
                 withAnimation(Theme.motion) { proxy.scrollTo(Self.end, anchor: .bottom) }
@@ -2372,11 +2637,12 @@ private struct PanelMascot: View {
 }
 
 /// The message box under a chat, with its draft and voice note.
-private struct ChatComposer: View {
+private struct ChatComposer<Tray: View>: View {
     @Environment(AppModel.self) var app
     @Bindable var chat: ClaudeChat
     let target: ChatTarget
     let openComments: Int
+    @ViewBuilder var tray: () -> Tray
     @StateObject private var dictation = Dictation()
     /// What was in the box when the voice note started: the words go after it.
     @State private var spokenAfter = ""
@@ -2426,21 +2692,14 @@ private struct ChatComposer: View {
             if chat.boardName == "comments" {
                 PendingFeedbackChip(store: app.copilot)
             }
-            if let session = target.session { JobsRow(session: session) }
-            AgentCommandsRow(pid: chat.agentPID)
-            ForEach(Array(chat.queued.enumerated()), id: \.offset) { i, q in
-                QueuedChip(text: CopilotAsk.shown(q), help: "Queued: sent when Takes is done") {
-                    if i < chat.queued.count { chat.queued.remove(at: i) }
-                }
-            }
+            tray()
             if !chat.attachments.isEmpty {
                 AttachedFiles(chat: chat)
                     .transition(.opacity.combined(with: .offset(y: 4)))
             }
             ChatField(
                 draft: $chat.draft, focused: $focused, dictation: dictation, spokenAfter: $spokenAfter,
-                placeholder: chat.compacting ? "Queue a message: it goes after compacting"
-                    : chat.running ? "Queue a message (⌘Return: Takes stops and reads it now)" : "Message Takes",
+                placeholder: chat.messagePlaceholder,
                 running: chat.running, canSend: canSend, micOff: app.isRecording,
                 sendHelp: chat.running ? "Queue: sent when Takes is done (Return). ⌘Return steers now." : "Send (Return)",
                 stopHelp: "Stop the reply",
@@ -2448,9 +2707,9 @@ private struct ChatComposer: View {
                 steer: { send(chat.draft, now: true) },
                 paste: { ChatAttach.paste(into: chat) },
                 mentions: mentions)
+                .modifier(BoardMark(kind: "child", id: "chat.field", board: "chat", owner: "chat.composer"))
         }
         .padding(12)
-        .animation(Theme.motion, value: focused)
         .animation(Theme.motion, value: chat.running)
         .animation(Theme.motion, value: chat.attachments)
         .onChange(of: dictation.problem) { _, why in if let why { app.show(toast: why) } }
@@ -2494,6 +2753,32 @@ private struct ChatComposer: View {
         chat.stop()
     }
 
+}
+
+/// The chat panel's mod sections (board chat, 2026-11-11), in screen order: the panel's three parts,
+/// the empty state at the top of the transcript, and the parts above the message box. The panel's
+/// views are private, so their ids live here.
+enum ChatSections {
+    nonisolated static let panel = ["chat.header", "chat.transcript", "chat.composer"]
+    nonisolated static let accessories = ["chat.jobs", "chat.commands", "chat.queued"]
+    nonisolated static let movable = ["chat.header"] + accessories
+    nonisolated static func all(empty: Bool, session: Bool) -> [String] {
+        [panel[0], panel[1], empty ? "chat.empty" : "chat.rows", panel[2]]
+            + (session ? accessories : Array(accessories.dropFirst()))
+    }
+
+    nonisolated static func pictureOffer(empty: Bool, rows: Bool, jobs: Bool, commands: Bool, queued: Bool) -> [String] {
+        panel + [(empty, "chat.empty"), (rows, "chat.rows"), (jobs, "chat.jobs"),
+                 (commands, "chat.commands"), (queued, "chat.queued")].compactMap { $0.0 ? $0.1 : nil }
+    }
+    nonisolated static func sampleText(_ text: String, bytes: Int = 1024) -> String {
+        String(decoding: text.utf8.prefix(bytes), as: UTF8.self)
+    }
+
+    /// Which chat a section belongs to: what app.chat_panel takes.
+    @MainActor static func who(_ chat: ClaudeChat, _ target: ChatTarget) -> [String: Any] {
+        ["session": target.session?.path ?? NSNull(), "board": target.session == nil ? chat.boardName : NSNull()]
+    }
 }
 
 /// A message waiting for the run to end, with an x to take it back.
@@ -2610,6 +2895,7 @@ struct ChatField: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .wrapsAtItsWidth(focused.wrappedValue)
                 .padding(.vertical, 7)
+                .background { ChatFieldFocus().allowsHitTesting(false) }
             // The voice note is the mic button itself, the same size (2026-10-09): the wide pill
             // took half the box, and the box changing width left wrapped lines cut off at the top.
             if dictation.active {
@@ -2627,26 +2913,13 @@ struct ChatField: View {
             if sends { Button {
                 if stopping { stop() } else { submit() }
             } label: {
-                ZStack {
-                    Circle().fill(canSend || running ? Theme.ink : Theme.border)
-                    if stopping {
-                        RoundedRectangle(cornerRadius: 2).fill(Theme.paper).frame(width: 9, height: 9)
-                    } else {
-                        Image(systemName: "arrow.up").font(.system(size: 12, weight: .bold)).foregroundStyle(Theme.paper)
-                    }
-                }
-                .frame(width: 28, height: 28)
-                .contentShape(Circle())
+                ChatSendGlyph(enabled: canSend || running, stopping: stopping)
             }
             .buttonStyle(PressStyle())
             .disabled(!canSend && !running && !dictation.active)
             .help(stopping ? stopHelp : sendHelp) }
         }
-        .padding(.leading, 14).padding(.trailing, 6).padding(.vertical, 4)
-        .background(Theme.canvas, in: RoundedRectangle(cornerRadius: 14))
-        // One device pixel (2026-10-30): 0.5 pt is half a pixel on a 1x screen, and the box's top edge did not draw there.
-        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(focused.wrappedValue ? Theme.muted.opacity(0.5) : Theme.border,
-                                                                 lineWidth: 1 / scale))
+        .chatFieldChrome(focused: focused.wrappedValue, scale: scale)
         .animation(Theme.spring, value: dictation.active)
         // The list stands on the box: a zero-high frame on its top edge, the list growing up from it.
         .overlay(alignment: .top) {
@@ -2779,6 +3052,7 @@ struct ChatTranscript: View {
     let messages: [ChatMessage]
     let running: Bool
     var mood: LiveMascot.Mood = .thinking
+    var frozen = false
     @State private var limit = ChatRows.first
     /// The first item shown once the page is in. A new line adds below it and nothing drops off the
     /// top, until three pages show; then the page starts again from the newest. Dropping one item
@@ -2787,7 +3061,7 @@ struct ChatTranscript: View {
 
     var body: some View {
         let all = ChatItem.group(messages)
-        let items = all[Self.start(all, limit: limit, top: top)...]
+        let items = all[Self.start(all, limit: frozen ? ChatRows.page : limit, top: top)...]
         VStack(alignment: .leading, spacing: 10) {
             if all.count > items.count {
                 Button { limit += ChatRows.page * 3 } label: {
@@ -2821,7 +3095,7 @@ struct ChatTranscript: View {
         }
         .animation(Theme.motion, value: messages.count)
         .task {
-            guard limit < ChatRows.page else { return }
+            guard !frozen, limit < ChatRows.page else { return }
             try? await Task.sleep(for: .milliseconds(60))
             limit = max(limit, ChatRows.page)
             top = Self.anchor(messages, limit: limit)
@@ -2985,6 +3259,9 @@ private struct ChatHistory: View {
 /// Equatable: while a reply streams in, only the message that changed is drawn again, not every
 /// message above it (2026-10-02).
 private struct ChatBubble: View, Equatable {
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.message == rhs.message }
+
+    @Environment(\.chatFrozen) private var frozen
     let message: ChatMessage
 
     var body: some View {
@@ -3017,9 +3294,11 @@ private struct ChatBubble: View, Equatable {
                                 .background(Theme.ink, in: RoundedRectangle(cornerRadius: 14))
                         }
                     case .file(let url):
-                        FileRefCard(url: url).frame(maxWidth: 220)
+                        if frozen { Text(url.lastPathComponent).font(Theme.body) }
+                        else { FileRefCard(url: url).frame(maxWidth: 220) }
                     case .post(let url):
-                        PostRefCard(url: url).frame(maxWidth: 260)
+                        if frozen { Text(url.lastPathComponent).font(Theme.body) }
+                        else { PostRefCard(url: url).frame(maxWidth: 260) }
                     }
                 }
             }

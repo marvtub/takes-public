@@ -41,6 +41,8 @@ struct TakesPlugin: Identifiable {
     var chatContext: (@MainActor () -> String)? = nil
     /// What one of its family chats hears (hub.boardChat("<id>.<key>"), 2026-11-10: a chat per goal), given the key.
     var chatFamily: (@MainActor (String) -> String)? = nil
+    /// The model a family chat asks for, given its key (2026-11-12). Nil keeps the Settings default.
+    var chatModel: (@MainActor (String) -> String?)? = nil
     /// Runs once when the app starts, for work on a schedule that must not wait for the board
     /// (2026-10-13, a weekly check). The plugin shows the schedule on its board.
     var start: (@MainActor (AppModel) -> Void)? = nil
@@ -53,6 +55,9 @@ struct TakesPlugin: Identifiable {
     /// Its part of the Plan board, in place of the "Ready, waiting for a slot" list (2026-10-30,
     /// the admin Ready posts feed).
     var planReady: (@MainActor (_ c: PlanReadyContext) -> AnyView)? = nil
+    /// Its view under the Storyboard shot, showing how the shot's stills and clips evolved
+    /// (2026-12-13, admin Shot history).
+    var storyboardHistory: (@MainActor (_ c: StoryboardHistoryContext) -> AnyView)? = nil
     /// Off until the user turns it on (2026-11-06, the admin Mods prototype). Takes marks it off the
     /// first time this build sees it; after that the Plugins board's switch decides, as for the rest.
     var startsOff = false
@@ -65,41 +70,112 @@ struct TakesPlugin: Identifiable {
     /// Named board sections. A plugin may reorder them or put a mod around the original native part.
     var sections: (@MainActor (_ board: String, _ available: [String], _ snapshots: BoardSnapshotSource,
                                _ open: @escaping (URL) -> Void, _ native: @escaping (String) -> AnyView) -> AnyView?)? = nil
+    /// The native recorder asks once at idle admission.
+    var chatProbe: (@MainActor (ChatSectionScope, Set<String>) -> AnyView?)? = nil
+    var stageCountdown: (@MainActor () -> StageCountdownStyle?)? = nil
+    var stageSource: (@MainActor (UUID, () -> StagePillInput) -> AnyView?)? = nil
+    var stagePill: (@MainActor (StagePillContext) -> StagePillMod?)? = nil
+    var stageNotice: (@MainActor (UUID, () -> StagePillInput) -> StageNoticeDecoration?)? = nil
+    /// What it changes of a board's space (2026-11-15, BoardChrome.swift): the sections its layout
+    /// hides and the rules it turns off. Nil: as shipped.
+    var layout: (@MainActor (_ board: String) -> BoardLayoutOverride?)? = nil
+    /// The chrome of boards the public build does not have (BoardChrome.swift): their rules, room,
+    /// regions and roots. Read once, for every built plugin, on or off.
+    var chrome: [String: BoardChrome.Board] = [:]
     /// Its slots and sections still draw in Public view (2026-11-08): the admin Mods then draws only
     /// the shipped mods, which are what users see.
     var drawsInPublicView = false
+    /// Something happened in the app (2026-11-14, the admin Mods' hooks): a name and plain JSON fields,
+    /// sent with Plugins.emit where it happens (a take is added, a board opens, a job ends).
+    var event: (@MainActor (_ name: String, _ fields: [String: Any]) -> Void)? = nil
+    /// Its commands for ⌘K, for the place the window shows now.
+    var commands: (@MainActor (AppModel) -> [PluginCommand])? = nil
+    /// A key press, before Takes's own keys. True: the plugin took it.
+    var keyPress: (@MainActor (_ e: NSEvent, _ typing: Bool) -> Bool)? = nil
+    /// A persistent child the updater can skip while waiting for work, then stop before restart.
+    var updateHelper: (pid: @MainActor () -> pid_t?, stop: @MainActor () async -> Void)? = nil
+}
+
+/// A command a plugin adds to ⌘K (2026-11-14). `owner` is shown beside it; `keys` as the menus write them (⌥⌘U).
+struct PluginCommand: Identifiable {
+    let id: String
+    let title: String
+    let owner: String
+    let keys: String?
+    let run: @MainActor () -> Void
 }
 
 /// A board builds data only on request. A source may finish on the utility worker.
 @MainActor struct BoardSnapshotSource {
     typealias Values = [String: [String: Any]]
     let load: (@escaping (Values) -> Void) -> Void
+    var takeRows: TakeRowsScope?
+    var chat: ChatSectionScope?
+    enum Placement: String { case before, after }
+    /// Only the additions on one side of a fixed native owner.
+    var placement: Placement?
+    /// Panel height for the decoration budget around a native Chat accessory.
+    var chatLaneHeight: CGFloat?
     init(_ snapshots: @escaping () -> Values) { load = { done in done(snapshots()) } }
     init(load: @escaping (@escaping (Values) -> Void) -> Void) { self.load = load }
+
+    init(scope: TakeRowsScope, available: [String]) {
+        takeRows = scope
+        load = { done in
+            done(Dictionary(uniqueKeysWithValues: available.compactMap { id in scope.snapshot(id).map { (id, $0) } }))
+        }
+    }
+}
+
+private struct ChatProbeOverrideKey: EnvironmentKey {
+    static let defaultValue: (@MainActor (ChatSectionScope, Set<String>) -> AnyView?)? = nil
+}
+
+extension EnvironmentValues {
+    var chatProbeOverride: (@MainActor (ChatSectionScope, Set<String>) -> AnyView?)? {
+        get { self[ChatProbeOverrideKey.self] }
+        set { self[ChatProbeOverrideKey.self] = newValue }
+    }
 }
 
 /// Transparent to the board's own stack: no extra layout or spacing when no plugin handles it.
+/// With a `region` it also draws that region's chrome round each section (BoardChrome.swift).
 struct BoardSections<Content: View>: View {
     let board: String
     let available: [String]
+    /// The region of the board's chrome table these sections draw into. Nil: the one a BoardRegion
+    /// round this call names, or none (a board with no picture yet).
+    var region: String? = nil
     var snapshots: () -> [String: [String: Any]] = { [:] }
     var snapshotSource: BoardSnapshotSource? = nil
     var open: (URL) -> Void = { _ in }
     @ViewBuilder var content: (String) -> Content
     @Environment(\.boardSectionsOverride) private var override
+    @Environment(\.boardShot) private var shot
+    @Environment(\.boardRegion) private var around
+    @Environment(\.boardPlan) private var plan
     @AppStorage(Plugins.removedKey) private var pluginsRemoved = ""
 
     var body: some View {
         let _ = pluginsRemoved
+        let _ = shot?.offer(board, available)
         let source = snapshotSource ?? BoardSnapshotSource(snapshots)
+        // The plugin's own drawing reads the region from the environment.
+        let place = region.map { BoardRegionName(board: board, name: $0) } ?? (around?.board == board ? around : nil)
         if let override {
-            override(board, available, source, open, { AnyView(content($0)) })
-        } else if Plugins.drawing.contains(where: { $0.sections != nil }),
-           let custom = Plugins.sections(board, available: available, snapshots: source, open: open,
+            override(board, available, source, open, { AnyView(content($0)) }).environment(\.boardRegion, place)
+        } else if let custom = Plugins.sections(board, available: available, snapshots: source, open: open,
                                          native: { AnyView(content($0)) }) {
-            custom
-        } else {
-            ForEach(available, id: \.self) { content($0) }
+            custom.environment(\.boardRegion, place)
+        } else if source.placement == nil {
+            // No plugin: nothing is hidden and no rule is off.
+            ForEach(available, id: \.self) { id in
+                BoardChromeAround(board: board, region: place?.name, id: id,
+                                  layout: plan?.board == board ? plan?.chrome(in: place?.name) : nil) {
+                    content(id).modifier(BoardMark(kind: "section", id: id, board: board))
+                }
+            }
+            .environment(\.boardRegion, place)
         }
     }
 }
@@ -133,6 +209,18 @@ struct PlanReadyContext {
     let plan: PostingPlan
     let stats: ConsistencyStats
     let openPost: (URL) -> Void
+}
+
+/// What the Storyboard tab hands a shot-history plugin: the session, the chosen shot, which path
+/// is shown in the frame right now, and callbacks to preview another attempt or reload after pick.
+struct StoryboardHistoryContext {
+    let doc: SessionDoc
+    let shot: StoryShot
+    let selectedPath: String?
+    let ratio: CGFloat
+    let onPreview: (String?) -> Void
+    let onPick: () -> Void
+    let app: AppModel
 }
 
 /// A plugin that posts for you. The Schedule panel and the header button ask it about each post;
@@ -241,6 +329,10 @@ struct PostSide: Identifiable {
 enum Plugins {
     /// Every plugin this build has, on or off: the public ones, then the user's.
     static var built: [TakesPlugin] { [Feedback.plugin, Consistency.plugin, ReplicatePage.plugin, HiggsfieldPage.plugin, VoicesPage.plugin, SoundFXPage.plugin, SkillsPlugin.plugin] + PrivatePlugins.list }
+    @MainActor static var updateHelperPIDs: [pid_t] { built.compactMap { $0.updateHelper?.pid() } }
+    @MainActor static func stopUpdateHelpers() async {
+        for helper in built.compactMap(\.updateHelper) { await helper.stop() }
+    }
     /// The plugins the app shows: in Public view (2026-10-22) only the public ones. Background
     /// jobs and board chats use `built`, so the admin plugins keep running unseen.
     static var available: [TakesPlugin] { PublicView.on ? built.filter { !adminOnly($0) } : built }
@@ -296,6 +388,7 @@ enum Plugins {
     static var builtAutopost: AutopostHook? { built.lazy.filter { isInstalled($0.id) }.compactMap(\.autopost).first }
     static var vertical: (@MainActor (URL, URL?, String, AppModel) -> AnyView)? { all.lazy.compactMap(\.vertical).first }
     static var planReady: (@MainActor (PlanReadyContext) -> AnyView)? { all.lazy.compactMap(\.planReady).first }
+    static var storyboardHistory: (@MainActor (StoryboardHistoryContext) -> AnyView)? { all.lazy.compactMap(\.storyboardHistory).first }
     /// What the plugins put in a named place, or nil for nothing (no spacing either).
     @MainActor static func slot(_ name: String, open: @escaping (URL) -> Void = { _ in }) -> AnyView? {
         let views = drawing.compactMap { $0.slot?(name, open) }
@@ -303,10 +396,38 @@ enum Plugins {
     }
     /// What the plugins tell every chat.
     @MainActor static var agentNotes: [String] { all.compactMap { $0.agentNote?() } }
+    /// What the plugins change of a board's space. Views ask through `\.boardLayouts` (BoardRegion, and chrome that stays in Swift).
+    @MainActor static func layout(_ board: String) -> BoardLayoutOverride? {
+        drawing.lazy.compactMap { $0.layout?(board) }.first
+    }
+    @MainActor static func chatProbe(_ scope: ChatSectionScope, offered: Set<String>) -> AnyView? {
+        drawing.lazy.compactMap { $0.chatProbe?(scope, offered) }.first
+    }
+
+    @MainActor static func stageCountdown() -> StageCountdownStyle? {
+        drawing.lazy.compactMap { $0.stageCountdown?() }.first
+    }
+    @MainActor static func stageSource(_ owner: UUID, _ input: @escaping () -> StagePillInput) -> AnyView? {
+        drawing.lazy.compactMap { $0.stageSource?(owner, input) }.first
+    }
+    @MainActor static func stageNotice(_ owner: UUID, _ input: @escaping () -> StagePillInput) -> StageNoticeDecoration? {
+        drawing.lazy.compactMap { $0.stageNotice?(owner, input) }.first
+    }
+    @MainActor static func stagePill(_ context: StagePillContext) -> StagePillMod? {
+        drawing.lazy.compactMap { $0.stagePill?(context) }.first
+    }
     @MainActor static func sections(_ board: String, available: [String], snapshots: BoardSnapshotSource,
                                     open: @escaping (URL) -> Void = { _ in }, native: @escaping (String) -> AnyView) -> AnyView? {
-        drawing.compactMap(\.sections).first.flatMap { $0(board, available, snapshots, open, native) }
+        // Keep a scoped native editor in the same host even when the plugin is switched off.
+        let providers = snapshots.takeRows == nil ? drawing : built
+        return providers.lazy.compactMap(\.sections).first.flatMap { $0(board, available, snapshots, open, native) }
     }
+    /// Tells the plugins that something happened. Like slots, it reaches a plugin that still draws in Public view.
+    @MainActor static func emit(_ name: String, _ fields: [String: Any] = [:]) {
+        for p in drawing { p.event?(name, fields) }
+    }
+    @MainActor static func commands(_ app: AppModel) -> [PluginCommand] { drawing.flatMap { $0.commands?(app) ?? [] } }
+    @MainActor static func key(_ e: NSEvent, typing: Bool) -> Bool { drawing.contains { $0.keyPress?(e, typing) == true } }
     static var recordHooks: [RecordHook] { all.compactMap(\.record) }
     static var phoneHooks: [PhoneHook] { all.compactMap(\.phone) + all.compactMap(\.autopost?.phone) }
     /// The hook that has the stage for this session, if one has.
@@ -318,6 +439,10 @@ enum Plugins {
     /// The user's own build (the public copy has no private plugins). Only his build looks in
     /// ~/Documents: on another Mac even a look there makes macOS ask for the folder.
     static var own: Bool { !PrivatePlugins.list.isEmpty }
+    /// Admin rule learning and Feedback share a write lock; the public copy just runs the change.
+    nonisolated static func withRuleWrite(_ root: URL, _ change: () -> Void) {
+        PrivatePlugins.withRuleWrite(root, change)
+    }
     /// Only in the user's build: the public copy leaves Plugins/Private out (2026-10-08).
     /// The help as the plugin's page says it: without the "(⇧⌘R)" at its end, since the line under it
     /// names the shortcut ("Its own board in the sidebar, ⇧⌘R"). Tooltips keep it.
@@ -331,24 +456,6 @@ enum Plugins {
     /// Admin-only things the screen shows (2026-10-22): The user's build, not in Public view. `own`
     /// stays the check for his data and paths, which Public view does not change.
     static var showsAdmin: Bool { own && !PublicView.on }
-}
-
-/// The sidebar row of a plugin, like Performance and Comments above it.
-struct PluginRow: View {
-    let plugin: TakesPlugin
-    let app: AppModel
-    let selected: Bool
-    let open: () -> Void
-
-    var body: some View {
-        SideRow(selected: selected) {
-            NavLabel(icon: plugin.icon, title: plugin.title, key: "⇧⌘\(plugin.key.uppercased())", active: selected) {
-                plugin.badge(app)
-            }
-        }
-        .onTapGesture(perform: open)
-        .help(plugin.help)
-    }
 }
 
 /// One line of Settings > Private (2026-10-07): a feature and how the public copy treats it.
@@ -385,26 +492,70 @@ struct PluginsBoard: View {
     var body: some View {
         let list = Plugins.available
         let current = list.first { $0.id == picked } ?? list.first
-        HStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Plugins").font(Theme.display(22)).foregroundStyle(Theme.ink)
-                    .padding(.horizontal, 10).padding(.bottom, 12)
-                if Plugins.showsAdmin {
-                    // The user's build: public and admin-only plugins apart, so he sees what ships (2026-10-08).
-                    group("Public", list.filter { !Plugins.adminOnly($0) }, current)
-                    group("Admin only", list.filter(Plugins.adminOnly), current).padding(.top, 14)
-                } else {
-                    ForEach(list) { p in listRow(p, selected: p.id == current?.id) }
+        VStack(spacing: 0) {
+            // The cards on top (2026-11-14): the front card is the picked plugin.
+            BoardSections(board: "plugins", available: ["plugins.carousel"], snapshots: { snapshots(list, current) }) { id in
+                if id == "plugins.carousel" {
+                    PluginsCarousel(list: list, picked: current, isOn: isOn) { picked = $0 }
                 }
-                Spacer()
             }
-            .padding(.horizontal, 12).padding(.top, 28)
-            .frame(width: 210)
-            .background(Theme.surface)
-            Rule(vertical: true)
-            if let current { detail(current).id(current.id) }
+            .layoutPriority(1)
+            HStack(spacing: 0) {
+                BoardSections(board: "plugins", available: ["plugins.list"], snapshots: { snapshots(list, current) }) { id in
+                    if id == "plugins.list" { listColumn(list, current) }
+                }
+                if let current { detail(current).id(current.id) }
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    /// The list on the left and the line beside it (mod section plugins.list, 2026-11-11).
+    @ViewBuilder private func listColumn(_ list: [TakesPlugin], _ current: TakesPlugin?) -> some View {
+        // Scrolls: under the cards, the admin list is taller than the window (2026-11-14).
+        ScrollView { VStack(alignment: .leading, spacing: 2) {
+            if Plugins.showsAdmin {
+                // The user's build: public and admin-only plugins apart, so he sees what ships (2026-10-08).
+                group("Public", list.filter { !Plugins.adminOnly($0) }, current)
+                group("Admin only", list.filter(Plugins.adminOnly), current).padding(.top, 14)
+            } else {
+                ForEach(list) { p in listRow(p, selected: p.id == current?.id) }
+            }
+        }
+        .padding(.horizontal, 12).padding(.vertical, 14) }
+        .scrollIndicators(.hidden)
+        .frame(width: 210)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .background(Theme.surface)
+        Rule(vertical: true)
+    }
+
+    // MARK: Mod sections (2026-11-11)
+
+    /// The picked plugin's page, in order: its heading and switch, where it shows up, then the Off
+    /// note or its own settings (native).
+    nonisolated static func sectionIDs(adds: Bool, on: Bool, settings: Bool) -> [String] {
+        ["plugins.header"] + (adds ? ["plugins.where"] : []) + (!on ? ["plugins.off"] : settings ? ["plugins.settings"] : [])
+    }
+
+    /// What a mod needs to draw each section: only values the board already holds.
+    func snapshots(_ list: [TakesPlugin], _ current: TakesPlugin?) -> [String: [String: Any]] {
+        let row = { (p: TakesPlugin) -> [String: Any] in
+            ["id": p.id, "title": p.title, "icon": p.icon, "help": p.help, "on": isOn(p), "admin": Plugins.adminOnly(p),
+             "board": p.board != nil, "selected": p.id == current?.id]
+        }
+        var out: [String: [String: Any]] = ["plugins.carousel": ["rows": list.map(row), "front": current?.id ?? NSNull()],
+                                            "plugins.list": ["rows": list.map(row), "count": list.count, "picked": current?.id ?? NSNull(),
+                                                             "shows_admin": Plugins.showsAdmin]]
+        if let p = current {
+            let on = isOn(p)
+            out["plugins.header"] = row(p).merging(["page_help": p.board != nil ? Plugins.pageHelp(p.help) : p.help,
+                                                    "scope": Plugins.showsAdmin ? (Plugins.adminOnly(p) ? "admin" : "public") : NSNull()]) { $1 }
+            out["plugins.where"] = ["text": Self.adds(p), "can_open": on && p.board != nil, "id": p.id]
+            out["plugins.off"] = ["id": p.id, "text": "Off: Takes hides it. Its files and sign-ins stay."]
+            out["plugins.settings"] = ["id": p.id]
+        }
+        return out
     }
 
     private func group(_ title: String, _ items: [TakesPlugin], _ current: TakesPlugin?) -> some View {
@@ -447,38 +598,11 @@ struct PluginsBoard: View {
     private func detail(_ p: TakesPlugin) -> some View {
         let on = isOn(p)
         let adds = Self.adds(p)
+        let list = Plugins.available
         return ScrollView {
             VStack(alignment: .leading, spacing: 22) {
-                HStack(alignment: .top, spacing: 14) {
-                    Image(systemName: p.icon).font(.system(size: 18)).foregroundStyle(Theme.accentInk)
-                        .frame(width: 42, height: 42)
-                        .background(Theme.accentSoft, in: RoundedRectangle(cornerRadius: 11))
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(p.title).font(Theme.display(26)).foregroundStyle(Theme.ink)
-                        if Plugins.showsAdmin { scope(p).padding(.bottom, 2) }
-                        Text(p.board != nil ? Plugins.pageHelp(p.help) : p.help).font(Theme.sans(12.5)).foregroundStyle(Theme.muted)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    Spacer(minLength: 16)
-                    Toggle("", isOn: Binding(get: { on }, set: { v in withAnimation(Theme.motion) { Plugins.setInstalled(p.id, v) }; p.toggled?(app, v) }))
-                        .toggleStyle(.switch).labelsHidden().tint(Theme.accent)
-                        .help(on ? "On. Off hides it; its files and sign-ins stay." : "Off. Turn it on to use it.")
-                        .padding(.top, 6)
-                }
-                if !adds.isEmpty {
-                    HStack(spacing: 10) {
-                        Text(adds).font(Theme.sans(12)).foregroundStyle(Theme.faint)
-                        if on, p.board != nil {
-                            Button("Open") { app.board = .plugin(p.id) }.buttonStyle(.link).font(Theme.sans(12))
-                        }
-                    }
-                }
-                if !on {
-                    Text("Off: Takes hides it. Its files and sign-ins stay.")
-                        .font(Theme.sans(12.5)).foregroundStyle(Theme.muted)
-                } else if let settings = p.settings {
-                    settings(app)
-                }
+                BoardSections(board: "plugins", available: Self.sectionIDs(adds: !adds.isEmpty, on: on, settings: p.settings != nil),
+                              snapshots: { snapshots(list, p) }) { id in detailSection(id, p, on: on, adds: adds) }
             }
             .padding(.horizontal, 36).padding(.vertical, 28)
             // The page uses the room it has (2026-10-09). The scroll view spans the whole pane, so
@@ -489,6 +613,41 @@ struct PluginsBoard: View {
         .scrollIndicators(.hidden)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(Theme.canvas)
+    }
+
+    @ViewBuilder private func detailSection(_ id: String, _ p: TakesPlugin, on: Bool, adds: String) -> some View {
+        switch id {
+        case "plugins.header":
+            HStack(alignment: .top, spacing: 14) {
+                Image(systemName: p.icon).font(.system(size: 18)).foregroundStyle(Theme.accentInk)
+                    .frame(width: 42, height: 42)
+                    .background(Theme.accentSoft, in: RoundedRectangle(cornerRadius: 11))
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(p.title).font(Theme.display(26)).foregroundStyle(Theme.ink)
+                    if Plugins.showsAdmin { scope(p).padding(.bottom, 2) }
+                    Text(p.board != nil ? Plugins.pageHelp(p.help) : p.help).font(Theme.sans(12.5)).foregroundStyle(Theme.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 16)
+                Toggle("", isOn: Binding(get: { on }, set: { v in withAnimation(Theme.motion) { Plugins.setInstalled(p.id, v) }; p.toggled?(app, v) }))
+                    .toggleStyle(.switch).labelsHidden().tint(Theme.accent)
+                    .help(on ? "On. Off hides it; its files and sign-ins stay." : "Off. Turn it on to use it.")
+                    .padding(.top, 6)
+            }
+        case "plugins.where":
+            HStack(spacing: 10) {
+                Text(adds).font(Theme.sans(12)).foregroundStyle(Theme.faint)
+                if on, p.board != nil {
+                    Button("Open") { app.board = .plugin(p.id) }.buttonStyle(.link).font(Theme.sans(12))
+                }
+            }
+        case "plugins.off":
+            Text("Off: Takes hides it. Its files and sign-ins stay.")
+                .font(Theme.sans(12.5)).foregroundStyle(Theme.muted)
+        case "plugins.settings":
+            if let settings = p.settings { settings(app) }
+        default: EmptyView()
+        }
     }
 
     /// Where the plugin shows up in Takes, in one line.

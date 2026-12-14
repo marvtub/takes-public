@@ -117,7 +117,7 @@ enum SoundLib {
 
 /// Tags on songs and effects (2026-11-08): <audio>/.tags.json maps a file's path inside audio/ to
 /// its tags, {"Made/Calm piano v1.mp3": ["Education", "Calm"]}. Same file as the server's
-/// tag_sounds and list_music tag. Two tags that differ only in case are one tag; the first
+/// list_music action=tag and list_music tag. Two tags that differ only in case are one tag; the first
 /// spelling stays. The file is hidden, so the scan and the Finder skip it.
 enum SoundTags {
     static let file = ".tags.json"
@@ -413,7 +413,9 @@ struct SoundsPane: View {
             if groups.count > 1 {
                 HStack(spacing: 16) {
                     ForEach(groups, id: \.self) { g in
-                        Button { withAnimation(Theme.spring) { group = g } } label: {
+                        // No page-wide spring (2026-11-14): it bounced every row and section. The
+                        // underline glides, the label fades, the new list fades in (`rows`).
+                        Button { group = g } label: {
                             Text(Self.tabTitle(g))
                                 .font(Theme.sans(13, .medium))
                                 .foregroundStyle(group == g ? Theme.ink : Theme.faint)
@@ -429,6 +431,7 @@ struct SoundsPane: View {
                         .buttonStyle(.plain)
                     }
                 }
+                .animation(Theme.drawer, value: group)
             } else {
                 Text("Library").font(Theme.sans(12.5, .medium)).foregroundStyle(Theme.muted)
             }
@@ -536,6 +539,9 @@ struct SoundsPane: View {
         .background(Theme.paper, in: RoundedRectangle(cornerRadius: 12))
         .clipShape(RoundedRectangle(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Theme.border, lineWidth: 0.5))
+        // A new tab is a new list: it fades in, the old one goes at once, no row slides into another.
+        .id(group)
+        .transition(.asymmetric(insertion: .opacity.animation(Theme.motion), removal: .identity))
     }
 
     private var empty: some View {

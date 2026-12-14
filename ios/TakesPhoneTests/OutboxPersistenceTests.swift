@@ -10,6 +10,7 @@ final class OutboxPersistenceTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         let outbox = failingOutbox(root)
         let model = Model(outbox: outbox)
+        model.prepareOutboxTest()
 
         do {
             _ = try await outbox.send(Outbox.Op(.reply, session: "session", path: "/api/comments/reply"))
@@ -29,6 +30,8 @@ final class OutboxPersistenceTests: XCTestCase {
         let source = root.appending(path: "camera.mov")
         try Data("recording".utf8).write(to: source)
         let outbox = failingOutbox(root.appending(path: "outbox"))
+        let model = Model(outbox: outbox)
+        model.prepareOutboxTest()
 
         XCTAssertFalse(outbox.take(source, name: "phone-take.mov", session: "session", asTake: true, shot: nil))
         XCTAssertEqual(try Data(contentsOf: source), Data("recording".utf8))
@@ -43,6 +46,7 @@ final class OutboxPersistenceTests: XCTestCase {
         let root = temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
         let model = Model(outbox: failingOutbox(root))
+        model.prepareOutboxTest()
 
         let replied = await model.reply("session", comment: "comment", text: "Keep this draft")
         let kept = await model.keeper("session", take: 2)
@@ -56,6 +60,7 @@ final class OutboxPersistenceTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         let outbox = failingOutbox(root)
         let model = Model(outbox: outbox)
+        model.prepareOutboxTest()
 
         let resolved = await model.resolve("session", comment: "comment", true)
         let reopened = await model.resolve("session", comment: "comment", false)

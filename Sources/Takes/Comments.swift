@@ -373,6 +373,15 @@ final class PlayerClock: ObservableObject {
             Task { @MainActor in if let self, self.playing != on { self.playing = on } }
         })
         if let item = player.currentItem {
+            // A paused player can get its only time tick before the duration is known.
+            // Observe readiness directly so restoring a frame never depends on pressing Play.
+            kvo.append(item.observe(\.duration, options: [.initial, .new]) { [weak self] item, _ in
+                let d = item.duration
+                guard d.isNumeric, d.seconds > 0 else { return }
+                Task { @MainActor in
+                    if let self, self.player.currentItem === item, self.duration != d.seconds { self.duration = d.seconds }
+                }
+            })
             kvo.append(item.observe(\.presentationSize, options: [.initial, .new]) { [weak self] i, _ in
                 let s = i.presentationSize
                 Task { @MainActor in if let self, self.size != s { self.size = s } }
@@ -534,7 +543,8 @@ struct ReviewPlayer: View {
             app.player = clock.player
             if let t = app.pendingSeek {
                 app.pendingSeek = nil
-                seekOnLoad = t
+                if clock.duration > 0 { clock.seek(t) }
+                else { seekOnLoad = t }
             } else {
                 clock.player.play()
             }

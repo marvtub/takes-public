@@ -16,7 +16,7 @@ let demoRoot = ProcessInfo.processInfo.environment["TAKES_DEMO"]
     let size = CGSize(width: 1600, height: 1000)
 
     func shoot(_ name: String, _ view: some View, dark: Bool = true, wait: Double = 2.5, size: CGSize? = nil,
-               tab: SessionMode? = nil, dir: String? = nil) async {
+               tab: SessionMode? = nil, dir: String? = nil, usePlayhead: Bool = false) async {
         let size = size ?? self.size
         let host = NSHostingView(rootView: AnyView(view.frame(width: size.width, height: size.height)))
         host.frame = NSRect(origin: .zero, size: size)
@@ -57,7 +57,9 @@ let demoRoot = ProcessInfo.processInfo.environment["TAKES_DEMO"]
                 guard let asset = l.player?.currentItem?.asset else { continue }
                 let gen = AVAssetImageGenerator(asset: asset)
                 gen.appliesPreferredTrackTransform = true
-                guard let cg = try? gen.copyCGImage(at: CMTime(seconds: 1.5, preferredTimescale: 600), actualTime: nil) else { continue }
+                let at = (usePlayhead ? l.player?.currentTime() : nil) ?? CMTime(seconds: 1.5, preferredTimescale: 600)
+                if usePlayhead { gen.requestedTimeToleranceBefore = .zero; gen.requestedTimeToleranceAfter = .zero }
+                guard let cg = try? gen.copyCGImage(at: at, actualTime: nil) else { continue }
                 var r = top.convert(l.bounds, from: l)
                 if top.isGeometryFlipped || host.isFlipped { r.origin.y = top.bounds.height - r.maxY }
                 let img = CGSize(width: cg.width, height: cg.height)

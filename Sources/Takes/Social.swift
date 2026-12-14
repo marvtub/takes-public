@@ -313,22 +313,6 @@ struct LineShape: Shape {
     }
 }
 
-/// The same line, closed to the bottom for a fill.
-struct AreaShape: Shape {
-    let values: [Double]
-    var floorZero = true
-    var slots: Int? = nil
-    func path(in r: CGRect) -> Path {
-        var p = LineShape(values: values, floorZero: floorZero, slots: slots).path(in: r)
-        guard values.count > 1 else { return p }
-        let n = max(slots ?? values.count, values.count)
-        p.addLine(to: CGPoint(x: r.minX + r.width * Double(values.count - 1) / Double(n - 1), y: r.maxY))
-        p.addLine(to: CGPoint(x: r.minX, y: r.maxY))
-        p.closeSubpath()
-        return p
-    }
-}
-
 /// Daily values as a line over a soft fill, the period before as a dashed gray line, the numbers
 /// on the right (ChartKit.swift). Hover: a dashed crosshair, a ring on the line and a tip with
 /// the change against the same day of the period before.
@@ -771,11 +755,14 @@ struct SignalPage<Extra: View>: View {
     @AppStorage("signalWindow") private var window = "30"
     @AppStorage("momentumWindow") private var momentumWindow = "30"
 
+    /// A picture has no part in sight, so a lazy stack would build no row for it.
+    @Environment(\.boardShot) private var shot
+
     private func on(_ p: String) -> Bool { platform.isEmpty || platform == p }
 
     var body: some View {
         let _ = Perf.body("SignalPage")
-        if SignalLayout.lazy {
+        if SignalLayout.lazy && shot == nil {
             LazyVStack(alignment: .leading, spacing: 26) { sections }
         } else {
             VStack(alignment: .leading, spacing: 26) { sections }

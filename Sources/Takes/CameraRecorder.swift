@@ -6,7 +6,7 @@ final class MicMeter: ObservableObject {
     @Published var level: Float = 0  // 0...1
 }
 
-enum Orientation: String, CaseIterable, Identifiable {
+enum Orientation: String, CaseIterable, Identifiable, Codable, Sendable {
     case horizontal = "16:9", vertical = "9:16"
     var id: String { rawValue }
 }
@@ -21,7 +21,7 @@ enum Orientation: String, CaseIterable, Identifiable {
 ///
 /// Video is HEVC at a set bitrate: the encoder's default (about 7 Mbit/s at 1080p) lost detail
 /// that each edit then lost again (2026-10-01).
-final class CameraRecorder: NSObject, ObservableObject, AVCaptureFileOutputRecordingDelegate {
+final class CameraRecorder: NSObject, ObservableObject {
     let session = AVCaptureSession()
     @Published var videoDevices: [AVCaptureDevice] = []
     @Published var audioDevices: [AVCaptureDevice] = []
@@ -54,11 +54,24 @@ final class CameraRecorder: NSObject, ObservableObject, AVCaptureFileOutputRecor
     /// Every session call runs here. A preview layer also lets go of the session here (see PreviewView).
     static let queue = DispatchQueue(label: "takes.camera")
     private var queue: DispatchQueue { Self.queue }
-    private let output = AVCaptureMovieFileOutput()
+    private let outputLock = NSLock()
+    private var movieOutput = AVCaptureMovieFileOutput()
+    private var output: AVCaptureMovieFileOutput { outputLock.withLock { movieOutput } }
+    private var movieSettings: [String: Any] = [:]
+    private var movieRotation: CGFloat = 0
+    struct FileRecording {
+        let start: (URL, AVCaptureFileOutputRecordingDelegate) -> Void
+        let stop: () -> Void
+    }
+    private let fileRecording: FileRecording?
+    private let deadline: RecorderDeadline
     private var videoInput: AVCaptureDeviceInput?
     private var audioInput: AVCaptureDeviceInput?
     private var startCont: CheckedContinuation<Date, Error>?
-    private var stopCont: CheckedContinuation<Void, Never>?
+    private var stopWaiters: [(Bool) -> Void] = []
+    private var recordingDelegate: TakeDelegate?
+    private var stopping = false
+    private var lastFileFinished = true
     private var levelTimer: Timer?
     private var observers: [NSObjectProtocol] = []
     private var ready = false
@@ -69,7 +82,11 @@ final class CameraRecorder: NSObject, ObservableObject, AVCaptureFileOutputRecor
     /// HEVC bitrate for a 1080p take (bits per second). Scaled by pixel count for other sizes.
     static let bitrate1080 = 20_000_000
 
-    override init() {
+    override convenience init() { self.init(fileRecording: nil) }
+
+    init(fileRecording: FileRecording?, deadline: @escaping RecorderDeadline = scheduleRecorderDeadline) {
+        self.fileRecording = fileRecording
+        self.deadline = deadline
         super.init()
         let d = UserDefaults.standard
         orientation = Orientation(rawValue: d.string(forKey: "orientation") ?? "") ?? .horizontal
@@ -213,6 +230,7 @@ final class CameraRecorder: NSObject, ObservableObject, AVCaptureFileOutputRecor
     private func configure() {
         let vID = videoID, aID = audioID, o = orientation
         queue.async { [self] in
+            let output = self.output
             guard !output.isRecording else { return }
             session.beginConfiguration()
             if let i = videoInput { session.removeInput(i); videoInput = nil }
@@ -231,22 +249,19 @@ final class CameraRecorder: NSObject, ObservableObject, AVCaptureFileOutputRecor
                 session.addInput(input); audioInput = input
             }
             if !session.outputs.contains(output), session.canAddOutput(output) { session.addOutput(output) }
-            if let conn = output.connection(with: .video) {
-                var settings: [String: Any] = [AVVideoCodecKey: AVVideoCodecType.hevc]
-                if let size = plan?.size {
-                    settings[AVVideoWidthKey] = size.width
-                    settings[AVVideoHeightKey] = size.height
-                    settings[AVVideoScalingModeKey] = AVVideoScalingModeResizeAspectFill
-                }
-                if let plan {
-                    let d = plan.size ?? CMVideoFormatDescriptionGetDimensions(plan.format.formatDescription)
-                    settings[AVVideoCompressionPropertiesKey] = [AVVideoAverageBitRateKey: Self.bitrate(d)]
-                }
-                output.setOutputSettings(settings, for: conn)
-                // The file output writes the turn as a transform; the frames stay as the camera sent them.
-                let turn = plan?.rotate ?? 0
-                if conn.isVideoRotationAngleSupported(turn) { conn.videoRotationAngle = turn }
+            var settings: [String: Any] = [AVVideoCodecKey: AVVideoCodecType.hevc]
+            if let size = plan?.size {
+                settings[AVVideoWidthKey] = size.width
+                settings[AVVideoHeightKey] = size.height
+                settings[AVVideoScalingModeKey] = AVVideoScalingModeResizeAspectFill
             }
+            if let plan {
+                let d = plan.size ?? CMVideoFormatDescriptionGetDimensions(plan.format.formatDescription)
+                settings[AVVideoCompressionPropertiesKey] = [AVVideoAverageBitRateKey: Self.bitrate(d)]
+            }
+            movieSettings = settings
+            movieRotation = plan?.rotate ?? 0
+            applyFileSettings(to: output)
             session.commitConfiguration()
             // On macOS, setting activeFormat after the session is configured wins over the preset.
             if let dev = device, let plan, (try? dev.lockForConfiguration()) != nil {
@@ -269,6 +284,24 @@ final class CameraRecorder: NSObject, ObservableObject, AVCaptureFileOutputRecor
 
     static func bitrate(_ d: CMVideoDimensions) -> Int {
         Int(Double(bitrate1080) * Double(d.width) * Double(d.height) / (1920 * 1080))
+    }
+
+    private func applyFileSettings(to output: AVCaptureMovieFileOutput) {
+        guard let conn = output.connection(with: .video) else { return }
+        output.setOutputSettings(movieSettings, for: conn)
+        // Store the turn as a transform and leave the frames as the camera sent them.
+        if conn.isVideoRotationAngleSupported(movieRotation) { conn.videoRotationAngle = movieRotation }
+    }
+
+    private func resetFileOutput() {
+        guard fileRecording == nil else { return }
+        let old = output
+        let next = AVCaptureMovieFileOutput()
+        session.beginConfiguration()
+        if session.outputs.contains(old) { session.removeOutput(old) }
+        if session.canAddOutput(next) { session.addOutput(next); applyFileSettings(to: next) }
+        session.commitConfiguration()
+        outputLock.withLock { movieOutput = next }
     }
 
     /// Follows which way up the camera is. Turning an iPhone between upright and sideways sets the
@@ -343,20 +376,31 @@ final class CameraRecorder: NSObject, ObservableObject, AVCaptureFileOutputRecor
     /// well under a second; a camera or mic that stopped sending (AirPods switching, iPhone
     /// dropping) never sends it, and without a limit the app would wait forever.
     static let startLimit: TimeInterval = 8
+    static let stopLimit: TimeInterval = 5
 
     /// Starts writing; returns when the first frame hits the file.
     func startRecording(to url: URL) async throws -> Date {
-        try await withCheckedThrowingContinuation { cont in
+        try Task.checkCancellation()
+        return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Date, Error>) in
             queue.async { [self] in
-                guard videoInput != nil else {
+                guard recordingDelegate == nil else {
+                    cont.resume(throwing: RecorderError("The previous camera take is still finishing.")); return
+                }
+                guard fileRecording != nil || (videoInput != nil && output.connection(with: .video) != nil) else {
                     cont.resume(throwing: RecorderError("No camera selected.")); return
                 }
+                let delegate = TakeDelegate(camera: self)
+                let id = delegate.id
+                recordingDelegate = delegate
                 startCont = cont
-                output.startRecording(to: url, recordingDelegate: self)
-                queue.asyncAfter(deadline: .now() + Self.startLimit) { [self] in
+                lastFileFinished = true
+                deadline(Self.startLimit, queue) { [weak self] in
+                    guard let self, recordingDelegate?.id == id else { return }
                     failStart(RecorderError("The camera or mic sent nothing, so the take did not start. "
                                             + "Check the camera and mic, then record again."))
                 }
+                if let fileRecording { fileRecording.start(url, delegate) }
+                else { output.startRecording(to: url, recordingDelegate: delegate) }
             }
         }
     }
@@ -370,33 +414,87 @@ final class CameraRecorder: NSObject, ObservableObject, AVCaptureFileOutputRecor
     private func failStart(_ error: Error) {
         guard let c = startCont else { return }
         startCont = nil
-        if output.isRecording { output.stopRecording() }
+        requestFileStop()
         c.resume(throwing: error)
     }
 
-    func stopRecording() async {
-        await withCheckedContinuation { cont in
-            queue.async { [self] in
-                guard output.isRecording else { cont.resume(); return }
-                stopCont = cont
-                output.stopRecording()
-            }
-        }
+    func stopRecording() async -> Bool {
+        await withCheckedContinuation { cont in stopRecording { cont.resume(returning: $0) } }
     }
 
-    func fileOutput(_ output: AVCaptureFileOutput, didStartRecordingTo fileURL: URL,
-                    from connections: [AVCaptureConnection]) {
-        let t = Date()
-        queue.async { [self] in startCont?.resume(returning: t); startCont = nil }
-    }
-
-    func fileOutput(_ output: AVCaptureFileOutput, didFinishRecordingTo outputFileURL: URL,
-                    from connections: [AVCaptureConnection], error: Error?) {
+    /// The callback runs on the camera queue.
+    func stopRecording(_ finished: @escaping (Bool) -> Void) {
         queue.async { [self] in
-            if let c = startCont { c.resume(throwing: error ?? RecorderError("Camera failed to start.")); startCont = nil }
-            stopCont?.resume(); stopCont = nil
+            // isRecording can be false while the file is still opening or being finalized.
+            guard recordingDelegate != nil else { finished(lastFileFinished); return }
+            stopWaiters.append(finished)
+            requestFileStop()
         }
     }
+
+    private func requestFileStop() {
+        guard !stopping, let id = recordingDelegate?.id else { return }
+        stopping = true
+        deadline(Self.stopLimit, queue) { [weak self] in
+            guard let self, recordingDelegate?.id == id else { return }
+            resetFileOutput()
+            finishFile(false, error: RecorderError("The camera recording did not finish."))
+        }
+        if let fileRecording { fileRecording.stop() }
+        else { output.stopRecording() }
+    }
+
+    private func didStart(_ id: UUID, at time: Date) {
+        queue.async { [self] in
+            guard recordingDelegate?.id == id else { return }
+            startCont?.resume(returning: time)
+            startCont = nil
+        }
+    }
+
+    private func didFinish(_ id: UUID, error: Error?) {
+        queue.async { [self] in
+            guard recordingDelegate?.id == id else { return }
+            let finished = error == nil || (error as NSError?)?.userInfo[AVErrorRecordingSuccessfullyFinishedKey] as? Bool == true
+            finishFile(finished, error: error)
+        }
+    }
+
+    private func finishFile(_ finished: Bool, error: Error?) {
+        let start = startCont
+        startCont = nil
+        recordingDelegate = nil
+        stopping = false
+        lastFileFinished = finished
+        let waiters = stopWaiters
+        stopWaiters.removeAll()
+        start?.resume(throwing: error ?? RecorderError("Camera failed to start."))
+        for waiter in waiters { waiter(finished) }
+    }
+
+    /// A callback from the output we discarded must not end the next take.
+    private final class TakeDelegate: NSObject, AVCaptureFileOutputRecordingDelegate {
+        let id = UUID()
+        weak var camera: CameraRecorder?
+
+        init(camera: CameraRecorder) { self.camera = camera }
+
+        func fileOutput(_ output: AVCaptureFileOutput, didStartRecordingTo fileURL: URL,
+                        from connections: [AVCaptureConnection]) {
+            camera?.didStart(id, at: Date())
+        }
+
+        func fileOutput(_ output: AVCaptureFileOutput, didFinishRecordingTo outputFileURL: URL,
+                        from connections: [AVCaptureConnection], error: Error?) {
+            camera?.didFinish(id, error: error)
+        }
+    }
+}
+
+typealias RecorderDeadline = (TimeInterval, DispatchQueue, @escaping @Sendable () -> Void) -> Void
+
+func scheduleRecorderDeadline(_ seconds: TimeInterval, _ queue: DispatchQueue, _ work: @escaping @Sendable () -> Void) {
+    queue.asyncAfter(deadline: .now() + seconds, execute: work)
 }
 
 struct RecorderError: LocalizedError {

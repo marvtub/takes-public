@@ -15,11 +15,7 @@
       * { margin: 0; padding: 0; box-sizing: border-box; }
       html, body { width: 1080px; height: 1920px; overflow: hidden; background: var(--bar); }
       #root { position: relative; width: 100%; height: 100%; overflow: hidden; background: var(--bar); }
-      /* The grade: lower saturation, a touch of warmth, deeper blacks. On the picture, never on the text. */
-      #footage { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover;
-                 filter: contrast(1.12) saturate(0.85) brightness(0.9) sepia(0.12); }
-      /* Vignette on the frame edges only; the face stays clean. */
-      #vig { position: absolute; inset: 0; background: radial-gradient(ellipse at 50% 40%, transparent 45%, rgba(0, 0, 0, 0.55) 100%); }
+      #footage { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
       .bar { position: absolute; left: 0; right: 0; height: 300px; background: var(--bar); }
       .sub { position: absolute; left: 60px; right: 60px; bottom: 150px; text-align: center; font-family: var(--serif);
              font-weight: 400; font-size: 56px; line-height: 1.2; letter-spacing: 0.3px; color: var(--subtitle); white-space: nowrap; }
@@ -29,7 +25,6 @@
   <body>
     <div id="root" data-composition-id="main" data-start="0" data-duration="6" data-width="1080" data-height="1920">
       <video id="footage" src="footage.mp4" data-start="0" data-duration="6" data-track-index="0" muted playsinline></video>
-      <div id="vig"></div>
       <div class="bar" style="top: 0"></div>
       <div class="bar" style="bottom: 0"></div>
     </div>

@@ -55,6 +55,77 @@ enum SlotHarness {
 
 @MainActor
 @Suite struct ChatSlotTests {
+    private func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+
+    @Test func theFirstEditingKeyStaysWithTheChatField() throws {
+        let session = FileManager.default.temporaryDirectory.appending(path: "chat-key-\(UUID())")
+        try FileManager.default.createDirectory(at: session, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: session) }
+        let app = AppModel(library: Library(root: session))
+        let chat = app.chats.chat(session)
+        let target = ChatTarget(chat: chat, title: "First key", session: session)
+        let other = NSTextField(string: "Another field")
+        let host = NSHostingView(rootView: ChatPanel(hub: app.chats, chat: chat, target: target)
+            .environment(app))
+        let window = NSWindow(contentRect: CGRect(x: -6000, y: -6000, width: 600, height: 560),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        let content = NSView(frame: CGRect(x: 0, y: 0, width: 600, height: 560))
+        host.frame = CGRect(x: 0, y: 0, width: 390, height: 560)
+        other.frame = CGRect(x: 400, y: 0, width: 140, height: 24)
+        content.addSubview(host)
+        content.addSubview(other)
+        window.contentView = content
+        defer { window.contentView = nil }
+        SlotHarness.settle(host)
+
+        let editableField = descendants(host).compactMap { $0 as? NSTextField }.first { $0.isEditable }
+        let field = try #require(editableField)
+        try #require(window.makeFirstResponder(other))
+        #expect(!ChatFieldFocus.owns(window.firstResponder))
+        try #require(window.makeFirstResponder(field))
+        #expect(ChatFieldFocus.owns(window.firstResponder))
+        app.commentMode = true
+        let escape = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                                                  windowNumber: window.windowNumber, context: nil, characters: "\u{1b}",
+                                                  charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: Key.escape))
+        #expect(app.handleKey(escape, in: window) === escape)
+        #expect(app.commentMode)
+    }
+
+    @Test func anOverflowingQueueScrollsSeparatelyFromTheTranscript() throws {
+        let session = FileManager.default.temporaryDirectory.appending(path: "chat-queue-\(UUID())")
+        try FileManager.default.createDirectory(at: session, withIntermediateDirectories: true)
+        defer {
+            ClaudeChat.flushSaves()
+            try? FileManager.default.removeItem(at: session)
+        }
+        let app = AppModel(library: Library(root: session))
+        let chat = app.chats.chat(session)
+        chat.queued = (1...30).map { "Queued message \($0)" }
+        let target = ChatTarget(chat: chat, title: "Queue", session: session)
+        let host = NSHostingView(rootView: ChatPanel(hub: app.chats, chat: chat, target: target)
+            .environment(app))
+        let window = NSWindow(contentRect: CGRect(x: -6000, y: -6000, width: 390, height: 560),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.contentView = host
+        defer { window.contentView = nil }
+        SlotHarness.settle(host)
+
+        let scrolls = descendants(host).compactMap { $0 as? NSScrollView }.filter { $0.frame.height > DS.Space.s32 }
+        let queue = try #require(scrolls.first { ($0.documentView?.bounds.height ?? 0) > $0.documentVisibleRect.height * 2 })
+        let transcript = try #require(scrolls.first { $0 !== queue })
+        #expect(transcript.frame.height > queue.frame.height)
+        let transcriptOffset = transcript.documentVisibleRect.origin
+        let clip = queue.contentView
+        let requested = CGRect(origin: CGPoint(x: 0, y: queue.documentView?.bounds.height ?? 0), size: clip.bounds.size)
+        clip.scroll(to: clip.constrainBoundsRect(requested).origin)
+        queue.reflectScrolledClipView(clip)
+        #expect(queue.documentVisibleRect.minY > 0)
+        #expect(transcript.documentVisibleRect.origin == transcriptOffset)
+        let hasField = descendants(host).compactMap { $0 as? NSTextField }.contains { $0.isEditable }
+        #expect(hasField)
+    }
+
     @Test func switchingTheSlotKeepsTheChat() throws {
         let dir = FileManager.default.temporaryDirectory.appending(path: "chatslot-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: dir) }

@@ -355,6 +355,12 @@ class H(BaseHTTPRequestHandler):
             state["chat"] = {"running": True, "messages": messages}
             state["chat_revision"] += 1
             return self.send({"ok": True})
+        if p == "/test/chat/pagination":
+            state["chat"] = {"running": False, "messages": [
+                message(i, "Pagination message %d" % i) for i in range(160)
+            ]}
+            state["chat_revision"] += 1
+            return self.send({"ok": True})
         if p == "/test/chat/busy":
             # Takes works: a message from the phone waits in the queue (2026-10-10).
             state["chat"] = {"running": True, "messages": [message(1, "Cut the intro", role="user")], "queued": []}
@@ -386,6 +392,9 @@ class H(BaseHTTPRequestHandler):
         if p == "/test/climb-calm":
             # The Climb page with the quick asks done and no step results yet (ClimbPhoneTests.writeStandIn "calm").
             state["climbCalm"] = True
+            return self.send({"ok": True})
+        if p == "/test/sitestats-ask-failure":
+            state["siteStatsAskFailure"] = True
             return self.send({"ok": True})
         if p == "/test/carousel":
             carousel()

@@ -2,11 +2,8 @@ import AppKit
 import AVFoundation
 import SwiftUI
 
-/// The welcome on the first launch (2026-10-06; four pages since 2026-10-22). 1: who does what (you
-/// talk, Takes does the rest). 2: do you have an idea, and where does the video go. 3: the idea:
-/// type it and Takes starts writing, or say what you do and Takes suggests three. 4: the look:
-/// one of the styles Takes ships, or "Your own" from up to 3 videos. Nothing waits: the script is
-/// written while the look is picked, and your own style is made in the Styles chat after Done.
+/// Just Ask (2026-12-12) is the whole welcome. Only “Start with an idea” opens the optional
+/// script assistant (pages 1–3). Trying the sample never starts a chat or writes a session.
 /// Shown once, to a library without projects. Help › Show Welcome Again shows it again.
 @MainActor @Observable
 final class Onboarding {
@@ -16,10 +13,13 @@ final class Onboarding {
     /// How slow the welcome's motion runs: 1 in the app. The films in OnboardingShots slow it down,
     /// because a frame drawn off screen takes longer than a frame of the animation.
     static var pace = 1.0
-    /// The creator in the camera on page 2: Sam, one of the made-up creators of the public
-    /// pictures (scripts/public/demo-media). Without the file, a plain figure stands in.
-    static var creator: NSImage? = Bundle.main.resourceURL
-        .flatMap { NSImage(contentsOf: $0.appending(path: "Onboarding/creator.jpg")) }
+    var sample: SamplePart?
+    var matching = false
+    var media = Bundle.main.resourceURL?.appending(path: "Onboarding")
+    var mascot: NSImage?
+    var importing = false
+    var importError: String?
+    var visit = UUID()
 
     var shown = false
     var page = 0
@@ -60,7 +60,7 @@ final class Onboarding {
     static let looks: [(name: String, note: String)] = [
         ("Magazine", "Paper pages, serif"), ("Bold Captions", "Yellow words, fast cuts"),
         ("Clean Studio", "Calm, white type"), ("Field Notes", "Paper, maps, marker"),
-        ("Cinematic", "Dark grade, wide bars")]
+        ("Cinematic", "Serif subtitles, wide bars")]
 
     /// A look's tile: the picture in the app (a made-up creator in that look), else its preview.
     static var tiles = Bundle.main.resourceURL?.appending(path: "Onboarding/styles")
@@ -119,23 +119,25 @@ final class Onboarding {
     }
 
     func show() {
+        visit = UUID()
+        sample = nil; matching = false; importing = false; importError = nil
         page = 0; forward = true; shown = true
         hasIdea = true; idea = ""; startedDoc = nil; look = "Magazine"; ownStage = false; ownFiles = []; ownWords = ""
     }
 
     func go(_ to: Int) {
-        guard (0..<Self.pages).contains(to) else { return }
+        guard !importing, (0..<Self.pages).contains(to) else { return }
         forward = to > page
         withAnimation(Theme.spring) { page = to }
     }
 
     func finish() {
+        visit = UUID()
+        importing = false
+        importError = nil
         UserDefaults.standard.set(true, forKey: Self.doneKey)
         withAnimation(Theme.motion) { shown = false }
     }
-
-    /// Sessions vs projects, in one line (2026-10-08: a new user did not know what a session is).
-    static let sessionLine = "A session is one video: its script, takes, edits and posts. A project holds sessions, like a folder."
 
     /// Writing a script needs only a signed-in agent. ffmpeg comes in later, for the edit.
     static var canWrite: Bool { Setup.shared.agent == .ok && Setup.shared.signedIn == .ok }
@@ -182,6 +184,11 @@ final class Onboarding {
     func done(app: AppModel) {
         if look == nil && (!ownFiles.isEmpty || !ownWords.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
             makeOwn(app: app)
+            if matching {
+                app.board = .styles
+                finish()
+                return
+            }
         }
         if started == nil, !idea.trimmingCharacters(in: .whitespaces).isEmpty { write(idea, app: app) }
         if let s = started {
@@ -247,7 +254,8 @@ final class Onboarding {
         let since = Date()
         Self.askStyles(app, StylesBoard.makeAsk(x))
         UserDefaults.standard.set(since.timeIntervalSince1970, forKey: "styleMakingSince")
-        let root = app.library.root, project = started?.deletingLastPathComponent()
+        let root = app.library.root, project = matching ? nil : started?.deletingLastPathComponent()
+        guard project != nil else { return }  // The Styles board already tracks its own progress.
         Task { @MainActor in
             for _ in 0..<360 {
                 try? await Task.sleep(for: .seconds(10))
@@ -283,8 +291,8 @@ struct OnboardingLayer: View {
     var body: some View {
         ZStack {
             if flow.shown {
-                // Nearly opaque, in the window's own color: the app behind is a hint, not a second thing to read.
-                Theme.canvas.opacity(0.97).ignoresSafeArea()
+                // Leave no second set of controls behind the sample.
+                Theme.canvas.ignoresSafeArea()
                     .contentShape(Rectangle()).onTapGesture {}  // the window stays out of reach
                     .transition(.opacity)
                 OnboardingCard(flow: flow)
@@ -305,6 +313,11 @@ struct OnboardingCard: View {
     @FocusState private var focused: Bool
 
     var body: some View {
+        if flow.page == 0 { JustAsk(flow: flow) }
+        else { assistant }
+    }
+
+    private var assistant: some View {
         VStack(spacing: 0) {
             ZStack {
                 page(flow.page)
@@ -327,12 +340,21 @@ struct OnboardingCard: View {
         .focused($focused)
         .focusEffectDisabled()
         .onAppear { focused = true }
-        .onKeyPress(.rightArrow) { flow.go(flow.page + 1); return .handled }
-        .onKeyPress(.leftArrow) { flow.go(flow.page - 1); return .handled }
+        .onKeyPress(.rightArrow) { if !flow.matching { flow.go(flow.page + 1) }; return .handled }
+        .onKeyPress(.leftArrow) { back(); return .handled }
         .onExitCommand { flow.finish() }
     }
 
     private var own: Bool { flow.look == nil }
+
+    private func back() {
+        if flow.matching {
+            flow.matching = false; flow.ownStage = false; flow.look = "Magazine"
+            flow.go(0)
+        } else if flow.page == 3 && flow.ownStage {
+            withAnimation(Theme.spring) { flow.ownStage = false }
+        } else { flow.go(flow.page - 1) }
+    }
 
     private var nextTitle: String {
         switch flow.page {
@@ -345,7 +367,7 @@ struct OnboardingCard: View {
     private var nextReady: Bool {
         switch flow.page {
         case 2: flow.hasIdea || !flow.idea.isEmpty
-        case 3: !own || !flow.ownFiles.isEmpty || !flow.ownWords.trimmingCharacters(in: .whitespaces).isEmpty
+        case 3: !own || (Onboarding.canWrite && (!flow.ownFiles.isEmpty || !flow.ownWords.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
         default: true
         }
     }
@@ -362,7 +384,6 @@ struct OnboardingCard: View {
 
     @ViewBuilder private func page(_ i: Int) -> some View {
         switch i {
-        case 0: WelcomePage()
         case 1: IdeaPage(flow: flow)
         case 2: if flow.hasIdea { StartPage(flow: flow, onNext: next) } else { SuggestPage(flow: flow) }
         default: LookPage(flow: flow)
@@ -371,26 +392,16 @@ struct OnboardingCard: View {
 
     private var footer: some View {
         HStack(spacing: 10) {
-            HStack(spacing: 6) {
-                ForEach(0..<Onboarding.pages, id: \.self) { i in
-                    Capsule().fill(i == flow.page ? Theme.accent : Theme.border)
-                        .frame(width: i == flow.page ? 22 : 7, height: 7)
-                        .onTapGesture { flow.go(i) }
-                }
+            if !flow.matching {
+                Text("Step \(flow.page) of \(Onboarding.pages - 1)")
+                    .font(Theme.sans(DS.FontSize.sm)).foregroundStyle(Theme.muted)
             }
-            .animation(Theme.spring, value: flow.page)
             Spacer()
-            if flow.page < Onboarding.pages - 1 {
+            if flow.page < Onboarding.pages - 1 || flow.matching {
                 // Esc too, from any page and whatever has focus (onExitCommand needs the card focused).
                 Button("Skip") { flow.finish() }.buttonStyle(BracketButtonStyle()).keyboardShortcut(.cancelAction)
             }
-            if flow.page > 0 {
-                Button("Back") {
-                    if flow.page == 3 && flow.ownStage { withAnimation(Theme.spring) { flow.ownStage = false } }
-                    else { flow.go(flow.page - 1) }
-                }
-                .buttonStyle(AccentButtonStyle(kind: .quiet))
-            }
+            Button("Back", action: back).buttonStyle(AccentButtonStyle(kind: .quiet))
             Button(action: next) {
                 HStack(spacing: 6) { Text(nextTitle); Image(systemName: "arrow.right").font(.system(size: 11, weight: .bold)) }
             }
@@ -441,83 +452,6 @@ struct PageFrame<Art: View>: View {
             .padding(.top, 26).padding(.horizontal, 40)
             Spacer(minLength: 0)
         }
-    }
-}
-
-/// 1. Who does what: you record, Takes writes, edits and posts.
-private struct WelcomePage: View {
-    @Environment(\.accessibilityReduceMotion) var still
-    /// The step that is working now: 0 Record, 1 Script, 2 Edit, 3 Post. It walks on in a loop.
-    @State private var active = -1
-
-    var body: some View {
-        PageFrame(title: "You talk. Takes does the rest.",
-                  text: "Tell Takes your idea and it writes the script. You read it on camera. Takes cuts the video and writes the posts.",
-                  after: 5) {
-            HStack(alignment: .top, spacing: 14) {
-                side("You", icon: nil, first: 0, steps: [("video.fill", "Record", "Read it on camera")])
-                side("Takes", icon: NSApp.applicationIconImage, first: 1, steps: [("text.alignleft", "Script", "From your idea"), ("scissors", "Edit", "Cuts and captions"), ("paperplane.fill", "Post", "Every platform")])
-            }
-            .padding(.top, 30)
-        }
-        .task {
-            guard !still else { return }
-            try? await Task.sleep(for: .seconds(1.1 * Onboarding.pace))
-            while !Task.isCancelled {
-                withAnimation(.smooth(duration: 0.4 * Onboarding.pace)) { active = (active + 1) % 4 }
-                try? await Task.sleep(for: .seconds(1.2 * Onboarding.pace))
-            }
-        }
-    }
-
-    private func side(_ who: String, icon: NSImage?, first: Int, steps: [(String, String, String)]) -> some View {
-        VStack(spacing: 12) {
-            HStack(spacing: 6) {
-                if let icon { Image(nsImage: icon).resizable().interpolation(.high).frame(width: 18, height: 18) }
-                else { Image(systemName: "person.fill").font(.system(size: 11, weight: .semibold)) }
-                Text(who).font(Theme.sans(12.5, .semibold))
-            }
-            .foregroundStyle(who == "You" ? Theme.ink : Theme.accentInk)
-            .padding(.horizontal, 12).frame(height: 28)
-            .background(who == "You" ? Theme.hover : Theme.accentSoft, in: Capsule())
-            HStack(spacing: 10) {
-                ForEach(Array(steps.enumerated()), id: \.offset) { i, s in
-                    step(s, n: first + i, arrow: i > 0, takes: who != "You")
-                }
-            }
-            .padding(12)
-            .background(RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(who == "You" ? Theme.border : Theme.accent.opacity(0.45),
-                              style: StrokeStyle(lineWidth: 1, dash: who == "You" ? [4, 4] : [])))
-        }
-    }
-
-    @ViewBuilder private func step(_ s: (String, String, String), n: Int, arrow: Bool, takes: Bool) -> some View {
-        if arrow {
-            Image(systemName: "arrow.right").font(.system(size: 11, weight: .bold))
-                .foregroundStyle(active == n ? Theme.accentInk : Theme.faint)
-                .arrive(n + 1)
-        }
-        tile(s.0, s.1, s.2, takes: takes, on: active == n).arrive(n + 1)
-    }
-
-    private func tile(_ icon: String, _ title: String, _ detail: String, takes: Bool, on: Bool) -> some View {
-        VStack(spacing: 10) {
-            Image(systemName: icon).font(.system(size: 22, weight: .medium))
-                .foregroundStyle(takes ? Theme.accentInk : Theme.ink)
-                .frame(width: 52, height: 52)
-                .background(takes ? Theme.accentSoft : Theme.hover, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            VStack(spacing: 2) {
-                Text(title).font(Theme.sans(13.5, .semibold))
-                Text(detail).font(Theme.sans(11)).foregroundStyle(Theme.faint)
-            }
-        }
-        .frame(width: 118, height: 132)
-        .card(padding: 0)
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
-            .strokeBorder(Theme.accent.opacity(on ? 0.8 : 0), lineWidth: 1.5))
-        .scaleEffect(on ? 1.04 : 1)
-        .shadow(color: Theme.accent.opacity(on ? 0.25 : 0), radius: 12, y: 4)
     }
 }
 
@@ -983,8 +917,9 @@ private struct OwnLook: View {
     var body: some View {
         VStack(spacing: 14) {
             PageHead(title: "Show Takes a look you like.",
-                     text: "Takes turns it into a style that every video can use. Your script keeps going.")
+                     text: "Takes turns your example into a style you can use on any video.")
                 .padding(.top, 26)
+            if !Onboarding.canWrite { SetupLine().frame(maxHeight: 142) }
             stage
             HStack(spacing: 9) {
                 Image(systemName: "link").font(.system(size: 12)).foregroundStyle(Theme.faint)
@@ -1031,7 +966,7 @@ private struct OwnLook: View {
                 }
             }
         }
-        .frame(maxWidth: .infinity).frame(height: 230)
+        .frame(maxWidth: .infinity).frame(height: Onboarding.canWrite ? 230 : 132)
         .background(Theme.surface.opacity(over ? 1 : 0.6), in: shape)
         .overlay(shape.strokeBorder(Theme.accent.opacity(over ? 1 : 0.7), style: StrokeStyle(lineWidth: 1.5, dash: [6, 5])))
         .animation(.spring(response: 0.45, dampingFraction: 0.62), value: flow.ownFiles)

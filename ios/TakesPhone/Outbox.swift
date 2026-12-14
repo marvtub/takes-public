@@ -5,6 +5,7 @@ import UIKit
 // Offline (2026-10-03). Every change the user makes on the phone goes out through here. With the
 // Mac reachable it goes at once; without it, it waits in a list on the phone (Application
 // Support, so iOS never clears it) and goes out in order as soon as the Mac answers again.
+// Each change belongs to the pairing and address that made it; another Mac never adopts it.
 // Screens show waiting changes as if they were done (Model.patch). A take waits as a file next
 // to the list and uploads in the background once the Mac is back; it is deleted only after the
 // Mac has it.
@@ -20,6 +21,8 @@ final class Outbox: ObservableObject {
         enum Kind: String, Codable { case newSession, script, post, postDraft, scriptDraft, comment, reply, resolve, keeper, cover, decide, say, take, archive, side }
         var id = UUID()
         var kind: Kind
+        /// A local pairing UUID and its server address. Never a credential.
+        var owner: String?
         /// The session id, or the suggestion id for a decision.
         var session: String
         var path: String
@@ -71,6 +74,8 @@ final class Outbox: ObservableObject {
     enum Sent { case now(Data), queued(Op) }
 
     @Published private(set) var ops: [Op] = []
+    /// Queues stay durable across binding changes, but only the current pairing is exposed or delivered.
+    private var stored: [Op] = []
     /// Goes up when changes reached the Mac: screens reload.
     @Published private(set) var delivered = 0
     weak var model: Model?
@@ -79,6 +84,9 @@ final class Outbox: ObservableObject {
     private var ready = false
     /// Takes the background session is sending right now.
     private var uploading: Set<UUID> = []
+    private var owner: String?
+    private var generation = 0
+    private var requestTask: Task<Data, Error>?
 
     typealias Persist = ([Op], URL) throws -> Void
     static let dir = URL.applicationSupportDirectory.appending(path: "outbox")
@@ -98,16 +106,41 @@ final class Outbox: ObservableObject {
         self.persist = persist ?? { ops, file in
             try OutboxStore.write(ops, to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         }
-        if let d = try? Data(contentsOf: list), let o = try? JSONDecoder().decode([Op].self, from: d) { ops = o }
+        if let d = try? Data(contentsOf: list), let o = try? JSONDecoder().decode([Op].self, from: d) { stored = o }
     }
 
-    private func save(_ ops: [Op]) throws {
+    /// Switches the visible and deliverable queue before a pairing can use it.
+    func bindingChanged() {
+        let next = model?.outboxOwner
+        guard next != owner else { return }
+        let oldUploads = uploading.union(ops.filter { $0.kind == .take }.map(\.id))
+        generation += 1
+        requestTask?.cancel()
+        model?.uploads.cancelOutbox(oldUploads)
+        uploading = []
+        // Legacy entries have no proof of ownership. Keep their bytes, never re-own them
+        // even when a credential exists: an older app may already have paired another Mac.
+        owner = next
+        ops = stored.filter { $0.owner == next && next != nil }
+    }
+
+    private func current(_ stamp: Int) -> Bool {
+        stamp == generation && owner != nil && owner == model?.outboxOwner
+    }
+
+    private func save(_ active: [Op]) throws {
+        guard let owner, owner == model?.outboxOwner else { throw CancellationError() }
+        let all = stored.filter { $0.owner != owner } + active
         // Readable after the first unlock, so a take can go on uploading while the phone is locked.
-        try persist(ops, list)
+        try persist(all, list)
+        stored = all
+        ops = active
     }
 
     private func change(_ edit: (inout [Op]) -> Void) throws {
-        try OutboxStore.change(&ops, persist: save, edit)
+        var next = ops
+        edit(&next)
+        try save(next)
     }
 
     private func storageFailed(_ message: String = "Takes could not keep this change on the phone.") {
@@ -117,9 +150,12 @@ final class Outbox: ObservableObject {
     /// Sends now when it can. Queues it when the Mac is away, or when older changes still wait
     /// (they go first). Throws only when the Mac answered no while online, as before.
     func send(_ op: Op) async throws -> Sent {
-        guard let model else { throw URLError(.notConnectedToInternet) }
+        bindingChanged()
+        guard let model, let owner else { throw URLError(.notConnectedToInternet) }
         var op = op
+        op.owner = owner
         op.session = model.resolve(op.session)
+        let stamp = generation
         // A take uploads on its own: edits do not wait behind it. A video the Mac has not made
         // yet takes everything in it into the queue.
         let active = OutboxDeliveryState.Active.immediate(op.id)
@@ -137,18 +173,21 @@ final class Outbox: ObservableObject {
             var flushAfter = false
             defer {
                 delivery.finish(active)
-                if flushAfter, model.connected { Task { await flush() } }
+                if model.connected, flushAfter || !current(stamp) { Task { await flush() } }
             }
             do {
                 let data = try await raw(request(op))
+                guard current(stamp) else { throw CancellationError() }
                 do { try change { $0.removeAll { $0.id == op.id } } } catch { storageFailed() }
                 flushAfter = true
                 return .now(data)
             } catch let e as APIError {
+                guard current(stamp) else { throw CancellationError() }
                 do { try change { $0.removeAll { $0.id == op.id } } } catch { storageFailed() }
                 flushAfter = true
                 throw e
             } catch {
+                guard current(stamp) else { throw CancellationError() }
                 model.connected = false
                 return .queued(op)
             }
@@ -166,8 +205,11 @@ final class Outbox: ObservableObject {
     /// A change whose send failed: it waits here (refused: until the user sends it again).
     @discardableResult
     func keep(_ op: Op, refused: String?) -> Bool {
+        bindingChanged()
+        guard let owner else { return false }
         guard !ops.contains(where: { $0.id == op.id }) else { return true }
         var op = op
+        op.owner = owner
         op.session = model?.resolve(op.session) ?? op.session
         op.refused = refused
         do {
@@ -181,6 +223,10 @@ final class Outbox: ObservableObject {
     }
 
     func add(_ op: Op) throws {
+        bindingChanged()
+        guard let owner else { throw URLError(.notConnectedToInternet) }
+        var op = op
+        op.owner = owner
         do {
             try change { $0.append(op) }
         } catch {
@@ -193,6 +239,8 @@ final class Outbox: ObservableObject {
     /// A take, or a file for the session: kept on the phone until the Mac has it.
     @discardableResult
     func take(_ file: URL, name: String, session: String, asTake: Bool, shot: String?) -> Bool {
+        bindingChanged()
+        guard let owner else { return false }
         let keep = UUID().uuidString + "-" + name
         let to = files.appending(path: keep)
         let moved = file.path.hasPrefix(FileManager.default.temporaryDirectory.path)
@@ -208,6 +256,7 @@ final class Outbox: ObservableObject {
             if asTake { q["as"] = "take" }
             if let shot { q["shot"] = shot }
             var op = Op(.take, session: session, path: "/api/upload", query: q, method: "PUT")
+            op.owner = owner
             op.file = keep
             op.name = name
             try change { $0.append(op) }
@@ -245,10 +294,16 @@ final class Outbox: ObservableObject {
 #endif
 
     private func raw(_ request: URLRequest) async throws -> Data {
+        let task: Task<Data, Error>
 #if DEBUG
-        if let rawForTesting { return try await rawForTesting(request) }
+        if let rawForTesting { task = Task { try await rawForTesting(request) } }
+        else { task = Task { try await model!.api.raw(request, session: Self.session) } }
+#else
+        task = Task { try await model!.api.raw(request, session: Self.session) }
 #endif
-        return try await model!.api.raw(request, session: Self.session)
+        requestTask = task
+        defer { requestTask = nil }
+        return try await task.value
     }
 
     func request(_ op: Op) -> URLRequest {
@@ -265,10 +320,15 @@ final class Outbox: ObservableObject {
 
     /// Sends what waits, oldest first. Stops at the first change the Mac can't be reached for.
     func flush() async {
+        bindingChanged()
         let active = OutboxDeliveryState.Active.flush
-        guard let model, ready, !ops.isEmpty, model.phase == .open, model.api.token != nil,
+        guard let model, owner != nil, ready, !ops.isEmpty, model.phase == .open, model.api.token != nil,
               delivery.begin(active) else { return }
-        defer { delivery.finish(active) }
+        let stamp = generation
+        defer {
+            delivery.finish(active)
+            if model.connected, !current(stamp) { Task { await flush() } }
+        }
         var sent = false
         for id in ops.map(\.id) {
             // Read it again: making a video earlier in the loop changes the session of the rest.
@@ -283,6 +343,7 @@ final class Outbox: ObservableObject {
             if op.session.hasPrefix("phone/") && op.kind != .newSession { continue }
             do {
                 let data = try await raw(request(op))
+                guard current(stamp) else { return }
                 if op.kind == .newSession {
                     let s = try API.decoder.decode(Session.self, from: data)
                     do {
@@ -303,6 +364,7 @@ final class Outbox: ObservableObject {
                 }
                 sent = true
             } catch let e as APIError {
+                guard current(stamp) else { return }
                 if e.status == 401 { break }
                 do {
                     try change { Self.mark(&$0, op.id, refused: e.message) }
@@ -311,9 +373,11 @@ final class Outbox: ObservableObject {
                     break
                 }
             } catch is StorageError {
+                guard current(stamp) else { return }
                 storageFailed()
                 break
             } catch {
+                guard current(stamp) else { return }
                 model.connected = false
                 break
             }
@@ -334,6 +398,8 @@ final class Outbox: ObservableObject {
 
     /// The background session finished a take.
     func uploaded(_ id: UUID, status: Int, error: String?) {
+        bindingChanged()
+        guard ownsUpload(id) else { return }
         uploading.remove(id)
         if status == 200 {
             let file = ops.first(where: { $0.id == id })?.file
@@ -359,9 +425,15 @@ final class Outbox: ObservableObject {
 
     /// Takes the background session still sends after a relaunch.
     func inFlight(_ ids: [UUID]) {
-        uploading.formUnion(ids)
+        bindingChanged()
+        uploading.formUnion(ids.filter { ownsUpload($0) })
         ready = true
         Task { await flush() }
+    }
+
+    func ownsUpload(_ id: UUID) -> Bool {
+        guard owner != nil, owner == model?.outboxOwner else { return false }
+        return ops.contains { $0.id == id && $0.kind == .take && $0.owner == owner }
     }
 
     private static func mark(_ ops: inout [Op], _ id: UUID, refused: String) {
@@ -371,7 +443,9 @@ final class Outbox: ObservableObject {
 
     /// Send a refused change again. A text edit goes over the Mac's newer text: The user chose it.
     func retry(_ op: Op) async {
+        bindingChanged()
         guard let model, let i = ops.firstIndex(where: { $0.id == op.id }) else { return }
+        let stamp = generation
         var o = ops[i]
         if [.script, .post, .postDraft, .side].contains(o.kind), o.string("base") != nil,
            let d = try? await model.api.detail(o.session) {
@@ -386,6 +460,7 @@ final class Outbox: ObservableObject {
             }
             o.body = try? JSONSerialization.data(withJSONObject: j)
         }
+        guard current(stamp), let i = ops.firstIndex(where: { $0.id == op.id }) else { return }
         o.refused = nil
         do {
             try change { $0[i] = o }
@@ -397,6 +472,8 @@ final class Outbox: ObservableObject {
     }
 
     func drop(_ op: Op) {
+        bindingChanged()
+        guard ops.contains(where: { $0.id == op.id }) else { return }
         do {
             try change { $0.removeAll { $0.id == op.id } }
         } catch {
@@ -407,15 +484,23 @@ final class Outbox: ObservableObject {
     }
 
     func clear() {
+        bindingChanged()
+        let old = ops
         do {
-            if FileManager.default.fileExists(atPath: dir.path) {
-                try FileManager.default.removeItem(at: dir)
-            }
-            ops = []
+            try save([])
         } catch {
             storageFailed("Takes could not clear the changes kept on the phone.")
+            return
+        }
+        model?.uploads.cancelOutbox(Set(old.map(\.id)))
+        uploading = []
+        for op in old {
+            if let f = op.file, !stored.contains(where: { $0.file == f }) {
+                try? FileManager.default.removeItem(at: files.appending(path: f))
+            }
         }
     }
+
 }
 
 // MARK: - The bar and the list

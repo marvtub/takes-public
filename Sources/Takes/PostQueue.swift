@@ -24,6 +24,9 @@ struct QueuedPost: Identifiable, Equatable {
 final class PostQueue: ObservableObject {
     @Published private(set) var posts: [QueuedPost] = []
     private(set) var root: URL?
+    /// A scan has ended, so `posts` is the plan on disk and not the empty start. Set after the list: one who
+    /// hears `$posts` (it sends before the value is set) still reads false for the first scan's own list.
+    private(set) var scanned = false
 
     /// Ready or scheduled, with no time yet.
     var unplanned: [QueuedPost] {
@@ -33,18 +36,37 @@ final class PostQueue: ObservableObject {
     /// Posts still being written. They show under the ready ones and can be dragged in too.
     var drafts: [QueuedPost] { posts.filter { $0.content.status == .draft } }
 
-    /// Every session with a post, across all projects. Cheap: one stat per session.
+    private var reading: Task<Void, Never>?
+    private var pending: Set<URL> = []
+    private var platforms: [PostPlatform] = []
+
     func scan(_ root: URL) {
+        reading?.cancel(); reading = nil; pending = []
         self.root = root
+        platforms = PostPlatform.shown
         apply(Self.read(root))
     }
 
-    /// The same scan off the main thread, for file changes: it reads every post file.
-    func scanInBackground(_ root: URL) {
+    /// A session save changes only that session's posts. Carry unfinished changes into the
+    /// next read, and never apply an old library's results after a switch or a manual edit.
+    func scanInBackground(_ root: URL, changed paths: [String]? = nil) {
+        let changes = paths.flatMap { Self.changedSessions($0, root: root) }
+        let shown = PostPlatform.shown
+        if self.root != root || platforms != shown { scanned = false }
+        else if changes?.isEmpty == true { return }
+        if scanned, let changes, reading == nil || !pending.isEmpty { pending.formUnion(changes) }
+        else { pending = [] }
+        reading?.cancel()
         self.root = root
-        Task.detached(priority: .utility) {
-            let found = Self.read(root)
-            await MainActor.run { self.apply(found) }
+        platforms = shown
+        let sessions = pending, old = posts
+        reading = Task.detached(priority: .utility) { [weak self] in
+            let found = sessions.isEmpty ? Self.read(root) : Self.refresh(old, sessions: sessions)
+            await MainActor.run { [weak self] in
+                guard !Task.isCancelled, let self else { return }
+                self.reading = nil; self.pending = []
+                self.apply(found)
+            }
         }
     }
 
@@ -52,27 +74,53 @@ final class PostQueue: ObservableObject {
         var found = found
         Self.settle(&found)
         if found != posts { posts = found }
+        scanned = true
     }
 
     nonisolated static func read(_ root: URL) -> [QueuedPost] {
         let fm = FileManager.default
         var found: [QueuedPost] = []
+        let shown = PostPlatform.shown
         for project in (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)) ?? []
         where !project.lastPathComponent.hasPrefix("_") {
             for s in (try? fm.contentsOfDirectory(at: project, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)) ?? [] {
-                var title: String?   // read once per session, not once per post
-                for p in PostPlatform.shown {
-                    guard let c = PostFile.read(s, p) else { continue }
-                    if title == nil { title = Self.title(s) }
-                    found.append(QueuedPost(session: s, platform: p, project: project.lastPathComponent,
-                                            title: title ?? s.lastPathComponent, content: c))
-                }
+                if Task.isCancelled { return [] }
+                append(s, platforms: shown, to: &found)
             }
         }
+        return sorted(found)
+    }
+
+    nonisolated static func refresh(_ posts: [QueuedPost], sessions: Set<URL>) -> [QueuedPost] {
+        var found = posts.filter { !sessions.contains($0.session) }
+        let shown = PostPlatform.shown
+        for s in sessions {
+            if Task.isCancelled { return [] }
+            append(s, platforms: shown, to: &found)
+        }
+        return sorted(found)
+    }
+
+    private nonisolated static func append(_ s: URL, platforms: [PostPlatform], to found: inout [QueuedPost]) {
+        guard FileManager.default.fileExists(atPath: s.appending(path: "posts").path) else { return }
+        var title: String?
+        for p in platforms {
+            guard let c = PostFile.read(s, p) else { continue }
+            if title == nil { title = Self.title(s) }
+            found.append(QueuedPost(session: Store.dir(s), platform: p, project: s.deletingLastPathComponent().lastPathComponent,
+                                    title: title ?? s.lastPathComponent, content: c))
+        }
+    }
+
+    private nonisolated static func sorted(_ found: [QueuedPost]) -> [QueuedPost] {
         // `at` parses a date each time it is read: once per post, not twice per comparison
         // (1.6 s of a 1.8 s scan at 1,000 sessions, 2026-10-11).
         return found.map { ($0, $0.content.at ?? .distantFuture) }
-            .sorted { ($0.1, $0.0.title) < ($1.1, $1.0.title) }
+            .sorted { a, b in
+                if a.1 != b.1 { return a.1 < b.1 }
+                if a.0.title != b.0.title { return a.0.title < b.0.title }
+                return a.0.session.path < b.0.session.path
+            }
             .map(\.0)
     }
 
@@ -108,7 +156,13 @@ final class PostQueue: ObservableObject {
 
     func update(_ session: URL, _ platform: PostPlatform = .linkedin, _ change: (inout PostFile.Content) -> Void) {
         PostFile.update(session, platform, change)
-        if let root { scan(root) }
+        guard let root else { return }
+        if scanned, reading == nil, platforms == PostPlatform.shown,
+           Store.libraryRoot(of: session).path == root.standardizedFileURL.path {
+            apply(Self.refresh(posts, sessions: [Store.dir(session)]))
+        } else {
+            scan(root)
+        }
     }
 
     func update(_ post: QueuedPost, _ change: (inout PostFile.Content) -> Void) {
@@ -117,17 +171,20 @@ final class PostQueue: ObservableObject {
 
     func post(_ id: QueuedPost.ID?) -> QueuedPost? { posts.first { $0.id == id } }
 
-    private nonisolated static let assetFolders = ["edits", "stills", "storyboard", "thumbnails", "uploads", "history", "variants", "broll"]
-
-    /// Changes under the library that can touch a post or a title.
-    nonisolated static func matters(_ paths: [String]) -> Bool {
-        // FSEvents names folders: a post is in <session>/posts/, a title in the session folder.
-        // Asset folders, `_library` and hidden folders cannot change either.
-        paths.contains { p in
-            let q = p.hasSuffix("/") ? String(p.dropLast()) : p
-            if q.hasSuffix("/posts") || q.contains("/posts/") { return true }
-            return !q.contains("/_") && !q.contains("/.") && !assetFolders.contains { q.contains("/" + $0) }
+    /// FileWatch sends directories. A project change may be a session move: rebuild both sides.
+    nonisolated static func changedSessions(_ paths: [String], root: URL) -> Set<URL>? {
+        guard !paths.isEmpty else { return nil }
+        var sessions = Set<URL>()
+        for rel in FileWatch.relativeFolders(paths, root: root) {
+            guard let project = rel.first else { return nil }
+            if project.hasPrefix("_") || project.hasPrefix(".") { continue }
+            guard let session = rel.dropFirst().first else { return nil }
+            if session.hasPrefix(".") { continue }
+            if rel.count == 2 || (rel.count == 3 && rel.last == "posts") {
+                sessions.insert(root.standardizedFileURL.appending(path: "\(project)/\(session)", directoryHint: .isDirectory))
+            }
         }
+        return sessions
     }
 }
 

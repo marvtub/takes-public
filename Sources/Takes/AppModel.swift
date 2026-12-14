@@ -2,7 +2,7 @@ import AppKit
 import AVFoundation
 import SwiftUI
 
-enum Mode: String, CaseIterable, Identifiable {
+enum Mode: String, CaseIterable, Identifiable, Codable, Sendable {
     /// `screen`: the screen alone, with the mic in its file (the screen pill, 2026-10-13).
     case camera = "Camera", cameraScreen = "Camera + Screen", screen = "Screen"
     var id: String { rawValue }
@@ -20,7 +20,7 @@ enum Phase: Equatable {
 @MainActor
 @Observable
 final class AppModel {
-    let library = Library()
+    let library: Library
     let camera = CameraRecorder()
     let screen = ScreenRecorder()
     /// Claude chats, one per session (Chat.swift).
@@ -82,8 +82,6 @@ final class AppModel {
     var screenPillOpen = false
     /// A plugin's clip on the Record stage: its width over its height, so the stage can frame it.
     var stageAspect: CGFloat = 16.0 / 9.0
-    /// The notch's quick tour runs: the main window goes dark, so the eye goes to the notch.
-    var notchTour = false
     var phase: Phase = .idle { didSet { if phase != oldValue { holdCamera() } } }
     var error: String?
     var naming = false
@@ -138,6 +136,18 @@ final class AppModel {
             guard board != oldValue else { return }
             if board != nil { player?.pause() }
             holdCamera()
+            Plugins.emit("board_opened", ["id": Self.boardName(board), "was": Self.boardName(oldValue)])
+        }
+    }
+    /// A board's name in events and in takes:// links: "sessions" for none.
+    static func boardName(_ b: Board?) -> String {
+        switch b {
+        case nil: return "sessions"
+        case .performance?: return "performance"
+        case .comments?: return "comments"
+        case .styles?: return "styles"
+        case .plugins?: return "plugins"
+        case .plugin(let id)?: return id
         }
     }
     /// The Plugins board with one plugin picked (✦ on a shot before Higgsfield is set up).
@@ -182,23 +192,68 @@ final class AppModel {
     var commentMode = false
     /// The review player in the post preview, so C, Space and ←/→ reach it there too.
     @ObservationIgnored weak var postReview: PostReview?
-    var sessionsToggle = 0
     /// Back and forward (Navigation.swift).
     var trail = NavTrail()
     var navSettle: Task<Void, Never>?
     @ObservationIgnored var navRestoring = false
     /// The cleanup sheet for the open session (Publish.swift).
     var cleaningUp = false
+    struct ProjectTrashRequest: Identifiable {
+        let id = UUID()
+        let project: Project
+    }
+    var projectTrash: ProjectTrashRequest?
+
+    func askToTrashProject(_ project: Project) {
+        guard !captureFenced else { return }
+        projectTrash = ProjectTrashRequest(project: project)
+    }
+
+    func cancelProjectTrash(_ request: ProjectTrashRequest) {
+        if projectTrash?.id == request.id { projectTrash = nil }
+    }
+
+    func confirmProjectTrash(_ request: ProjectTrashRequest, move: (URL) throws -> Void = Library.moveToTrash) {
+        guard !captureFenced, projectTrash?.id == request.id else { return }
+        cancelProjectTrash(request)
+        library.trashProject(request.project.url, move: move)
+    }
 
     @ObservationIgnored private var recordTask: Task<Void, Never>?
+    @ObservationIgnored var recordStageSize: CGSize?
+    private(set) var stageCountdown: StageCountdownStyle?
+    private(set) var captureEpoch: UInt64 = 0
+    @ObservationIgnored private(set) var captureBoundary = Date()
+    @ObservationIgnored private var captureToken: UUID?
+    var captureFenced: Bool { captureEpoch % 2 != 0 || phase != .idle }
+
+    /// The native capture operations. Tests can run the same lifecycle without devices or permissions.
+    struct CaptureDevices {
+        var resumeCamera: @MainActor () async -> Bool
+        var startCamera: @MainActor (URL) async throws -> Date
+        var startScreen: @MainActor (URL, String?) async throws -> Date
+        var cancelStart: @MainActor () -> Void
+        var stopCamera: @MainActor () async -> Bool
+        var stopScreen: @MainActor () async -> Bool
+    }
+    @ObservationIgnored private lazy var captureDevices = CaptureDevices(
+        resumeCamera: { [camera] in await camera.resume() },
+        startCamera: { [camera] in try await camera.startRecording(to: $0) },
+        startScreen: { [screen] in try await screen.startRecording(to: $0, micID: $1) },
+        cancelStart: { [camera, screen] in camera.cancelStart(); screen.cancelStart() },
+        stopCamera: { [camera] in await camera.stopRecording() },
+        stopScreen: { [screen] in await screen.stopRecording() })
+
     @ObservationIgnored private var pending: Pending?
     @ObservationIgnored private var monitors: [Any] = []
     @ObservationIgnored private var pollTimer: Timer?
+    @ObservationIgnored private var changesDuringCapture: Set<String> = []
     @ObservationIgnored private let scout = CommentScout()
     @ObservationIgnored private let watch = FileWatch()
 
     private struct Pending {
         let doc: SessionDoc
+        let folder: URL
         let number: Int
         let cam: URL?
         let camStart: Date?
@@ -231,10 +286,80 @@ final class AppModel {
     /// The session on screen, so a switch can save what it showed.
     @ObservationIgnored private var shown: URL?
 
+    @ObservationIgnored var focusHomeScript: URL?
+    private(set) var resumedEdit: URL?
+    var preparingTake = false { didSet { if preparingTake != oldValue { holdCamera() } } }
+    var atHome: Bool { library.selectedSessions.isEmpty && !preparingTake && !captureFenced && preview == nil }
+
+    func chooseMode(_ mode: SessionMode) {
+        if library.selectedSessions.isEmpty && board == nil {
+            if mode == .record { preparingTake = true }
+            else { startFromHome(mode) }
+        } else { SessionMode.set(mode) }
+    }
+
+    func showHome() {
+        guard !captureFenced else { return }
+        rememberView()
+        shown = nil
+        focusHomeScript = nil
+        preparingTake = false
+        scrolling = false
+        shot = nil
+        player?.pause()
+        player = nil
+        pendingSeek = nil
+        library.selectedSessions = []
+        preview = nil
+        board = nil
+        chats.onRecord = false
+        SessionMode.set(.record)
+        holdCamera()
+    }
+
+    /// Only an explicit action (or the first words) starts a new document.
+    @discardableResult
+    func startFromHome(_ mode: SessionMode = .record, text: String? = nil, ask: Bool = false) -> SessionDoc? {
+        guard !captureFenced, library.selectedSessions.isEmpty else { return nil }
+        if let text, text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return nil }
+        if library.selectedProject?.lastPathComponent == Demo.project { library.createProject("Inbox") }
+        guard let doc = library.createSession() else { return nil }
+        SessionMode.set(mode)
+        chats.open = ask
+        chats.onRecord = ask
+        if let text {
+            doc.script = text
+            focusHomeScript = doc.url
+        }
+        if ask { chats.chat(doc.url).draft = "Help me write a script about " }
+        return doc
+    }
+
+    func continueEditing(_ draft: SessionView.Draft) {
+        guard !captureFenced, library.selectedSessions.isEmpty,
+              library.grouped.values.contains(where: { $0.contains { $0.url == draft.session.url && !$0.done } }),
+              FileManager.default.fileExists(atPath: draft.session.url.path) else { return }
+        library.select(draft.session.url)
+        resumedEdit = draft.edit
+        chats.onRecord = false
+        SessionMode.set(.record)
+        if let url = draft.video, FileManager.default.fileExists(atPath: url.path) {
+            pendingSeek = draft.time ?? 0
+            preview = url
+        } else {
+            pendingSeek = nil
+            preview = nil
+        }
+    }
+
     /// Each session opens on the tab and the file it showed last (2026-10-02).
     private func showView(of doc: SessionDoc) {
         rememberView()
         shown = doc.url
+        resumedEdit = nil
+        preparingTake = false
+        focusHomeScript = nil
+        pendingSeek = nil
         let v = SessionView.read(doc.url)
         guard !isRecording else { preview = nil; return }
         if let f = opening, Self.inside(f, doc.url) { present(f); return }
@@ -252,7 +377,7 @@ final class AppModel {
     func rememberView() {
         guard let s = shown, !isRecording else { return }
         let tab = SessionMode(rawValue: UserDefaults.standard.string(forKey: "rightTab") ?? "") ?? .record
-        let t = preview.flatMap { Asset.kind(of: $0) == .video ? player?.currentTime().seconds : nil }
+        let t = preview.flatMap { Asset.kind(of: $0) == .video ? pendingSeek ?? player?.currentTime().seconds : nil }
         SessionView.write(s, mode: tab, file: preview, time: t.flatMap { $0.isFinite ? $0 : nil })
     }
 
@@ -269,11 +394,20 @@ final class AppModel {
         || Bundle.main.bundlePath.hasSuffix(".xctest")
         || ProcessInfo.processInfo.arguments.contains { $0.hasSuffix(".xctest") || $0.contains("PackageTests") }
 
-    init() {
+    init(library: Library? = nil, captureDevices: CaptureDevices? = nil, recordingDefaults: UserDefaults? = nil) {
+        let library = library ?? Library()
+        self.library = library
+        if let captureDevices { self.captureDevices = captureDevices }
+        if let recordingDefaults {
+            _modeStore = AppStorage(wrappedValue: .camera, "mode", store: recordingDefaults)
+            _countdownStore = AppStorage(wrappedValue: true, "countdown", store: recordingDefaults)
+            _autoScrollStore = AppStorage(wrappedValue: true, "autoScroll", store: recordingDefaults)
+        }
         LaunchProbe.step("library")
         // The screen is recorded only from the pill (2026-10-14), and the pill starts closed.
-        if UserDefaults.standard.string(forKey: "mode") != Mode.camera.rawValue, UserDefaults.standard.string(forKey: "mode") != nil {
-            UserDefaults.standard.set(Mode.camera.rawValue, forKey: "mode")
+        let captureDefaults = recordingDefaults ?? .standard
+        if let mode = captureDefaults.string(forKey: "mode"), mode != Mode.camera.rawValue {
+            captureDefaults.set(Mode.camera.rawValue, forKey: "mode")
         }
         // The Styles tab of a session became the Styles board (2026-10-02).
         if UserDefaults.standard.string(forKey: "rightTab") == "library" {
@@ -292,6 +426,8 @@ final class AppModel {
             _ = self.chats.chat(doc.url)
             self.wire(doc)
             self.showView(of: doc)
+            Plugins.emit("session_opened", ["path": doc.url.path, "title": doc.meta.title,
+                                            "project": doc.url.deletingLastPathComponent().lastPathComponent])
         }
         // A new session opens with the chat in the half screen beside the recorder: on his first
         // launch Jeremy did not find the chat (2026-10-06).
@@ -302,7 +438,10 @@ final class AppModel {
         }
         if let doc = library.current { _ = chats.chat(doc.url); wire(doc); shown = doc.url }
         screen.refreshDisplays()
-        Task { await camera.boot() }
+        if !Self.testing {
+            holdCamera()
+            Task { await camera.boot() }
+        }
         if !Self.testing {
             Store.markRecording(library.root, false)  // a marker a crash left behind
             phone = PhoneServer(app: self)
@@ -312,13 +451,14 @@ final class AppModel {
         }
 
         if let m = NSEvent.addLocalMonitorForEvents(matching: .keyDown, handler: { [weak self] e in
-            self?.handleKey(e) ?? e
+            guard let self else { return e }
+            return self.handleKey(e)
         }) { monitors.append(m) }
         monitors.append(NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
-                guard let self, !self.isRecording else { return }
+                guard let self, !self.captureFenced else { return }
                 self.library.reload()
                 self.screen.refreshDisplays()
             }
@@ -336,7 +476,11 @@ final class AppModel {
         // Changes Claude makes through the MCP server show up without a click: FSEvents tells us,
         // so an idle app does no disk work at all.
         watch.watch(library.root)
-        library.onRoot = { [weak self] url in self?.watch.watch(url); Self.seedStyles(url); self?.jobs.scan(root: url) }
+        library.onRoot = { [weak self] url in
+            self?.watch.watch(url); Self.seedStyles(url); self?.jobs.scan(root: url)
+            self?.posts.scanInBackground(url)
+            if Features.socialBoards { self?.performance.scan(url) }
+        }
         // Jobs: a job's end tells its session's chat (open this run, or with a saved conversation).
         jobs.chatFor = { [chats] s in
             chats.existing(s) ?? (FileManager.default.fileExists(atPath: ClaudeChat.file(s).path) ? chats.chat(s) : nil)
@@ -358,24 +502,23 @@ final class AppModel {
             forName: .takesFilesChanged, object: nil, queue: .main
         ) { [weak self] note in
             MainActor.assumeIsolated {
-                // FileWatch sends at most one change a second, however many files a render writes.
-                // Only folders that can change the sidebar or the open script count: a render into
-                // edits/ used to rescan the whole library every second (2026-10-03).
-                guard let self, !self.isRecording else { return }
-                let paths = note.object as? [String] ?? []
-                guard Library.matters(paths, root: self.library.root) else { return }
-                self.library.reload()
+                guard let self, let paths = note.object as? [String] else { return }
+                if self.captureFenced { self.changesDuringCapture.formUnion(paths); return }
+                self.refreshLibrary(paths)
             }
         })
-        // Safety net for a script edit that arrived while you typed (reload waits 5 s after typing).
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                self?.posts.settle()
-                guard let self, !self.isRecording, NSApp.isActive else { return }
-                self.library.reload()
+        // Scheduled posts still settle in the background. The library needs only a missed-event
+        // check every five minutes in front, not a scan of every project every 15 seconds.
+        if !Self.testing {
+            pollTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] timer in
+                MainActor.assumeIsolated {
+                    guard let self else { timer.invalidate(); return }
+                    self.posts.settle()
+                    if !self.captureFenced && NSApp.isActive { self.library.checkForMissedChanges() }
+                }
             }
+            pollTimer?.tolerance = 5
         }
-        pollTimer?.tolerance = 5
         // Tests must never touch the real chats: resume() deletes resume.json and the scout
         // archives the live Comments chat and starts a new one (audit #37, 2026-10-11).
         if !Self.testing {
@@ -508,7 +651,7 @@ final class AppModel {
 
     /// A project, a session, or a file in one: show it.
     func go(_ url: URL) {
-        guard !isRecording else { return }
+        guard !captureFenced else { return }
         var target = url
         var file: URL?
         var isDir: ObjCBool = false
@@ -571,7 +714,7 @@ final class AppModel {
     func holdCamera() {
         let seen = (NSApp?.windows ?? []).contains { $0.isVisible && $0.canBecomeMain && $0.occlusionState.contains(.visible) }
             || ScreenPill.shared.bubbleShown
-        camera.hold(Self.holdsCamera(idle: phase == .idle, preview: preview != nil || postView || stageCovered || board != nil, seen: seen))
+        camera.hold(Self.holdsCamera(idle: phase == .idle, preview: (library.current == nil && !preparingTake) || preview != nil || postView || stageCovered || board != nil, seen: seen))
     }
 
     nonisolated static func holdsCamera(idle: Bool, preview: Bool, seen: Bool) -> Bool {
@@ -601,9 +744,9 @@ final class AppModel {
     private static var editingText: Bool { NSApp?.keyWindow?.firstResponder is NSText }
 
     func rename(_ doc: SessionDoc, to title: String, named: Bool = true) {
-        guard phase == .idle else { return }
-        doc.rename(to: title, named: named)
-        library.currentDidRename()
+        guard !captureFenced else { return }
+        library.renameSession(doc, to: title, named: named)
+        if library.current === doc { shown = doc.url }
     }
 
     /// Registers the way back from a rename on the window's undo stack. Undoing it registers
@@ -611,7 +754,7 @@ final class AppModel {
     func undoableRename(_ doc: SessionDoc, back old: String) {
         guard let undo = NSApp.keyWindow?.undoManager else { return }
         undo.registerUndo(withTarget: doc) { [weak self] d in
-            guard let self, self.phase == .idle else { return }
+            guard let self, !self.captureFenced else { return }
             let now = d.meta.title
             self.rename(d, to: old)
             self.undoableRename(d, back: now)
@@ -624,19 +767,69 @@ final class AppModel {
     func toggleRecord() {
         switch phase {
         case .idle:
-            // The first press opens the notch and its tour instead; the next one records.
-            if NotchPanel.shared.firstRecord(self) { return }
-            recordTask = Task { await start() }
+            _ = admitRecord()
         case .warming, .countdown: recordTask?.cancel(); phase = .idle; endShot()
-        case .recording: Task { await stop() }
-        case .starting: camera.cancelStart(); screen.cancelStart()
+        case .recording:
+            guard let token = captureToken, let pending else { return }
+            phase = .finishing
+            recordTask = Task {
+                await stop(pending)
+                captureWorkFinished(token)
+            }
+        case .starting:
+            recordTask?.cancel()
+            captureDevices.cancelStart()
         case .finishing: break
+        }
+    }
+
+    /// This is also the idle-only entry point for an explicit mod action.
+    @discardableResult
+    func admitRecord(style: @MainActor () -> StageCountdownStyle? = Plugins.stageCountdown) -> Bool {
+        guard !captureFenced else { return false }
+        let token = UUID()
+        captureToken = token
+        captureBoundary = Date()
+        captureEpoch &+= 1
+        library.pinCapture()
+        stageCountdown = style()
+        projectTrash = nil
+        // The first press also opens the notch.
+        NotchPanel.shared.firstRecord(self)
+        recordTask = Task {
+            await start()
+            captureWorkFinished(token)
+        }
+        return true
+    }
+
+    private func refreshLibrary(_ paths: [String]) {
+        library.reload(changed: paths)
+        if posts.root != nil { posts.scanInBackground(library.root, changed: paths) }
+        if Features.socialBoards, PerfBoard.matters(paths, root: library.root) {
+            performance.scan(library.root, grouped: library.grouped)
+        }
+    }
+
+    private func captureWorkFinished(_ token: UUID) {
+        guard captureToken == token else { return }
+        recordTask = nil
+        guard phase == .idle else { return }
+        captureToken = nil
+        library.unpinCapture()
+        stageCountdown = nil
+        captureBoundary = Date()
+        captureEpoch &+= 1
+        if !changesDuringCapture.isEmpty {
+            let paths = Array(changesDuringCapture)
+            changesDuringCapture.removeAll()
+            refreshLibrary(paths)
         }
     }
 
     private func start() async {
         error = nil
-        guard let doc = library.current ?? library.createSession() else { return }
+        guard !Task.isCancelled, let doc = library.sessionForCapture() else { phase = .idle; return }
         doc.flushScript()
         doc.snapshotDirty()
         preview = nil
@@ -648,7 +841,7 @@ final class AppModel {
         warmedUp = false
         phase = .warming
         let rec = mode
-        let woke = rec.hasCamera ? await camera.resume() : false
+        let woke = rec.hasCamera ? await captureDevices.resumeCamera() : false
         warmedUp = true
         if Task.isCancelled || phase != .warming { return }
         if woke && countdownOn {
@@ -662,32 +855,45 @@ final class AppModel {
                 if Task.isCancelled || phase != .countdown(i) { return }
             }
         }
+        // A native writer that misses its stop callback may still own its path. Each attempt
+        // gets a fresh folder, and only finished files can move into the session.
+        let folder = doc.url.appending(path: ".capture-\(UUID())", directoryHint: .isDirectory)
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        } catch {
+            self.error = "Could not prepare the recording folder: \(error.localizedDescription)"
+            phase = .idle
+            return
+        }
         phase = .starting
         library.isRecording = true
         Store.markRecording(library.root, true)
-        let n = doc.nextTakeNumber
+        let n = library.reserveTakeNumber(for: doc)
         let nn = String(format: "%02d", n)
-        let camURL = rec.hasCamera ? doc.url.appending(path: "take-\(nn)-camera.mov") : nil
-        let screenURL = rec.hasScreen ? doc.url.appending(path: "take-\(nn)-screen.mov") : nil
+        let camURL = rec.hasCamera ? folder.appending(path: "take-\(nn)-camera.mov") : nil
+        let screenURL = rec.hasScreen ? folder.appending(path: "take-\(nn)-screen.mov") : nil
         let micID = camera.audioID
         do {
             async let camStart = startCamera(camURL)
             var screenStart: Date?
-            if let screenURL { screenStart = try await screen.startRecording(to: screenURL, micID: micID) }
+            if let screenURL { screenStart = try await captureDevices.startScreen(screenURL, micID) }
             let cs = try await camStart
+            try Task.checkCancellation()
             guard let started = cs ?? screenStart else { throw RecorderError("Nothing to record.") }
-            pending = Pending(doc: doc, number: n, cam: camURL, camStart: cs, screen: screenURL, screenStart: screenStart,
+            pending = Pending(doc: doc, folder: folder, number: n, cam: camURL, camStart: cs, screen: screenURL, screenStart: screenStart,
                               script: doc.activeDraft == "main" ? nil : doc.draftName(doc.activeDraft),
                               hook: shot == nil ? HookStore.current(doc.activeText, HookStore.read(doc.url).hooks)?.text : nil,
                               shot: shot?.id)
             phase = .recording(Date())
             for h in Plugins.recordHooks { h.take(TakeMoment(session: doc.url, number: n, started: started)) }
+            Plugins.emit("take_started", ["session": doc.url.path, "number": n])
             if autoScroll && Plugins.recordStage(doc.url) == nil { scrolling = true }
         } catch {
             self.error = error is CancellationError ? nil : error.localizedDescription
-            await camera.stopRecording()
-            await screen.stopRecording()
-            for u in [camURL, screenURL, screenURL.map(CursorLog.file)].compactMap({ $0 }) { try? FileManager.default.removeItem(at: u) }
+            async let a = captureDevices.stopCamera()
+            async let b = captureDevices.stopScreen()
+            _ = await (a, b)
+            try? FileManager.default.removeItem(at: folder)
             library.isRecording = false
             Store.markRecording(library.root, false)
             phase = .idle
@@ -697,19 +903,19 @@ final class AppModel {
 
     /// Start over (the screen pill): the take so far goes away, files and all, and the count runs again.
     func restartTake() {
-        guard case .recording = phase, let p = pending else { return }
+        guard case .recording = phase, let p = pending, let token = captureToken else { return }
+        phase = .finishing
         recordTask = Task {
-            phase = .finishing
+            defer { captureWorkFinished(token) }
             scrolling = false
-            async let a: Void = camera.stopRecording()
-            async let b: Void = screen.stopRecording()
+            async let a = captureDevices.stopCamera()
+            async let b = captureDevices.stopScreen()
             _ = await (a, b)
-            for u in [p.cam, p.screen, p.screen.map(CursorLog.file)].compactMap({ $0 }) { try? FileManager.default.removeItem(at: u) }
+            try? FileManager.default.removeItem(at: p.folder)
             pending = nil
             library.isRecording = false
             Store.markRecording(library.root, false)
             for h in Plugins.recordHooks { h.take(TakeMoment(session: p.doc.url, number: p.number, started: nil)) }
-            phase = .warming
             await start()
         }
     }
@@ -717,7 +923,8 @@ final class AppModel {
     /// The camera file of a take, or none for a screen-only take.
     private func startCamera(_ url: URL?) async throws -> Date? {
         guard let url else { return nil }
-        return try await camera.startRecording(to: url)
+        try Task.checkCancellation()
+        return try await captureDevices.startCamera(url)
     }
 
     /// The camera runs while the phase is .warming: the stage says "Get ready".
@@ -733,39 +940,81 @@ final class AppModel {
         SessionMode.set(.storyboard)
     }
 
-    private func stop() async {
-        guard case .recording = phase, let p = pending else { return }
-        phase = .finishing
+    private func stop(_ p: Pending) async {
+        defer {
+            // Keep finished files here if the final move failed (for example, a name collision).
+            if (try? FileManager.default.contentsOfDirectory(atPath: p.folder.path))?.isEmpty == true {
+                try? FileManager.default.removeItem(at: p.folder)
+            }
+        }
         scrolling = false
-        async let a: Void = camera.stopRecording()
-        async let b: Void = screen.stopRecording()
-        _ = await (a, b)
+        async let cameraDone = captureDevices.stopCamera()
+        async let screenDone = captureDevices.stopScreen()
+        let (cameraFinished, screenFinished) = await (cameraDone, screenDone)
         Store.markRecording(library.root, false)
         for h in Plugins.recordHooks { h.take(TakeMoment(session: p.doc.url, number: p.number, started: nil)) }
 
+        let camFile = fileCapture(p.cam, kind: .camera, in: p.doc.url, finished: cameraFinished)
+        let screenFile = fileCapture(p.screen, kind: .screen, in: p.doc.url, finished: screenFinished)
         // The two files are separate reads: load both lengths at once.
-        let camFile = p.camStart == nil ? nil : p.cam, screenFile = p.screenStart == nil ? nil : p.screen
         async let camLength = Self.duration(camFile)
         async let screenLength = Self.duration(screenFile)
         let (camSecs, screenSecs) = await (camLength, screenLength)
         var takes: [Take] = []
-        if let c = p.cam, let cs = p.camStart {
+        if let c = camFile, let cs = p.camStart {
             takes.append(Take(number: p.number, kind: .camera, file: c.lastPathComponent,
                               startedAt: cs, duration: camSecs, script: p.script, hook: p.hook, shot: p.shot))
         }
-        if let s = p.screen, let ss = p.screenStart {
+        if let s = screenFile, let ss = p.screenStart {
             takes.append(Take(number: p.number, kind: .screen, file: s.lastPathComponent,
                               startedAt: ss, duration: screenSecs, script: p.script, hook: p.hook, shot: p.shot))
         }
-        p.doc.addTakes(takes)
-        if p.shot != nil { p.doc.fileShotTake(p.number) }
+        if !takes.isEmpty {
+            p.doc.addTakes(takes, prepare: !Self.testing)
+            if p.shot != nil { p.doc.fileShotTake(p.number) }
+            Plugins.emit("take_added", Self.takeAdded(p.doc, p.number, source: "mac"))
+        }
         pending = nil
         library.isRecording = false
         phase = .idle
-        library.loadSessions()
-        autoName(p.doc)
+        changesDuringCapture.insert(p.doc.url.path)
+        if !takes.isEmpty { autoName(p.doc) }
         endShot()
-        FirstTake.shared.afterTake(p.doc, number: p.number, library: library)
+        if !takes.isEmpty, !Self.testing { FirstTake.shared.afterTake(p.doc, number: p.number, library: library) }
+    }
+
+    private func fileCapture(_ source: URL?, kind: TakeKind, in session: URL, finished: Bool) -> URL? {
+        guard let source else { return nil }
+        let device = kind == .camera ? "camera" : "screen"
+        guard finished else {
+            try? FileManager.default.removeItem(at: source)
+            if kind == .screen { try? FileManager.default.removeItem(at: CursorLog.file(for: source)) }
+            let message = "The \(device) recording did not finish. Record again."
+            error = error.map { "\($0) \(message)" } ?? message
+            return nil
+        }
+        let target = session.appending(path: source.lastPathComponent)
+        do {
+            try FileManager.default.moveItem(at: source, to: target)
+        } catch {
+            self.error = "Could not save the \(device) recording: \(error.localizedDescription)"
+            return nil
+        }
+        if kind == .screen {
+            let log = CursorLog.file(for: source)
+            if FileManager.default.fileExists(atPath: log.path) {
+                do { try FileManager.default.moveItem(at: log, to: CursorLog.file(for: target)) }
+                catch { self.error = "Could not save the cursor log: \(error.localizedDescription)" }
+            }
+        }
+        return target
+    }
+
+    /// The fields of the take_added event: the take's files as they are named now, and its longest length.
+    static func takeAdded(_ doc: SessionDoc, _ number: Int, source: String) -> [String: Any] {
+        let takes = doc.meta.takes.filter { $0.number == number }
+        return ["session": doc.url.path, "number": number, "files": takes.map(\.file),
+                "duration": takes.compactMap(\.duration).max() as Any? ?? NSNull(), "source": source]
     }
 
     private static func duration(_ url: URL?) async -> Double? {
@@ -785,10 +1034,13 @@ final class AppModel {
     }
 
     /// Opens a file in the stage, at a time for a video.
-    func jump(to url: URL, at time: Double?) {
+    func jump(to url: URL, at time: Double?, stillAllowed: @escaping @MainActor () -> Bool = { true }) {
         guard FileManager.default.fileExists(atPath: url.path) else { show(toast: "\(url.lastPathComponent) is gone"); return }
         pendingSeek = Asset.kind(of: url) == .video ? time : nil
-        if preview == url { preview = nil; DispatchQueue.main.async { self.preview = url } } else { preview = url }
+        if preview == url {
+            preview = nil
+            DispatchQueue.main.async { if stillAllowed() { self.preview = url } }
+        } else { preview = url }
     }
 
     var canSaveFrame: Bool {
@@ -840,11 +1092,22 @@ final class AppModel {
     /// Space = play/pause script, ↑/↓ = speed (while recording), Esc cancels the countdown,
     /// S = save the current frame of the video in the player, C = comment on an area of it,
     /// ←/→ = one frame (⇧ one second).
-    private func handleKey(_ e: NSEvent) -> NSEvent? {
+    func handleKey(_ e: NSEvent, in window: NSWindow? = nil) -> NSEvent? {
+        // The welcome owns the keys, not the player or recorder underneath it.
+        if Onboarding.shared.shown && !captureFenced { return e }
         var c = KeyContext()
         if case .countdown = phase { c.countdown = true }
+        switch KeyRouter.captureShortcut(character: e.characters(byApplyingModifiers: []), key: e.keyCode,
+                                         modifiers: e.modifierFlags, countdown: c.countdown) {
+        case .record?: toggleRecord(); return nil
+        case .screenPill?: ScreenPill.shared.toggle(self); return nil
+        case nil: break
+        }
+        let responder = (window ?? e.window ?? NSApp?.keyWindow)?.firstResponder
+        if ChatFieldFocus.owns(responder) { return e }
+        c.typing = KeyRouter.isTyping(responder)
+        if Plugins.key(e, typing: c.typing) { return nil }
         if case .recording = phase { c.recording = true }
-        c.typing = KeyRouter.isTyping(NSApp.keyWindow?.firstResponder)
         c.hasPreview = preview != nil
         c.videoOnStage = canSaveFrame
         c.canComment = canComment
@@ -929,9 +1192,6 @@ final class AppModel {
     func toggleSidebars() {
         NotificationCenter.default.post(name: .takesToggleSidebar, object: nil)
     }
-
-    /// ⇧⌘B: ContentView hides or shows the session list.
-    func toggleSessions() { sessionsToggle += 1 }
 
     func chooseLibraryFolder() {
         let panel = NSOpenPanel()

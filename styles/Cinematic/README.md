@@ -1,6 +1,6 @@
 # Cinematic style
 
-The look for vertical talking heads that should feel like a film: a dark, moody grade, black letterbox bars, serif subtitles, and quiet chapter cards in muted gold. It should read like the opening of a film, not like a social video.
+The look for vertical talking heads that should feel like a film: black letterbox bars, serif subtitles, and quiet chapter cards in muted gold. It should read like the opening of a film, not like a social video.
 
 The frame is 1080×1920. Ready-made parts are in `src/` (HyperFrames compositions). Each one has its text and timings at the top of its script. Change those, then render. The rendered examples are in `assets/Motion/`.
 
@@ -14,9 +14,8 @@ The frame is 1080×1920. Ready-made parts are in `src/` (HyperFrames composition
 ## Frame
 
 - Two black bars, 300 px each, top and bottom. The picture sits between them (1080×1320). The bars stay on for the whole video.
-- Grade every talking shot with `grade.footage` from `tokens.json`: deeper blacks, less colour, a little warmth.
-- A soft vignette darkens the frame edges only. The face stays clean.
-- Under a chapter card or a figure, the picture dims and softens (`grade.dimmed`). It comes back when the card goes.
+- Keep the original footage colour. Use the `grade` tokens only if the user explicitly asks for a grade.
+- Chapter cards and figures use a translucent black background behind their text. Remove it when the card leaves.
 - Frame the face in the top half of the picture. The subtitles live in the bottom bar, so they never cover the face.
 
 ## Colour

@@ -253,3 +253,73 @@ struct SkillsNet {
         #expect(Setup.run(bin + "/raea", ["--help"]).1.contains("raea render"))
     }
 }
+
+/// The cards on top of the Plugins board (2026-11-14).
+struct PluginsCarouselTests {
+    @Test func cardsSitOnALoopAroundTheFrontOne() {
+        #expect((0..<7).map { PluginsCarousel.offset($0, front: 0, count: 7) } == [0, 1, 2, 3, -3, -2, -1])
+        #expect((0..<7).map { PluginsCarousel.offset($0, front: 5, count: 7) } == [2, 3, -3, -2, -1, 0, 1])
+        #expect(PluginsCarousel.offset(0, front: 0, count: 0) == 0)
+    }
+
+    @Test func everyCardHasAKind() {
+        #expect(PluginsCarousel.kind("higgsfield", hasBoard: false) == "AI video")
+        #expect(PluginsCarousel.kind("feedback", hasBoard: true) == "Board")
+        #expect(PluginsCarousel.kind("whatever", hasBoard: false) == "Add-on")
+    }
+
+    /// To look at: `TAKES_SNAPSHOT=/dir ./test.sh --filter PluginsCarouselTests`.
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["TAKES_SNAPSHOT"] != nil)) @MainActor func board() async throws {
+        _ = NSApplication.shared
+        let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        for f in (try? FileManager.default.contentsOfDirectory(at: repo.appending(path: "assets/fonts"), includingPropertiesForKeys: nil)) ?? []
+        where f.pathExtension == "ttf" { CTFontManagerRegisterFontsForURL(f as CFURL, .process, nil) }
+        let dir = URL(fileURLWithPath: ProcessInfo.processInfo.environment["TAKES_SNAPSHOT"]!)
+        let size = CGSize(width: 1180, height: 760)
+        for dark in [false, true] {
+            let host = NSHostingView(rootView: AnyView(PluginsBoard().environment(AppModel()).frame(width: size.width, height: size.height).background(Theme.canvas)))
+            host.frame = NSRect(origin: .zero, size: size)
+            let window = NSWindow(contentRect: NSRect(x: -6000, y: -6000, width: size.width, height: size.height),
+                                  styleMask: [.borderless], backing: .buffered, defer: false)
+            window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            window.contentView = host
+            window.orderFrontRegardless()
+            try await Task.sleep(for: .milliseconds(1500))
+            host.layoutSubtreeIfNeeded()
+            let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds)!
+            host.cacheDisplay(in: host.bounds, to: rep)
+            window.orderOut(nil)
+            try rep.representation(using: .png, properties: [:])?.write(to: dir.appending(path: dark ? "plugins-carousel-dark.png" : "plugins-carousel.png"))
+        }
+    }
+
+    /// The front card's motion layers, one shot per kind (drawn with the layer tree, so the Core
+    /// Animation layers show): `TAKES_SNAPSHOT=/dir ./test.sh --filter PluginsCarouselTests`.
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["TAKES_SNAPSHOT"] != nil)) @MainActor func motion() async throws {
+        _ = NSApplication.shared
+        let dir = URL(fileURLWithPath: ProcessInfo.processInfo.environment["TAKES_SNAPSHOT"]!)
+        let before = UserDefaults.standard.string(forKey: Plugins.pickedKey)
+        defer { UserDefaults.standard.set(before, forKey: Plugins.pickedKey) }
+        let size = CGSize(width: 1180, height: 300)
+        for (id, dark) in [("voices", false), ("sfx", false), ("sfx", true), ("replicate", false), ("skills", true), ("cutout", false), ("feedback", false)] {
+            UserDefaults.standard.set(id, forKey: Plugins.pickedKey)
+            let host = NSHostingView(rootView: AnyView(PluginsBoard().environment(AppModel()).frame(width: size.width, height: 760, alignment: .top).background(Theme.canvas)))
+            host.frame = NSRect(x: 0, y: 0, width: size.width, height: 760)
+            let window = NSWindow(contentRect: NSRect(x: -6000, y: -6000, width: size.width, height: 760),
+                                  styleMask: [.borderless], backing: .buffered, defer: false)
+            window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            window.contentView = host
+            window.orderFrontRegardless()
+            try await Task.sleep(for: .milliseconds(900))
+            host.layoutSubtreeIfNeeded()
+            let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size.width) * 2, pixelsHigh: 760 * 2, bitsPerSample: 8,
+                                       samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+            let ctx = NSGraphicsContext(bitmapImageRep: rep)!.cgContext
+            ctx.translateBy(x: 0, y: 760 * 2)
+            ctx.scaleBy(x: 2, y: -2)
+            window.contentView?.layer?.presentation()?.render(in: ctx) ?? window.contentView?.layer?.render(in: ctx)
+            window.orderOut(nil)
+            try rep.representation(using: .png, properties: [:])?.write(to: dir.appending(path: "plugins-motion-\(id)\(dark ? "-dark" : "").png"))
+        }
+    }
+}

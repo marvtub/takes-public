@@ -3,7 +3,7 @@ import SwiftUI
 
 /// Plugins › Sound FX (2026-10-19; public 2026-10-22): sound effects made in code on demand, for the
 /// chat's edits. earshot (github.com/Leonxlnx/earshot, MIT) does the work from its own venv; the takes
-/// server's sfx_sounds, make_sfx and design_sfx call it (mcp/takes_mcp.py, Sound FX). Off here, the
+/// server's make_sfx action=list, make_sfx and make_sfx action=design call it (mcp/takes_mcp.py, Sound FX). Off here, the
 /// server lists none of them. The card installs earshot in two parts: the 215 ready sounds (about
 /// 300 MB, no models) and sound design (torch and two models, about 2 GB more).
 ///
@@ -158,43 +158,42 @@ struct SoundFXPage: View {
 
     // MARK: After the install
 
+    /// The "make a new sound" row: a plain card in the page colours, light and dark (2026-11-14).
     private var makeNew: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
-                Image(systemName: "sparkles").font(.system(size: 14, weight: .semibold)).foregroundStyle(hex(0xC4A8FF))
-                    .help("Make a new sound")
-                field($describe, "Make a new sound: a soft paper swish, like turning a page", hex(0x8FA3C7))
-                    .font(Theme.sans(13)).foregroundStyle(.white)
+                field($describe, "Make a new sound: a soft paper swish, like turning a page", Theme.faint)
+                    .font(Theme.sans(13)).foregroundStyle(Theme.ink)
                     .padding(.horizontal, 12).frame(height: 36)
-                    .background(RoundedRectangle(cornerRadius: 9).fill(Color.white.opacity(0.08)))
-                    .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Color.white.opacity(0.14)))
+                    .background(RoundedRectangle(cornerRadius: 9).fill(Theme.canvas))
+                    .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Theme.border))
                     .onSubmit { if setup.canDesign { design() } }
                 if setup.running != .design {
-                    navyButton(setup.canDesign ? "Design" : setup.failed[.design] != nil ? "Try again" : "Add sound design") {
+                    designButton(setup.canDesign ? "Design" : setup.failed[.design] != nil ? "Try again" : "Add sound design") {
                         if setup.canDesign { design() } else { setup.install(.design) }
                     }
                     .disabled(setup.running != nil || (setup.canDesign && (ask == nil || describe.trimmingCharacters(in: .whitespaces).isEmpty)))
                     .help(setup.canDesign && ask == nil ? "Open a session first: the sound goes into its chat." : "")
                 }
             }
-            designFoot.padding(.leading, 24)
+            designFoot
         }
         .padding(.horizontal, 16).padding(.vertical, 14)
-        .background(RoundedRectangle(cornerRadius: 14).fill(SFXColor.navy))
+        .background(RoundedRectangle(cornerRadius: 14).fill(Theme.paper))
+        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Theme.border))
     }
 
     @ViewBuilder private var designFoot: some View {
         if setup.running == .design {
             VStack(alignment: .leading, spacing: 8) {
                 Segments(count: setup.stepCount, at: setup.stepIndex)
-                Text("Adding sound design · " + setup.stepLine).font(Theme.sans(12)).foregroundStyle(hex(0xA9BCDD))
+                Text("Adding sound design · " + setup.stepLine).font(Theme.sans(12)).foregroundStyle(Theme.muted)
             }
         } else if let e = setup.failed[.design] {
-            Text(e).font(Theme.sans(12)).foregroundStyle(hex(0xFFB4B6)).fixedSize(horizontal: false, vertical: true)
-        } else {
-            Text(setup.canDesign ? "About a minute per sound. You can give it a sound to match, too."
-                                 : "First, Takes gets two AI models that hear sounds. About 2 GB, a few minutes, one time.")
-                .font(Theme.sans(11.5)).foregroundStyle(hex(0xA9BCDD)).fixedSize(horizontal: false, vertical: true)
+            Text(e).font(Theme.sans(12)).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+        } else if !setup.canDesign {
+            Text("First, Takes gets two AI models that hear sounds. About 2 GB, a few minutes, one time.")
+                .font(Theme.sans(11.5)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -213,11 +212,12 @@ struct SoundFXPage: View {
         describe = ""
     }
 
-    private func navyButton(_ title: String, _ action: @escaping () -> Void) -> some View {
+    /// The accent button of the "make a new sound" row.
+    private func designButton(_ title: String, _ action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Text(title).font(Theme.sans(13.5, .semibold)).foregroundStyle(SFXColor.navy)
+            Text(title).font(Theme.sans(13.5, .semibold)).foregroundStyle(.white)
                 .padding(.horizontal, 16).frame(height: 36)
-                .background(RoundedRectangle(cornerRadius: 9).fill(.white))
+                .background(RoundedRectangle(cornerRadius: 9).fill(Theme.accent))
                 .contentShape(RoundedRectangle(cornerRadius: 9))
         }
         .buttonStyle(.plain)

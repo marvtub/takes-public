@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 // The Help menu (2026-10-22): "Takes Help" said help isn't available. Now it opens this window, a
-// short guide to the five tabs, and ⌘/ opens it on the keyboard shortcuts. The tour, welcome and
+// short guide to the five tabs, and ⌘/ opens it on the keyboard shortcuts. The welcome and
 // demo items moved up beside it, with Ask Takes and Send Feedback.
 
 @MainActor @Observable final class HelpCenter {
@@ -45,6 +45,12 @@ import SwiftUI
         ]
     }
 
+    /// The same, then the plugins' commands that have a key (a mod's command(), 2026-11-14).
+    @MainActor static func groups(with app: AppModel) -> [ShortcutGroup] {
+        let mods = Plugins.commands(app).compactMap { c in c.keys.map { Shortcut(name: c.title, keys: $0) } }
+        return groups + (mods.isEmpty ? [] : [ShortcutGroup(title: "Mods", items: mods)])
+    }
+
     /// The five steps of the guide: the header's tabs, in order.
     static let steps: [(mode: SessionMode, text: String)] = [
         (.storyboard, "Sketch the idea as shots on a timeline. Takes draws the sketches."),
@@ -72,15 +78,17 @@ struct HelpView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 6) {
-                Text("Takes Help").font(Theme.display(26))
-                Spacer()
-                TakesSwitch(selection: Binding(get: { center.page }, set: { center.page = $0 }),
-                            options: HelpCenter.Page.allCases.map { ($0, $0.rawValue) })
-                    .fixedSize()
+            // Mod sections (board help, 2026-11-11): the heading here, each page's parts in its own view.
+            BoardSections(board: "help", available: ["help.header"], region: "header", snapshots: { Self.snapshots(center.page) }) { _ in
+                HStack(spacing: 6) {
+                    Text("Takes Help").font(Theme.display(26))
+                    Spacer()
+                    TakesSwitch(selection: Binding(get: { center.page }, set: { center.page = $0 }),
+                                options: HelpCenter.Page.allCases.map { ($0, $0.rawValue) })
+                        .fixedSize()
+                }
+                .padding(.horizontal, 28).padding(.top, 34).padding(.bottom, 18)
             }
-            .padding(.horizontal, 28).padding(.top, 34).padding(.bottom, 18)
-            Rule()
             Group {
                 switch center.page {
                 case .guide: HelpGuide(go: go)
@@ -95,6 +103,23 @@ struct HelpView: View {
         .animation(Theme.motion, value: center.page)
     }
 
+    /// The sections on screen, in Takes's order (2026-11-11): the heading, then the open page's parts.
+    nonisolated static func sectionIDs(page: HelpCenter.Page) -> (header: [String], body: [String]) {
+        (["help.header"], page == .guide ? ["help.intro", "help.steps", "help.ask"] : ["help.shortcuts"])
+    }
+
+    /// Only when a mod draws: the words and shortcuts the pages show.
+    static func snapshots(_ page: HelpCenter.Page) -> [String: [String: Any]] {
+        ["help.header": ["title": "Takes Help", "page": page.rawValue.lowercased(), "pages": HelpCenter.Page.allCases.map { $0.rawValue.lowercased() }],
+         "help.intro": ["title": "Write it, record it, post it.",
+                        "line": "Each video is a session. A session goes through five tabs, left to right. You can skip any of them."],
+         "help.steps": ["steps": HelpCenter.steps.enumerated().map { i, s in
+             ["number": i + 1, "tab": s.mode.rawValue, "title": s.mode.title, "text": s.text, "keys": "⌘\(s.mode.shortcut)"] as [String: Any] }],
+         "help.ask": ["line": "Stuck? Ask Takes in the chat (⇧⌘L). It can do the step for you.", "keys": "⇧⌘L"],
+         "help.shortcuts": ["groups": HelpCenter.groups.map { g in
+             ["title": g.title, "items": g.items.map { ["name": $0.name, "keys": $0.keys] }] as [String: Any] }]]
+    }
+
     /// "Open" on a step: the main window goes to that tab, this one closes.
     private func go(_ m: SessionMode) {
         SessionMode.set(m)
@@ -107,23 +132,34 @@ struct HelpGuide: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
+            BoardSections(board: "help", available: HelpView.sectionIDs(page: .guide).body, region: "guide",
+                          snapshots: { HelpView.snapshots(.guide) }) { section($0) }
+        }
+        .padding(.horizontal, 28).padding(.vertical, 22)
+    }
+
+    @ViewBuilder private func section(_ id: String) -> some View {
+        switch id {
+        case "help.intro":
             VStack(alignment: .leading, spacing: 4) {
                 Text("Write it, record it, post it.").font(Theme.display(21))
                 Text("Each video is a session. A session goes through five tabs, left to right. You can skip any of them.")
                     .font(Theme.sans(13)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
             }
             .arrive(0)
+        case "help.steps":
             VStack(spacing: 2) {
                 ForEach(Array(HelpCenter.steps.enumerated()), id: \.offset) { i, s in
                     HelpStep(number: i + 1, mode: s.mode, text: s.text, go: go)
                 }
             }
             .arrive(1)
+        case "help.ask":
             Text("Stuck? Ask Takes in the chat (⇧⌘L). It can do the step for you.")
                 .font(Theme.sans(12.5)).foregroundStyle(Theme.muted)
                 .arrive(2)
+        default: EmptyView()
         }
-        .padding(.horizontal, 28).padding(.vertical, 22)
     }
 }
 
@@ -159,9 +195,17 @@ private struct HelpStep: View {
 }
 
 struct HelpShortcuts: View {
+    @Environment(AppModel.self) private var app
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
-            ForEach(Array(HelpCenter.groups.enumerated()), id: \.offset) { i, g in
+            BoardSections(board: "help", available: HelpView.sectionIDs(page: .shortcuts).body, region: "shortcuts",
+                          snapshots: { HelpView.snapshots(.shortcuts) }) { _ in groups }
+        }
+        .padding(.horizontal, 28).padding(.vertical, 22)
+    }
+
+    private var groups: some View {
+            ForEach(Array(HelpCenter.groups(with: app).enumerated()), id: \.offset) { i, g in
                 VStack(alignment: .leading, spacing: 8) {
                     Text(g.title.uppercased()).font(Theme.sans(11, .semibold)).kerning(0.6).foregroundStyle(Theme.muted)
                     Grid(alignment: .leading, horizontalSpacing: 28, verticalSpacing: 7) {
@@ -175,8 +219,6 @@ struct HelpShortcuts: View {
                 }
                 .arrive(i)
             }
-        }
-        .padding(.horizontal, 28).padding(.vertical, 22)
     }
 
     private func cell(_ s: HelpCenter.Shortcut) -> some View {
@@ -202,6 +244,7 @@ struct KeyCap: View {
 @MainActor extension AppModel {
     /// ⇧⌘L. On Record the chat takes the script's column, and goes again.
     func toggleChat() {
+        if board == nil && library.selectedSessions.isEmpty { openChat(); return }
         if chats.docked, UserDefaults.standard.string(forKey: "rightTab") == SessionMode.record.rawValue, board == nil {
             if chats.onRecord && chats.open { chats.onRecord = false }
             else { chats.onRecord = true; chats.open = true }
@@ -210,20 +253,10 @@ struct KeyCap: View {
 
     /// Help › Ask Takes: open the chat, never close it.
     func openChat() {
+        if board == nil && library.selectedSessions.isEmpty { startFromHome(ask: true); return }
         if chats.docked, UserDefaults.standard.string(forKey: "rightTab") == SessionMode.record.rawValue, board == nil {
             chats.onRecord = true
         }
         chats.open = true
-    }
-}
-
-@MainActor extension NotchPanel {
-    /// Help › Take the Quick Tour: the notch opens on the tour's first step.
-    func tour(_ app: AppModel) {
-        let d = UserDefaults.standard
-        d.set(0, forKey: NotchView.introKey)
-        d.set(true, forKey: Self.armedKey)
-        d.set(true, forKey: Self.autoKey)
-        if !shown { show(app) }
     }
 }

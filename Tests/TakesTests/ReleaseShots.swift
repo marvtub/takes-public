@@ -87,9 +87,7 @@ let releaseMediaDir = ProcessInfo.processInfo.environment["TAKES_RELEASE_MEDIA"]
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appending(path: "release-shots-\(UUID().uuidString)")
         defer { try? fm.removeItem(at: root) }
-        // The demo people (made up); the public copy has no scripts/public, so release-media.sh names the folder.
-        let demo = ProcessInfo.processInfo.environment["TAKES_DEMO_MEDIA"].map { URL(fileURLWithPath: $0) }
-            ?? Self.repo.appending(path: "scripts/public/demo-media")
+        let mascot = try #require(NSImage(contentsOf: Self.repo.appending(path: "assets/brand/mascot-512.png")))
         // The app's own pictures (the mascot) come from its bundle, which a test run does not have:
         // point the test runner's resources at the repo's brand files for these scenes.
         let resources = root.appending(path: "Resources")
@@ -107,87 +105,40 @@ let releaseMediaDir = ProcessInfo.processInfo.environment["TAKES_RELEASE_MEDIA"]
         app.library.setRoot(root)
         app.library.select(session)
 
-        // Start (v2026.11): the mascot, one line, Record in the middle, the last session at the foot.
-        await still("start", StartPanel(last: "How I film on my phone", lastPath: session.path).environment(app),
-                    size: CGSize(width: 900, height: 620))
+        // The public welcome, before a visitor has sent anything or connected an agent.
+        let welcome = Onboarding.shared
+        welcome.media = Self.repo.appending(path: "assets/onboarding")
+        welcome.mascot = mascot
+        welcome.show()
+        // Use the rotated poster. ReadmeShots would paint a square video frame over the controls.
+        await OnboardingShots().shoot("just-ask", OnboardingLayer().environment(app).font(Theme.body)
+            .tint(Theme.accent).background(Theme.canvas), dark: false,
+            size: CGSize(width: 1010, height: 618), directory: out)
+        welcome.shown = false
 
-        // Effects: the Effects page of the Styles board with the 35 effects. The test runner has no
-        // app bundle, so the effects go in as the library's own (same cards, same board).
-        let own = EffectLib.own(root: root)
-        try fm.createDirectory(at: own, withIntermediateDirectories: true)
-        for d in try fm.contentsOfDirectory(at: Self.repo.appending(path: "effects"), includingPropertiesForKeys: nil)
-        where fm.fileExists(atPath: d.appending(path: "effect.json").path) {
-            let to = own.appending(path: d.lastPathComponent)
-            try fm.createDirectory(at: to, withIntermediateDirectories: true)
-            // The poster, not the video: a playing video does not show in an off-screen picture.
-            for f in ["effect.json", "preview.png", "README.md"] where fm.fileExists(atPath: d.appending(path: f).path) {
-                try fm.copyItem(at: d.appending(path: f), to: to.appending(path: f))
-            }
-        }
         let suite = "release-shots-\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
-        defaults.set("effects", forKey: "stylesPage")
-        await still("effects", StylesBoard(root: root).environment(app).defaultAppStorage(defaults).tint(Theme.accent), size: CGSize(width: 1100, height: 1010), wait: 3)
+        let camp = Basecamp(root: root, defaults: defaults)
+        camp.commit(3, .week)
+        // Mute the reward sounds only in the test process.
+        let arguments = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
+        var muted = arguments
+        muted[CampAssets.soundKey] = false
+        UserDefaults.standard.setVolatileDomain(muted, forName: UserDefaults.argumentDomain)
+        defer { UserDefaults.standard.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain) }
+        try await film("basecamp", BasecampView(camp: camp, mascot: mascot, calendar: {})
+            .padding(28).frame(maxHeight: .infinity, alignment: .top).background(Theme.paper).font(Theme.body),
+            size: CGSize(width: 792, height: 610), seconds: 5.2, dark: false,
+            beats: [0.8, 1.9, 3.0].map { ($0, { camp.log() }) }, slow: 2)
 
-        // Sound: the Made tab with three songs made with ElevenLabs Music, tagged, and the tag row.
-        let audio = SoundLib.dir(root: root)
-        let songs = [("Music/Chasing the Light.m4a", 148.0), ("SFX/Whoosh to hit.m4a", 2.0), ("SFX/Mouse click 2.m4a", 1.0),
-                     ("Made/Moonlight piano over soft D&B v1.m4a", 94.0), ("Made/Heroic strings, slow build v2.m4a", 121.0),
-                     ("Made/Lo-fi desk beat for a screen demo v1.m4a", 63.0)]
-        for (f, seconds) in songs { try ReleaseAudio.silence(audio.appending(path: f), seconds: seconds) }
-        SoundTags.save(["Made/Moonlight piano over soft D&B v1.m4a": ["Calm", "Education"],
-                        "Made/Heroic strings, slow build v2.m4a": ["Launch", "Upbeat"],
-                        "Made/Lo-fi desk beat for a screen demo v1.m4a": ["Calm", "Screen demo"]], to: audio)
-        let doc = SessionDoc(url: session)
-        await still("sound", SoundsPane(doc: doc, wide: true, startOn: "Made").environment(app), size: CGSize(width: 1000, height: 470), wait: 2.5)
-
-        // Carousels: the How I built it template in the Desk look, with a Screen card per step.
-        let cs = root.appending(path: "Carousels/2026-11-09-viral-carousels")
-        try fm.createDirectory(at: cs, withIntermediateDirectories: true)
-        var takes: [[String: Any]] = []
-        for (i, name) in ["find what works", "talk it out", "build every slide"].enumerated() {
-            let file = String(format: "take-%02d-screen.jpg", i + 1)
-            try fm.copyItem(at: demo.appending(path: "screen-wide.jpg"), to: cs.appending(path: file))
-            takes.append(["number": i + 1, "kind": "screen", "file": file, "startedAt": "2026-11-09T10:0\(i):00Z", "name": name, "keeper": false])
-        }
-        try JSONSerialization.data(withJSONObject: ["title": "Viral carousels", "createdAt": "2026-11-09T10:00:00Z", "named": true, "takes": takes])
-            .write(to: cs.appending(path: "session.json"))
-        var built = CarouselTemplate.built.slides(cs, title: "carousels that get saved")
-        built[2].title = "1) *find out what already works*\nTakes reads my best posts and the ones that went viral."
-        built[2].body = "(the top 10 are the plan)"
-        built[3].title = "2) *talk it out*\nI send a voice note, it writes every slide."
-        built[3].body = "(and I change anything)"
-        await SlidePictures.shared.preload(built.flatMap { $0.loads(cs) })
-        let shown = Array(built.prefix(4))
-        let row = HStack(spacing: 18) {
-            ForEach(Array(shown.enumerated()), id: \.offset) { i, sl in
-                CarouselSlideView(slide: sl, index: i, total: built.count, place: .instagram, name: "Maya Chen", width: 270,
-                                  style: SlideStyle(.desk), session: cs, exporting: true)
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            }
-        }
-        .padding(28).frame(maxWidth: .infinity, maxHeight: .infinity)
-        await still("carousels", row, size: CGSize(width: 1210, height: 400), wait: 2)
-
-        // Screen takes: the eight cursor looks, as the cursor-looks effect draws them: the first
-        // two seconds of each look (a move onto Export and the click), from the effect's own preview.
-        let gen = AVAssetImageGenerator(asset: AVURLAsset(url: Self.repo.appending(path: "effects/cursor-looks/preview-16x9.mp4")))
-        gen.requestedTimeToleranceBefore = .zero
-        gen.requestedTimeToleranceAfter = .zero
-        var frames: [NSImage] = []
-        let fps = 12.0, each = 2.0
-        for look in 0..<8 {
-            for k in 0..<Int(each * fps) {
-                let t = Double(look) * 4.2 + 0.2 + Double(k) / fps
-                let cg = try await gen.image(at: CMTime(seconds: t, preferredTimescale: 600)).image
-                frames.append(NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height)))
-            }
-        }
-        let pick = FramePick()
-        try await film("screen-cursor", FramePickView(pick: pick, frames: frames), size: CGSize(width: 960, height: 540),
-                       seconds: Double(frames.count) / fps,
-                       beats: (1..<frames.count).map { i in (Double(i) / fps, { pick.at = i }) })
+        // The front card is the picked plugin, and the fan springs to each new pick.
+        let ids = Plugins.available.map(\.id)
+        defaults.set(ids.first ?? "", forKey: Plugins.pickedKey)
+        let order = [1, 2, 3, 2, 1, 0].filter { $0 < ids.count }
+        try await film("plugins", PluginsBoard().environment(app).defaultAppStorage(defaults).tint(Theme.accent),
+                       size: CGSize(width: 1100, height: 640), seconds: Double(order.count) * 0.9 + 0.8,
+                       beats: order.enumerated().map { k, i in (0.6 + Double(k) * 0.9, { defaults.set(ids[i], forKey: Plugins.pickedKey) }) })
     }
 }
 

@@ -54,13 +54,13 @@ who is in the frame, where the camera is, and what moves. They are not the final
 | `say` | The script lines this shot covers, **word for word** from `script.md`. |
 | `do` | How to film or build it, in one short line: framing, lens, prop, camera move. |
 | `sketch` | What the drawing shows. It is the prompt for the image model. See below. |
-| `video` | Optional. A real clip shown instead of a drawing: a file from `list_broll` (the MCP adds it to the session's `broll/`), or a path in the session such as `edits/x.mp4`. |
+| `video` | Optional. A real clip shown instead of a drawing: a file from `broll action=list` (the MCP adds it to the session's `broll/`), or a path in the session such as `edits/x.mp4`. |
 | `seconds` | Leave it out. The app counts from the words in `say`. Give it only for a shot with no words. |
 | `redraw` | `true` draws the same sketch text again (for a bad drawing). |
 | `image` | Optional. A sketch you made yourself (PNG or JPG path), used instead of a drawing. For when Takes has no image key. |
 
 For a `B-ROLL` shot, look for footage first: `search_media` with what the shot shows ("hands
-typing, close-up", kinds `["video"]`) searches every clip by its picture, and `list_broll` lists the
+typing, close-up", kinds `["video"]`) searches every clip by its picture, and `broll action=list` lists the
 b-roll folder. If a clip fits, put it in `video` and name it in `do`, so the user does not film it
 again.
 
@@ -88,7 +88,7 @@ round-head figures, no text. Write only what is in the frame:
 The user records a take per shot with the Record button under a shot. In `get_session`, the
 take's `shot` field holds the shot id. A storyboard take may also carry a `best_cut` suggestion
 (`by: gemini`, or `by: transcript` when the user has no Gemini key). Treat it as a first guess: check it against the transcript and the frames at both
-ends, then call `set_best_cut` (`session`, `take`, `start`, `end`, `why`, optional `said`,
+ends, then call `update_take action=best_cut` (`session`, `take`, `start`, `end`, `why`, optional `said`,
 `clean`) with the range you would use.
 
 The user can also comment on a shot. `get_comments` returns these with `shot`, `shot_now` (the

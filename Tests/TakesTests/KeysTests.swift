@@ -70,6 +70,14 @@ struct KeysTests {
         #expect(KeyRouter.action(key: Key.c, modifiers: .command, video) == nil)
     }
 
+    @Test func captureShortcutsAreNativeAndLeaveTheModsEscapeChordAvailable() {
+        #expect(KeyRouter.captureShortcut(character: "r", key: 15, modifiers: .command, countdown: false) == .record)
+        #expect(KeyRouter.captureShortcut(character: "r", key: 15, modifiers: [.command, .option], countdown: false) == .screenPill)
+        #expect(KeyRouter.captureShortcut(character: "r", key: 15, modifiers: [.command, .shift], countdown: false) == nil)
+        #expect(KeyRouter.captureShortcut(character: nil, key: Key.escape, modifiers: [], countdown: true) == .record)
+        #expect(KeyRouter.captureShortcut(character: nil, key: Key.escape, modifiers: [.control, .option, .shift], countdown: true) == nil)
+    }
+
     @Test func recording() {
         let rec = KeyContext(recording: true)
         #expect(KeyRouter.action(key: Key.space, modifiers: [], rec) == .toggleScroll)

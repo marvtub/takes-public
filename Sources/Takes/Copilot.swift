@@ -473,12 +473,6 @@ final class CopilotStore: ObservableObject {
         guard let root else { return "" }
         return (try? String(contentsOf: Self.lessons(root), encoding: .utf8)) ?? ""
     }
-
-    func saveLessons(_ text: String) {
-        guard let root else { return }
-        try? FileManager.default.createDirectory(at: Lessons.folder(root), withIntermediateDirectories: true)
-        try? text.write(to: Self.lessons(root), atomically: true, encoding: .utf8)
-    }
 }
 
 // MARK: - The agent run
@@ -503,8 +497,8 @@ final class CopilotRunner: ObservableObject {
 
     var running: Bool { if case .running = state { return true } else { return false } }
 
-    static let takesTools = ["get_comment_context", "learn_comment", "add_comment_suggestion", "redraft_comment",
-                             "list_comment_suggestions"].map { "mcp__takes__" + $0 }
+    static let takesTools = ["get_comment_context", "learn_comment", "add_comment_suggestion",
+                             "comment_suggestions"].map { "mcp__takes__" + $0 }
 
     static func arguments(system: String) -> [String] {
         ["-p", "--output-format", "json", "--permission-mode", "dontAsk", "--tools", "Read",
@@ -598,7 +592,7 @@ final class CopilotRunner: ObservableObject {
         First learn every signal in to_learn with learn_comment, as its to_learn_note says. \
         Then for each item in waiting_for_redraft, read the newest draft's variants and feedback note and \
         write 3 new variants that follow it (if the draft has an edit, that is the user's own text: \
-        keep it as variant 1, changed only as the note asks), each a different shape, keeping to the lessons. Save each with redraft_comment. Do not use the browser. End with one short line.
+        keep it as variant 1, changed only as the note asks), each a different shape, keeping to the lessons. Save each with comment_suggestions action=redraft. Do not use the browser. End with one short line.
         """
 }
 
@@ -620,7 +614,7 @@ enum CopilotAsk {
     }
 
     static func redraft(_ s: Suggestion, note: String, variant: Int?, edit: String? = nil) -> String {
-        "Feedback on the draft for \(about(s, variant)): \"\(note)\"\(edited(edit)) Write a new draft that follows it and save it with redraft_comment."
+        "Feedback on the draft for \(about(s, variant)): \"\(note)\"\(edited(edit)) Write a new draft that follows it and save it with comment_suggestions action=redraft."
     }
 
     /// His own edit goes with the note: the new draft starts from his words, not the old variant.
@@ -631,7 +625,7 @@ enum CopilotAsk {
 
     /// Several notes sent at once from the chat's feedback pill.
     static func redraft(_ notes: [(Suggestion, String, Int?)]) -> String {
-        "Feedback on \(notes.count) drafts. Write a new draft for each that follows its note and save it with redraft_comment:\n"
+        "Feedback on \(notes.count) drafts. Write a new draft for each that follows its note and save it with comment_suggestions action=redraft:\n"
             + notes.map { "- \(about($0.0, $0.2)): \"\($0.1)\"\(edited($0.0.drafts.last?.edit))" }.joined(separator: "\n")
     }
 
@@ -651,7 +645,7 @@ enum CopilotAsk {
         }
         guard !notes.isEmpty else { return text }
         return text + feedbackMark + notes.joined(separator: "; ")
-            + ". I may mean one of them. Redraft one only when I ask: redraft_comment takes it.]"
+            + ". I may mean one of them. Redraft one only when I ask: comment_suggestions action=redraft takes it.]"
     }
 
     /// The iPhone puts what is on its screen after the message, behind this marker (CopilotFocus).
@@ -672,8 +666,8 @@ enum CopilotAsk {
     static let context = """
         The user is talking to you from the Comments board inside the Takes app: the LinkedIn \
         comment copilot. It shows comment drafts from ~/Movies/Takes/_library/comments/suggestions/ \
-        and redraws by itself. Use the takes tools get_comment_context, list_comment_suggestions, \
-        add_comment_suggestion, redraft_comment and set_comment_posted; the lessons are \
+        and redraws by itself. Use the takes tools get_comment_context, comment_suggestions action=list, \
+        add_comment_suggestion, comment_suggestions action=redraft and comment_suggestions action=posted; the lessons are \
         _library/rules/comments.md. The user reads your replies in a narrow panel: keep them short, no tables, no \
         headings. The user watches while you work: before each step write one short line on what you do \
         next (for example "Reading Justin Welsh's recent posts"). A message that starts with "I \
@@ -682,8 +676,8 @@ enum CopilotAsk {
         A message from the phone ends with "[On screen on my phone: the draft for …]": the draft \
         and variant on screen. Read the message to decide what it is about. About this \
         draft ("make it shorter", "I like the second one"): write 3 new variants with \
-        redraft_comment. About the drafts in general ("all of these", "every draft", the voice, a \
-        habit seen across them): redraft every draft in review with redraft_comment, and if it \
+        comment_suggestions action=redraft. About the drafts in general ("all of these", "every draft", the voice, a \
+        habit seen across them): redraft every draft in review with comment_suggestions action=redraft, and if it \
         is a lasting rule, add it with learn_comment. A question: answer it. Say in one line which you did.
 
         \(ClaudeChat.browserRules)
@@ -694,7 +688,7 @@ enum CopilotAsk {
         every signal in to_learn with learn_comment before you draft (the drafting tools refuse until \
         then): one item per thing learned, each with every signal it covers.
         2. If waiting_for_redraft lists drafts, first write a new draft for each that follows its \
-        feedback note, and save it with redraft_comment. A draft's edit is the user's own text: keep \
+        feedback note, and save it with comment_suggestions action=redraft. A draft's edit is the user's own text: keep \
         it as variant 1, changed only as the note asks.
         3. Start every scout in scouts at once: one Agent call each, all in one message, \
         subagent_type general-purpose, model sonnet, descriptions "Feed scout", "List scout", \
@@ -720,14 +714,14 @@ enum CopilotAsk {
         message is the yes for the comments that are approved at that moment, exactly as \
         approved, and for nothing else. Never post a draft that is not approved. Another chat may \
         be finding posts in its own tab at the same time: leave tabs you did not create alone.
-        1. list_comment_suggestions with status approved. Post each one's text character for \
+        1. comment_suggestions action=list with status approved. Post each one's text character for \
         character: never add a mention, tag, hashtag, emoji or sign-off. Keep its line breaks.
         2. Open the post URL. Check it is the same post (same author). Read the comments first: \
         if the comment is already there, do not post it again, only record it (step 4).
         3. Open the post's comment box, put the text in, read the box back and compare it with \
         the approved text, then click the box's Comment button once. Never click it twice: if you \
         are not sure it went through, reload the post and look before you do anything else.
-        4. When the comment shows under the post, call set_comment_posted with the suggestion id \
+        4. When the comment shows under the post, call comment_suggestions action=posted with the suggestion id \
         and the comment's link: the post URL with ?commentUrn= and the comment's urn:li:comment \
         from the page, else the post URL.
         5. Go at a person's pace: 10 comments take about 30 minutes, so each one takes 2 to 4 \

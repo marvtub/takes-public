@@ -87,7 +87,7 @@ struct SoundsTests {
         #expect(a.contains("make_music") && a.contains("piano over soft drum and bass") && a.contains("credits"))
     }
 
-    /// Tags (2026-11-08): one hidden file, shared with the server's tag_sounds.
+    /// Tags (2026-11-08): one hidden file, shared with the server's list_music action=tag.
     @Test func tagsMergeSaveAndNeverOverwriteABrokenFile() throws {
         #expect(SoundTags.clean("  calm   piano \n") == "calm piano")
         #expect(SoundTags.clean(String(repeating: "a", count: 50)).count == 32)

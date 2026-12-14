@@ -9,7 +9,6 @@ import Testing
 
     func fresh() throws -> Library {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        UserDefaults.standard.removeObject(forKey: Demo.doneKey)
         let lib = Library()
         lib.setRoot(root)
         return lib
@@ -17,7 +16,6 @@ import Testing
 
     func cleanup(_ pack: URL) {
         Demo.pack = pack
-        UserDefaults.standard.removeObject(forKey: Demo.doneKey)
         try? FileManager.default.removeItem(at: root)
     }
 
@@ -77,16 +75,17 @@ import Testing
         }
     }
 
-    @Test func onlyAnEmptyLibraryGetsItOnItsOwn() async throws {
+    @Test func askingForTheDemoKeepsExistingWork() async throws {
         let saved = Demo.pack
         defer { cleanup(saved) }
         let lib = try fresh()
         Demo.pack = root.appending(path: "missing.zip")
         _ = lib.createProject("Videos")
-        Demo.shared.addIfNew(lib)
-        #expect(UserDefaults.standard.bool(forKey: Demo.doneKey), "someone with projects is done for good")
-        try await Task.sleep(for: .milliseconds(300))
-        #expect(!FileManager.default.fileExists(atPath: root.appending(path: "Start here").path))
+        let work = try #require(lib.createSession())
+        let demo = try #require(await Demo.shared.add(lib))
+        #expect(lib.current?.url == Store.dir(demo))
+        lib.select(work.url)
+        #expect(lib.current?.url == Store.dir(work.url))
     }
 
     @Test func installKeepsAFolderThatIsThere() throws {

@@ -53,23 +53,33 @@ final class AssetStore: ObservableObject {
 
     private var walking: Task<Void, Never>?
 
-    /// The last list of each session this run: a tab that opens shows it at once, then checks.
-    private static var last: [URL: [Asset]] = [:]
+    /// Only keep recent lists. A long day of switching sessions used to retain every asset.
+    private static let last: NSCache<NSURL, NSArray> = {
+        let cache = NSCache<NSURL, NSArray>()
+        cache.countLimit = 12
+        return cache
+    }()
+
+    deinit { walking?.cancel() }
+
+    private func show(_ found: [Asset], at root: URL) {
+        Self.last.setObject(found as NSArray, forKey: root as NSURL)
+        if found != assets { assets = found }
+    }
 
     /// Reads the folder now. After a click or a drop, so the list is right at once.
     func scan(_ doc: SessionDoc) {
         walking?.cancel()
         url = doc.url
         let found = Self.walk(doc.url, takeFiles: Set(doc.meta.takes.map(\.file)))
-        Self.last[doc.url] = found
-        if found != assets { assets = found }
+        show(found, at: doc.url)
     }
 
     /// Shows the list from the last visit, if there is one, and reads the folder off the main
     /// thread. Opening the tab no longer waits for the walk (2026-10-02).
     func open(_ doc: SessionDoc) {
-        guard let hit = Self.last[doc.url] else { scan(doc); return }
         url = doc.url
+        let hit = Self.last.object(forKey: doc.url as NSURL) as? [Asset] ?? []
         if hit != assets { assets = hit }
         refresh(doc)
     }
@@ -79,11 +89,14 @@ final class AssetStore: ObservableObject {
     func refresh(_ doc: SessionDoc) {
         let root = doc.url, takeFiles = Set(doc.meta.takes.map(\.file))
         walking?.cancel()
-        walking = Task {
-            let found = await Task.detached(priority: .utility) { Self.walk(root, takeFiles: takeFiles) }.value
-            guard !Task.isCancelled, url == root else { return }
-            Self.last[root] = found
-            if found != assets { assets = found }
+        // Keep the task that actually walks, so switching sessions stops the disk work too.
+        walking = Task.detached(priority: .utility) { [weak self] in
+            guard !Task.isCancelled else { return }
+            let found = Self.walk(root, takeFiles: takeFiles)
+            await MainActor.run { [weak self] in
+                guard !Task.isCancelled, let self, self.url == root else { return }
+                self.show(found, at: root)
+            }
         }
     }
 
@@ -94,14 +107,16 @@ final class AssetStore: ObservableObject {
                                        options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { return [] }
         var found: [Asset] = []
         let base = root.standardizedFileURL.pathComponents.count
+        let wanted = Set(keys)
         let checks = EditChecks.load(root)  // once per walk, for the badge on each edit
         for case let file as URL in walk {
+            if Task.isCancelled { return [] }
             let parts = Array(file.standardizedFileURL.pathComponents.dropFirst(base))
             guard let first = parts.first else { continue }
             if parts.count == 1 && Self.skipFiles.contains(first) { continue }
             // A "_" folder (a render's work files) is not shown: do not walk into it either.
             if Self.skipFolders.contains(first) || (parts.count == 1 && first.hasPrefix("_")) { walk.skipDescendants(); continue }
-            guard let v = try? file.resourceValues(forKeys: Set(keys)), v.isRegularFile == true,
+            guard let v = try? file.resourceValues(forKeys: wanted), v.isRegularFile == true,
                   !first.hasPrefix("_"), !file.lastPathComponent.hasSuffix(".words.json"),  // transcripts
                   !file.lastPathComponent.hasSuffix(CursorLog.suffix),  // a screen take's cursor log
                   !file.lastPathComponent.hasSuffix(EditRecipe.suffix),  // an edit's recipe
@@ -192,25 +207,37 @@ extension Asset {
 final class Thumbs {
     static let shared = Thumbs()
     private let cache = NSCache<NSString, NSImage>()
-    private var durations: [String: Double] = [:]
+    private let durations = NSCache<NSString, NSNumber>()
+
+    init() {
+        // Thumbnails can each hold several MB of decoded pixels. Keep a few screens, not a day's scroll.
+        cache.totalCostLimit = 64 * 1024 * 1024
+        durations.countLimit = 1024
+    }
+
+    private func remember(_ image: NSImage, for asset: Asset) {
+        let pixels = image.representations.reduce(0) { $0 + $1.pixelsWide * $1.pixelsHigh }
+        cache.setObject(image, forKey: key(asset) as NSString, cost: max(1, pixels) * 4)
+    }
 
     private func key(_ a: Asset) -> String { "\(a.url.path)|\(a.modified.timeIntervalSince1970)" }
 
     func cached(_ a: Asset) -> NSImage? { cache.object(forKey: key(a) as NSString) }
-    func cachedDuration(_ a: Asset) -> Double? { durations[key(a)] }
+    func cachedDuration(_ a: Asset) -> Double? { durations.object(forKey: key(a) as NSString)?.doubleValue }
 
     func image(_ a: Asset) async -> NSImage? {
         if let hit = cached(a) { return hit }
         if a.kind == .video, let frame = await Self.frame(a.url) {
-            cache.setObject(frame, forKey: key(a) as NSString)
+            remember(frame, for: a)
             return frame
         }
         let req = QLThumbnailGenerator.Request(fileAt: a.url, size: CGSize(width: 480, height: 600),
                                                scale: NSScreen.main?.backingScaleFactor ?? 2,
                                                representationTypes: .thumbnail)
         guard let rep = try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: req) else { return nil }
-        cache.setObject(rep.nsImage, forKey: key(a) as NSString)
-        return rep.nsImage
+        let image = rep.nsImage
+        remember(image, for: a)
+        return image
     }
 
     /// A frame a little way in: edits often open on a plain title card.
@@ -241,9 +268,9 @@ final class Thumbs {
     }
 
     func duration(_ a: Asset) async -> Double? {
-        if let d = durations[key(a)] { return d }
+        if let d = cachedDuration(a) { return d }
         guard let d = try? await AVURLAsset(url: a.url).load(.duration), d.isNumeric else { return nil }
-        durations[key(a)] = d.seconds
+        durations.setObject(NSNumber(value: d.seconds), forKey: key(a) as NSString)
         return d.seconds
     }
 }
@@ -294,17 +321,12 @@ struct AssetsPane: View {
 
     var body: some View {
         let _ = Perf.body("AssetsPane")
+        let ids = Self.sectionIDs(empty: store.assets.isEmpty)
         VStack(spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: wide ? 30 : 22) {
-                    StyleChip(doc: doc, showLink: true)
-                    if store.assets.isEmpty {
-                        empty
-                    } else {
-                        ForEach(store.groups, id: \.name) { g in
-                            section(g.name, g.assets)
-                        }
-                    }
+                    // Named sections (2026-11-11): a mod can hide, move or replace each one (mods/layouts/assets.json).
+                    BoardSections(board: "assets", available: ids.list, region: "list", snapshots: { sectionSnapshots }) { part($0) }
                 }
                 .padding(.horizontal, wide ? 28 : 16).padding(.vertical, wide ? 24 : 16)
                 .frame(maxWidth: .infinity, minHeight: 300, alignment: .topLeading)
@@ -316,8 +338,7 @@ struct AssetsPane: View {
             // A new session starts at the top: the Record column keeps this pane, and its list
             // opened at the last session's scroll offset.
             .id(doc.url)
-            Rule()
-            footer
+            BoardSections(board: "assets", available: ids.foot, region: "foot", snapshots: { sectionSnapshots }) { part($0) }
         }
         .background(wide ? Theme.canvas : Theme.paper)
         .overlay {
@@ -407,6 +428,43 @@ struct AssetsPane: View {
     }
 
     private var empty: some View { AssetsEmpty() }
+
+    /// The sections on screen (2026-11-11): in the scroll view, then the foot under it.
+    nonisolated static func sectionIDs(empty: Bool) -> (list: [String], foot: [String]) {
+        (["assets.style", empty ? "assets.empty" : "assets.files"], ["assets.footer"])
+    }
+
+    @ViewBuilder private func part(_ id: String) -> some View {
+        switch id {
+        case "assets.style": StyleChip(doc: doc, showLink: true)
+        case "assets.empty": empty
+        case "assets.files":
+            ForEach(store.groups, id: \.name) { g in
+                section(g.name, g.assets)
+            }
+        case "assets.footer":
+            footer  // its line is the board's (BoardChromeTable)
+        default: EmptyView()
+        }
+    }
+
+    /// What a mod reads as data.section, built only when a mod asks for an Assets section (2026-11-11).
+    private var sectionSnapshots: [String: [String: Any]] {
+        let path = doc.url.path
+        let picks = pickedAssets
+        return [
+            "assets.style": ["style": doc.meta.style ?? NSNull(), "path": path],
+            "assets.empty": ["folders": AssetsEmpty.folders.map { ["name": $0.name, "text": $0.text] }, "path": path],
+            "assets.files": ["groups": store.groups.map { g in
+                                 ["name": g.name, "count": g.assets.count, "folded": folded.contains(g.name),
+                                  "files": g.assets.prefix(50).map { a in
+                                      ["rel": a.rel, "kind": "\(a.kind)", "size": a.size, "take": a.take] as [String: Any] }] as [String: Any] },
+                             "picked": picked.count, "preview": app.preview?.path ?? NSNull(), "path": path],
+            "assets.footer": ["files": store.assets.count, "bytes": store.assets.reduce(Int64(0)) { $0 + $1.size },
+                              "picked": picked.count, "picked_bytes": picks.reduce(Int64(0)) { $0 + $1.size },
+                              "recording": app.isRecording, "path": path],
+        ]
+    }
 
     /// "4 videos", "2 images", else "3 files".
     private func count(_ items: [Asset]) -> String {
@@ -1121,7 +1179,8 @@ final class TileFrameBox {
 struct AssetsEmpty: View {
     @State private var shown = false
 
-    private var folders: [(name: String, icon: String, text: String, tint: Color)] {
+    /// Also a mod's data for assets.empty (2026-11-11).
+    static var folders: [(name: String, icon: String, text: String, tint: Color)] {
         [("edits", "film.stack", "Cut and edited versions from Takes.", Theme.accent),
          ("thumbnails", "photo.on.rectangle.angled", "Covers for the post, from Takes.", Color(red: 0.55, green: 0.38, blue: 0.95)),
          ("stills", "camera.viewfinder", "Pause a video and press S to keep a frame.", Theme.warn),
@@ -1138,7 +1197,7 @@ struct AssetsEmpty: View {
             .arrive(shown)
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 200, maximum: 260), spacing: 16, alignment: .top)],
                       alignment: .leading, spacing: 16) {
-                ForEach(Array(folders.enumerated()), id: \.offset) { i, f in
+                ForEach(Array(Self.folders.enumerated()), id: \.offset) { i, f in
                     FolderTile(name: f.name, icon: f.icon, text: f.text, tint: f.tint, drop: f.name == "assets")
                         .arrive(shown, i + 1)
                 }

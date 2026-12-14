@@ -385,6 +385,34 @@ class CheckEdit(Base):
         self.assertEqual(bad[0]["say"], "The picture is softer than the take.")
         self.assertEqual(bad[0]["label"], "Soft picture")
 
+    def test_render_reuses_measurements_not_the_verdict(self):
+        d = os.path.join(self.s, t.RENDERS)
+        os.makedirs(d, exist_ok=True)
+        path = m.cut(self.src, os.path.join(d, "drift.mp4"), self.segs, vf="eq=saturation=0.6:gamma_r=1.1")
+        total = self.A[1] - self.A[0]
+        source = {"path": self.src}
+        segments = [{"edit": (0.0, total), "src": self.A},
+                    {"edit": (total, total + self.B[1] - self.B[0]), "src": self.B}]
+        ctx = dict(s=self.s, rel=os.path.relpath(path, self.s), path=path, known=True, src=source,
+                   probe=t.probe_streams(path), src_probe=t.probe_streams(self.src), segments=segments)
+        self.assertIsNotNone(t.chk_picture_drift(ctx)[2])
+        # Same packets, different mix. An approved grade changes the verdict without another decode.
+        remix = os.path.join(d, "remix.mp4")
+        m.ff("-i", path, "-map", "0:v", "-map", "0:a", "-c:v", "copy", "-af", "volume=0.5", remix)
+        ctx.update(path=remix, rel=os.path.relpath(remix, self.s), probe=t.probe_streams(remix))
+        source["grade"] = "warm"
+        with mock.patch.object(t, "frame_stats", side_effect=AssertionError("identical pictures")):
+            self.assertIsNone(t.chk_picture_drift(ctx)[2])
+        with mock.patch.object(t, "frame_stats", wraps=t.frame_stats) as measure:
+            segments[0]["edit"] = (0.1, total)
+            t.chk_picture_drift(ctx)
+            self.assertTrue(measure.called, "different sampling times require fresh frames")
+        # A bad cache or a failed probe must never suppress a failure.
+        segments[0]["edit"] = (0.0, total)
+        source.pop("grade")
+        with mock.patch.object(t, "drift_cache_path", return_value=None):
+            self.assertIsNotNone(t.chk_picture_drift(ctx)[2])
+
     def test_graded_cut_passes(self):
         path = m.cut(self.src, os.path.join(self.s, "edits", "graded-v1.mp4"), self.segs,
                      vf="eq=saturation=0.6:gamma_r=1.1")
@@ -416,7 +444,10 @@ class CheckEdit(Base):
     @unittest.skipUnless(t.find_tool("ffmpeg") and t.has_filter("zscale"), "needs ffmpeg with zscale")
     def test_hlg_untonemapped_fails(self):
         s = self.hlg_session()
-        r, by = self.run_check("hlg-raw-v1.mp4", [(0.0, 8.0)], s=s, only=("picture_drift",))
+        # Simulate a render that drops the HDR tags without tone mapping the picture.
+        r, by = self.run_check("hlg-raw-v1.mp4", [(0.0, 8.0)], s=s,
+                               vf="setparams=color_trc=unknown:color_primaries=unknown:colorspace=unknown",
+                               only=("picture_drift",))
         self.assertIn("washed out", self.failed(by, "picture_drift")[0]["say"])
 
     @unittest.skipUnless(t.find_tool("ffmpeg") and t.has_filter("zscale"), "needs ffmpeg with zscale")
@@ -435,7 +466,9 @@ class CheckEdit(Base):
         m.make_take(s, seconds=10.0)
         hdr = os.path.join(s, "take-01-camera.mov")
         os.replace(hdr, os.path.join(s, "sdr.mov"))
-        m.ff("-i", os.path.join(s, "sdr.mov"), "-vf", "zscale=t=arib-std-b67:p=bt2020:m=bt2020nc:r=tv,format=yuv420p10le",
+        # The synthetic take is untagged limited-range BT.601 SDR from testsrc2.
+        m.ff("-i", os.path.join(s, "sdr.mov"), "-vf", "zscale=matrixin=smpte170m:primariesin=smpte170m:"
+             "transferin=smpte170m:rangein=limited:t=arib-std-b67:p=bt2020:m=bt2020nc:r=tv,format=yuv420p10le",
              "-c:v", "ffv1", "-color_trc", "arib-std-b67", "-color_primaries", "bt2020", "-colorspace", "bt2020nc",
              "-c:a", "copy", hdr)
         os.remove(os.path.join(s, "sdr.mov"))
@@ -979,6 +1012,55 @@ class Notes(unittest.TestCase):
         self.assertIn("did not run", r["note"])
         self.assertFalse(r["known"])
         self.assertIsNone(r["source"])
+
+
+class ProbeCache(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        t._PROBE_CACHE.clear()
+
+    def tearDown(self):
+        t._PROBE_CACHE.clear()
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def test_probe_streams_and_media_seconds_memoize_and_invalidate(self):
+        from unittest import mock
+
+        clip = os.path.join(self.dir, "a.mp4")
+        with open(clip, "wb") as f:
+            f.write(b"v1")
+
+        calls = []
+
+        def fake_run(cmd, **kw):
+            calls.append(cmd)
+            r = mock.Mock()
+            if not os.path.exists(cmd[-1]):
+                r.returncode = 1
+                r.stdout = ""
+                return r
+            r.returncode = 0
+            dur = "3.5" if len(calls) == 1 else "7.25"
+            r.stdout = json.dumps({"format": {"duration": dur}, "streams": []})
+            return r
+
+        with mock.patch.object(t, "find_tool", return_value="/usr/bin/ffprobe"), \
+             mock.patch.object(t.subprocess, "run", side_effect=fake_run):
+            self.assertEqual(t.probe_streams(clip)["duration"], 3.5)
+            self.assertEqual(t.probe_streams(clip)["duration"], 3.5)
+            self.assertEqual(t.media_seconds(clip), 3.5)
+            self.assertEqual(len(calls), 1)
+
+            # Changing size/mtime invalidates the entry.
+            with open(clip, "wb") as f:
+                f.write(b"version-two")
+            self.assertEqual(t.media_seconds(clip), 7.25)
+            self.assertEqual(t.probe_streams(clip)["duration"], 7.25)
+            self.assertEqual(len(calls), 2)
+
+            # Missing file is not cached and raises ValueError in media_seconds.
+            with self.assertRaises(ValueError):
+                t.media_seconds(os.path.join(self.dir, "missing.mp4"))
 
 
 if __name__ == "__main__":

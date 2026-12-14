@@ -22,6 +22,13 @@ struct SearchStateTests {
         state.succeed(["late first result"], for: first)
         precondition(state.value(for: second) == nil, "A superseded request must not replace the current state")
         precondition(state.didFail(second))
+
+        state.begin(first)
+        state.begin(second)
+        state.succeed(["second result"], for: second)
+        state.fail(first)
+        precondition(state.value(for: second) == ["second result"], "A superseded failure must not hide the current search's rows")
+        precondition(!state.didFail(second), "A superseded failure must not mark the current search as failed")
         print("Search state: all checks passed")
     }
 }

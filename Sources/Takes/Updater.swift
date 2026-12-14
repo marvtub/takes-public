@@ -347,24 +347,40 @@ final class Updater {
     }
 
     /// What quitting now would cut off, if anything.
-    private func busy(recording: () -> Bool) -> String? {
+    static func busy(recording: () -> Bool, swapPID: pid_t? = nil, children: () -> [pid_t] = childPIDs,
+                     searchHelperPID: @MainActor () -> pid_t? = { MediaSearch.shared.helperPID },
+                     pluginHelperPIDs: @MainActor () -> [pid_t] = { Plugins.updateHelperPIDs }) -> String? {
         if recording() { return "the recording" }
         // Claude replies, exports and voice cleanup run as child processes. The ⌘K search helper
         // runs all the time and only holds an index it saves as it goes, so it does not count.
         // Nor does a chat process that only waits for the next message: its answer is saved.
+        let kids = children()
+        var ignore = WarmPool.idlePIDs
+        if let helper = searchHelperPID() { ignore.insert(helper) }
+        if let swapPID { ignore.insert(swapPID) }
+        ignore.formUnion(pluginHelperPIDs())
+        return kids.contains { !ignore.contains($0) } ? "a chat reply or an export" : nil
+    }
+
+    private nonisolated static func childPIDs() -> [pid_t] {
         let p = Process()
         let out = Pipe()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
         p.arguments = ["-P", "\(getpid())"]
         p.standardOutput = out
         p.standardError = FileHandle.nullDevice
-        guard (try? p.run()) != nil else { return nil }
+        guard (try? p.run()) != nil else { return [] }
         let data = out.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()
-        var ignore = WarmPool.idlePIDs
-        if let helper = MediaSearch.shared.helperPID { ignore.insert(helper) }
-        let kids = String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline).compactMap { Int32($0) }
-        return kids.contains { !ignore.contains($0) } ? "a chat reply or an export" : nil
+        return String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline).compactMap { pid_t($0) }
+    }
+
+    private func waitForWork(recording: () -> Bool, swapPID: pid_t? = nil) async {
+        while let what = Self.busy(recording: recording, swapPID: swapPID) {
+            waitingFor = what
+            try? await Task.sleep(for: .seconds(2))
+        }
+        waitingFor = nil
     }
 
     /// Waits until nothing records or runs, then a small shell swaps the bundles after this
@@ -373,13 +389,7 @@ final class Updater {
         guard staged != nil, !applying else { return }
         applying = true
         Task { @MainActor in
-            while let what = busy(recording: recording) {
-                waitingFor = what
-                try? await Task.sleep(for: .seconds(2))
-            }
-            waitingFor = nil
-            MediaSearch.shared.stopHelper()   // it saves its index and quits
-            WarmPool.dropIdle()
+            await waitForWork(recording: recording)
             let old = waiting.deletingLastPathComponent().appendingPathComponent("previous.app")
             let script = """
             while kill -0 \(getpid()) 2>/dev/null; do sleep 0.2; done
@@ -393,6 +403,11 @@ final class Updater {
             p.executableURL = URL(fileURLWithPath: "/bin/sh")
             p.arguments = ["-c", script, running.path, waiting.path, old.path]
             do { try p.run() } catch { applying = false; return }
+            await Plugins.stopUpdateHelpers()
+            // A recording, chat, or export can start while helper shutdown is in flight.
+            await waitForWork(recording: recording, swapPID: p.processIdentifier)
+            MediaSearch.shared.stopHelper()   // it saves its index and quits
+            WarmPool.dropIdle()
             NSApp.terminate(nil)
         }
     }

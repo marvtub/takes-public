@@ -31,8 +31,9 @@ if [[ "${1:-}" == "install" && "${ANY_BRANCH:-}" != 1 ]]; then
 fi
 # The public copy must build and pass too: it leaves the Private folders out, and a release failed
 # when a test used private code (2026-10-08). test.sh checks it after a full run; with the tests
-# skipped, an install still checks it. Only the private repo has the check.
-if [[ "${1:-}" == "install" && "${SKIP_TESTS:-}" == 1 && -f scripts/public/check-public-build.sh ]]; then
+# skipped, an install still checks it unless TAKES_SKIP_PUBLIC=1 (for fast Admin-only iteration;
+# release.sh always runs the full public check). Only the private repo has the check.
+if [[ "${1:-}" == "install" && "${SKIP_TESTS:-}" == 1 && "${TAKES_SKIP_PUBLIC:-}" != 1 && -f scripts/public/check-public-build.sh ]]; then
   scripts/public/check-public-build.sh || exit 1
 fi
 # Tests first, so a regression never reaches ~/Applications. SKIP_TESTS=1 skips them. A full
@@ -57,11 +58,13 @@ cp mcp/takes_mcp.py "$APP/Contents/Resources/takes_mcp.py"
 cp mcp/clean_voice.py "$APP/Contents/Resources/clean_voice.py"
 cp mcp/prepare_take.py "$APP/Contents/Resources/prepare_take.py"
 cp assets/Takes.icns "$APP/Contents/Resources/Takes.icns"
+mkdir -p "$APP/Contents/Resources/Basecamp" && cp assets/basecamp/* "$APP/Contents/Resources/Basecamp/"
 mkdir -p "$APP/Contents/Resources/Fonts" && cp assets/fonts/*.ttf "$APP/Contents/Resources/Fonts/"
 # The fonts' licenses (SIL OFL) must go with every copy of the fonts.
 mkdir -p "$APP/Contents/Resources/Licenses" && cp assets/fonts/*-OFL.txt "$APP/Contents/Resources/Licenses/"
-mkdir -p "$APP/Contents/Resources/Onboarding" && cp assets/onboarding/creator.jpg "$APP/Contents/Resources/Onboarding/"
-# Page 4 of the welcome: one made-up creator in each look the app ships (styles/).
+# Just Ask works offline, before setup. Include the two videos and their stills.
+mkdir -p "$APP/Contents/Resources/Onboarding" && cp assets/onboarding/svalbard{,-edit}.{mp4,jpg} "$APP/Contents/Resources/Onboarding/"
+# Styles in the optional script assistant.
 mkdir -p "$APP/Contents/Resources/Onboarding/styles" && cp assets/onboarding/styles/*.jpg "$APP/Contents/Resources/Onboarding/styles/"
 mkdir -p "$APP/Contents/Resources/Article"
 mkdir -p "$APP/Contents/Resources/Agents" && cp assets/agents/*.svg assets/agents/*.png "$APP/Contents/Resources/Agents/"

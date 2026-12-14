@@ -182,9 +182,11 @@ enum Lessons {
 
     /// Reads, changes and writes, so a rule the agent added in between is kept.
     nonisolated static func change(_ root: URL, _ change: (inout LessonsFile) -> Void) {
-        var f = read(root)
-        change(&f)
-        write(root, f)
+        Plugins.withRuleWrite(root) {
+            var f = read(root)
+            change(&f)
+            write(root, f)
+        }
     }
 
     private nonisolated static func write(_ root: URL, _ f: LessonsFile) {
@@ -535,16 +537,12 @@ struct FeedbackPage: View {
     let root: URL
 
     var body: some View {
+        let ids = Self.sectionIDs(loaded: store.loaded)
         VStack(spacing: 0) {
-            header
-            Rule()
+            BoardSections(board: "rules", available: ids.top, region: "top", snapshots: { snapshots }) { section($0) }
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    if store.loaded {
-                        tiles
-                        WeeklyBars(weeks: store.stats.weeks).card(padding: 16).arrive(5)
-                        RulesCard(store: store, root: root).arrive(6)
-                    }
+                    BoardSections(board: "rules", available: ids.page, region: "page", snapshots: { snapshots }) { section($0) }
                 }
                 .padding(.horizontal, 28).padding(.vertical, 22)
                 .frame(maxWidth: 1100, alignment: .leading)
@@ -552,6 +550,52 @@ struct FeedbackPage: View {
             }
         }
         .background(Theme.paper)
+    }
+
+    // MARK: Mod sections (2026-11-11)
+
+    /// The sections on screen, in order: the heading over the scroll view (top), then the page once
+    /// the counts are read.
+    nonisolated static func sectionIDs(loaded: Bool) -> (top: [String], page: [String]) {
+        (["rules.header"], loaded ? ["rules.counts", "rules.chart", "rules.list"] : [])
+    }
+
+    @ViewBuilder private func section(_ id: String) -> some View {
+        switch id {
+        case "rules.header":
+            header  // its line is the board's (BoardChromeTable)
+        case "rules.counts": tiles
+        case "rules.chart": WeeklyBars(weeks: store.stats.weeks).card(padding: 16).arrive(5)
+        case "rules.list": RulesCard(store: store, root: root).arrive(6)
+        default: EmptyView()
+        }
+    }
+
+    /// What a mod needs to draw each section: only values the board already holds.
+    var snapshots: [String: [String: Any]] {
+        let s = store.stats
+        let ymd = DateFormatter()
+        ymd.dateFormat = "yyyy-MM-dd"
+        let rules = Feedback.inShownAreas(store.rules)
+        let tiles: [[String: Any]] = [
+            ["id": "per_video", "label": "Comments per video", "value": s.recent.map(Self.one) ?? "–", "note": trend, "good": trendGood ?? NSNull()],
+            ["id": "comments", "label": "Comments you left", "value": "\(s.comments)", "note": "on \(s.videos) video\(s.videos == 1 ? "" : "s")", "good": NSNull()],
+            ["id": "learned", "label": "Learned", "value": "\(s.learned)", "note": "\(rules.filter(\.isOn).count) rules · \(s.oneOff) one-off", "good": NSNull()],
+            ["id": "repeats", "label": "Same mistake again", "value": "\(s.repeats)", "note": s.learned > 0 ? "of \(s.learned) learned" : "none yet",
+             "good": s.repeats == 0 ? NSNull() : false],
+            ["id": "caught", "label": "Caught by checks", "value": "\(s.checksCaught)",
+             "note": "in \(s.checksRun) check\(s.checksRun == 1 ? "" : "s") run" + (s.builtinCaught > 0 ? ". Built-in checks: \(s.builtinCaught)." : ""), "good": NSNull()],
+        ]
+        return [
+            "rules.header": ["title": "Feedback", "subtitle": "What Takes learned from your comments, and whether it needs fewer of them"],
+            "rules.counts": ["tiles": tiles, "comments": s.comments, "videos": s.videos, "learned": s.learned, "one_off": s.oneOff,
+                             "repeats": s.repeats, "checks_run": s.checksRun, "checks_caught": s.checksCaught, "builtin_caught": s.builtinCaught,
+                             "recent": s.recent ?? NSNull(), "before": s.before ?? NSNull()],
+            "rules.chart": ["weeks": s.weeks.map { ["start": ymd.string(from: $0.start), "videos": $0.videos, "comments": $0.comments,
+                                                     "repeats": $0.repeats, "per_video": $0.perVideo, "titles": $0.titles] as [String: Any] }],
+            "rules.list": ["rules": rules.prefix(50).map { ["id": $0.id, "area": $0.area, "text": $0.text, "on": $0.isOn, "by": $0.by ?? NSNull()] as [String: Any] },
+                           "count": rules.count],
+        ]
     }
 
     private var header: some View {

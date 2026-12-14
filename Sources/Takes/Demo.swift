@@ -3,15 +3,12 @@ import Foundation
 /// The demo session (2026-10-09, after Ben's and Haneen's first tries: nobody saw what Takes makes
 /// until the user showed them). "Start here / Your first video" is a finished example by a made-up
 /// creator, a kebab-shop owner: takes, the storyboard, the edit, a fixed comment and the posts.
-/// On the first launch of an empty library Takes downloads it from the latest public release
-/// (takes-demo.zip, made by scripts/public/demo_pack.py) and puts it in the sidebar. It opens on its
-/// edit (session.json "opens"). Without a connection it still comes, with the script only.
-/// Help › Add the Demo Session adds it again, or opens it when it is there.
+/// Just Ask ships its own sample (2026-12-12). Download the full session only on request,
+/// from Help › Add the Demo Session or the script assistant. Offline, the script still works.
 @MainActor @Observable
 final class Demo {
     static let shared = Demo()
-    static let doneKey = "demoAdded"
-    static let project = "Start here"
+    nonisolated static let project = "Start here"
     static let folder = "2026-10-08-your-first-video"
     static let title = "Your first video"
     /// The pack. TAKES_DEMO_URL (a file:// URL too) stands in for it, to try a new pack first.
@@ -38,20 +35,10 @@ final class Demo {
     private(set) var working = false
     @ObservationIgnored private var task: Task<URL?, Never>?
 
-    /// First launch: a library without projects gets the demo once, in the background. It opens
-    /// only when nothing else is open, so it never takes the screen from a session just made.
-    func addIfNew(_ library: Library) {
-        let d = UserDefaults.standard
-        guard !d.bool(forKey: Self.doneKey) else { return }
-        d.set(true, forKey: Self.doneKey)
-        guard library.projects.isEmpty else { return }
-        Task { _ = await add(library, open: nil) }
-    }
-
-    /// Adds the demo, or finds it, and opens it (open nil: only when no session is open).
+    /// Adds the demo, or finds it, and opens it.
     /// The session's folder, or nil when even the script-only session could not be made.
     @discardableResult
-    func add(_ library: Library, open: Bool? = true) async -> URL? {
+    func add(_ library: Library) async -> URL? {
         let url: URL?
         if let task {
             url = await task.value
@@ -65,7 +52,7 @@ final class Demo {
         }
         guard let url else { return nil }
         library.reload()
-        if open ?? (library.current == nil) { library.select(url) }
+        library.select(url)
         return url
     }
 

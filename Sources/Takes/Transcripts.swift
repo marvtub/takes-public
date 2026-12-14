@@ -4,7 +4,7 @@ import Speech
 
 // Every take gets a transcript with word times (2026-10-08). On the Mac only: Apple's speech model
 // (SpeechAnalyzer, macOS 26), no key and no upload. It sits next to the video as
-// <stem>.words.json, the same file the MCP server, ⌘K search, get_comments and fix_words read:
+// <stem>.words.json, the same file the MCP server, ⌘K search, get_comments and voiceover action=fix read:
 //
 //   {"words": [{"word": "Hello", "start": 0.42, "end": 0.71}, ...], "source": "apple en_US"}
 //
@@ -154,30 +154,31 @@ final class Transcripts {
     /// Takes with no transcript, newest session first. Camera files carry the voice; a screen file
     /// only when its take has no camera file.
     func sweep() async {
-        guard let root = root() else { return }
+        guard !paused(), let root = root() else { return }
         let found = await Task.detached(priority: .utility) { Self.missing(in: root) }.value
-        for v in found where !queue.contains(v) && current != v && !failed.contains(v) { queue.append(v) }
+        guard self.root() == root else { return }
+        var queued = Set(queue)
+        for v in found where current != v && !failed.contains(v) && queued.insert(v).inserted { queue.append(v) }
         run()
     }
 
     nonisolated static func missing(in root: URL) -> [URL] {
         let fm = FileManager.default
-        var sessions: [(URL, Date)] = []
+        var sessions: [(Date, [URL])] = []
         for p in (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
         where !p.lastPathComponent.hasPrefix("_") && !p.lastPathComponent.hasPrefix(".") {
             for s in (try? fm.contentsOfDirectory(at: p, includingPropertiesForKeys: nil)) ?? [] {
-                if let meta = Store.readMeta(s) { sessions.append((s, meta.createdAt)) }
+                guard let meta = Store.readMeta(s), !meta.takes.isEmpty else { continue }
+                // Keep only the missing files, not a second read of every session to get its takes.
+                var missing: [URL] = []
+                for t in voiceTakes(meta.takes).sorted(by: { $0.number > $1.number }) {
+                    let v = s.appending(path: t.file).standardizedFileURL
+                    if !Transcript.exists(for: v), fm.fileExists(atPath: v.path) { missing.append(v) }
+                }
+                if !missing.isEmpty { sessions.append((meta.createdAt, missing)) }
             }
         }
-        var out: [URL] = []
-        for (s, _) in sessions.sorted(by: { $0.1 > $1.1 }) {
-            guard let meta = Store.readMeta(s) else { continue }
-            for t in voiceTakes(meta.takes).sorted(by: { $0.number > $1.number }) {
-                let v = s.appending(path: t.file).standardizedFileURL
-                if fm.fileExists(atPath: v.path), !Transcript.exists(for: v) { out.append(v) }
-            }
-        }
-        return out
+        return sessions.sorted { $0.0 > $1.0 }.flatMap(\.1)
     }
 
     /// One file per take: the camera file, or the screen file of a screen-only take.

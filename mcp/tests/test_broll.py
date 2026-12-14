@@ -41,6 +41,46 @@ class Broll(unittest.TestCase):
         with self.assertRaises(ValueError):
             t.t_add_broll({"session": self.s, "files": ["../../Proj/2026-10-03-idea/session.json"]})
 
+    def test_index_is_read_once_and_written_at_most_once_atomically(self):
+        from unittest import mock
+
+        reads, writes, probes = [], [], []
+        real_read = t._read_broll_index
+        real_write = t._write_broll_index
+
+        def count_read(path):
+            reads.append(path)
+            return real_read(path)
+
+        def count_write(path, cache):
+            writes.append((path, len(cache)))
+            return real_write(path, cache)
+
+        def fake_probe(path):
+            probes.append(path)
+            return {"duration": 2.5, "keywords": "desk"}
+
+        with mock.patch.object(t, "_read_broll_index", side_effect=count_read), \
+             mock.patch.object(t, "_write_broll_index", side_effect=count_write), \
+             mock.patch.object(t, "_probe_broll_tags", side_effect=fake_probe):
+            # Cold search: 1 read, 2 probes, 1 atomic write.
+            clips = t.t_list_broll({})["clips"]
+            self.assertEqual(len(clips), 2)
+            self.assertEqual((len(reads), len(probes), len(writes)), (1, 2, 1))
+            self.assertTrue(os.path.exists(os.path.join(self.lib, ".index.json")))
+            self.assertFalse([n for n in os.listdir(self.lib) if n.endswith(".tmp")])
+
+            # Warm search: 1 read, 0 probes, 0 writes.
+            clips2 = t.t_list_broll({})["clips"]
+            self.assertEqual(len(clips2), 2)
+            self.assertEqual((len(reads), len(probes), len(writes)), (2, 2, 1))
+
+            # Filtered cold search only probes matching clips.
+            os.remove(os.path.join(self.lib, ".index.json"))
+            filtered = t.t_list_broll({"folder": "reactions"})["clips"]
+            self.assertEqual(len(filtered), 1)
+            self.assertEqual((len(reads), len(probes), len(writes)), (3, 3, 2))
+
 
 if __name__ == "__main__":
     unittest.main()

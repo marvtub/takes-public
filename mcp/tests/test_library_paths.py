@@ -90,6 +90,56 @@ class LibraryPaths(unittest.TestCase):
         self.assertFalse(t.is_session_path(os.path.join(self.root, "Proj")))
         self.assertFalse(t.is_session_path(os.path.join(self.s, "edits")))
 
+    def test_root_caches_defaults_read_with_ttl_and_env_override(self):
+        from unittest import mock
+
+        os.environ.pop("TAKES_ROOT", None)
+        t._ROOT_CACHE = (0.0, "")
+        self.addCleanup(setattr, t, "_ROOT_CACHE", (0.0, ""))
+
+        calls = []
+        now = [100.0]
+
+        def fake_run(cmd, **kw):
+            calls.append(cmd)
+            r = mock.Mock()
+            r.returncode = 0
+            r.stdout = (self.root if len(calls) == 1 else self.outside) + "\n"
+            return r
+
+        with mock.patch.object(t.subprocess, "run", side_effect=fake_run), \
+             mock.patch.object(t.time, "monotonic", side_effect=lambda: now[0]):
+            self.assertEqual(t.root(), self.root)
+            self.assertEqual(t.root(), self.root)
+            self.assertEqual(len(calls), 1)
+
+            # TAKES_ROOT always wins, even while the cache is warm.
+            os.environ["TAKES_ROOT"] = self.s
+            self.assertEqual(t.root(), self.s)
+            os.environ.pop("TAKES_ROOT")
+            self.assertEqual(t.root(), self.root)
+            self.assertEqual(len(calls), 1)
+
+            # After the TTL expires, defaults read runs again.
+            now[0] += t.ROOT_TTL + 0.1
+            self.assertEqual(t.root(), self.outside)
+            self.assertEqual(len(calls), 2)
+
+    def test_list_projects_counts_sessions_without_reading_meta(self):
+        from unittest import mock
+
+        # Mix valid sessions (including one without session.json), hidden/internal folders, and a file.
+        os.makedirs(os.path.join(self.root, "Proj", "2026-10-12-empty"))
+        os.makedirs(os.path.join(self.root, "Proj", ".hidden"))
+        os.makedirs(os.path.join(self.root, "Proj", "_work"))
+        with open(os.path.join(self.root, "Proj", "notes.txt"), "w") as f:
+            f.write("not a folder")
+
+        with mock.patch.object(t, "read_meta", side_effect=AssertionError("should not read meta")):
+            res = t.t_list_projects({})
+        self.assertEqual(res["projects"], [{"project": "Proj", "sessions": 2}])
+        self.assertEqual(len(t.sessions_in(os.path.join(self.root, "Proj"))), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

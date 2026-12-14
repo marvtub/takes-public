@@ -1,0 +1,4 @@
+# The public archive omits private CI workflows and scripts/public fixtures.
+.github/workflows/installer-checks.yml export-ignore
+.github/workflows/ios-voice-checks.yml export-ignore
+.github/workflows/mcp-tests.yml export-ignore
