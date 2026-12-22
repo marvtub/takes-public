@@ -51,7 +51,8 @@ import Testing
     @Test func localHintsIncludeVideoNamesWithoutCrowdingOutTakesTerms() {
         let names = (1...140).map { "Project\($0)" }
         let hints = Dictation.localHints(["Figma tutorial", "Raycast demo"] + names)
-        #expect(hints.contains("Nimo") && hints.contains("HyperFrames"))
+        #expect(hints.contains("Takes") && hints.contains("HyperFrames"))
+        #expect(!hints.contains("Nimo"))
         #expect(hints.contains("Figma") && hints.contains("Raycast"))
         #expect(!hints.contains("Project11"))
         let longTitles = stride(from: 0, to: names.count, by: 10).map { names[$0..<($0 + 10)].joined(separator: " ") }

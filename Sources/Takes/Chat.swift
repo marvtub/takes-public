@@ -2690,7 +2690,7 @@ private struct PanelMascot: View {
             let tool = chat.mood == .working ? chat.messages.last?.text : nil
             let pose = NimoPose.activity(chat.mood, tool: tool)
             NimoPortrait(pose: pose, platforms: [], size: 46).frame(width: 34, height: 34)
-                .accessibilityElement(children: .ignore).accessibilityLabel("Nimo, \(pose.rawValue)")
+                .accessibilityElement(children: .ignore).accessibilityLabel(pose.spokenLabel)
         } else { LiveMascot(mood: chat.mood, size: 34) }
     }
 }

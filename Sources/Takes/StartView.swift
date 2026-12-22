@@ -54,7 +54,7 @@ struct StartField: View {
                 .disabled(dictation.active || dictation.starting)
             }
             ChatField(draft: $flow.draft, focused: $focused, dictation: dictation,
-                      placeholder: dictation.active ? "Listening…" : flow.talking ? "Reply to Nimo" : "A new video, an edit, a post… or @ a video",
+                      placeholder: dictation.active ? "Listening…" : flow.talking ? "Reply to \(NimoPose.assistantName)" : "A new video, an edit, a post… or @ a video",
                       running: flow.thinking || (flow.talking && flow.chat?.running == true),
                       canSend: flow.canSend && !flow.thinking && !(flow.talking && flow.chat?.running == true), micOff: micOff,
                       stopHelp: "Stop and start over",
@@ -321,7 +321,7 @@ struct StartNimo: View {
         VStack(spacing: -5) {
             NimoPortrait(pose: pose, platforms: win?.platforms ?? []).zIndex(1)
             VStack(spacing: 2) {
-                Text("Nimo").font(Theme.sans(13, .semibold)).foregroundStyle(Theme.ink)
+                Text(NimoPose.assistantName).font(Theme.sans(13, .semibold)).foregroundStyle(Theme.ink)
                 if pose != .idle {
                     HStack(spacing: 4) {
                         if pose.isWin { Image(systemName: "checkmark.circle").foregroundStyle(Theme.live) }
@@ -338,7 +338,7 @@ struct StartNimo: View {
         }
         .frame(height: 102, alignment: .top)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(pose == .idle ? "Nimo" : "Nimo, \(pose.rawValue)")
+        .accessibilityLabel(pose.spokenLabel)
     }
 
 }

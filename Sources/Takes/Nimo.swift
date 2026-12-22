@@ -2,10 +2,16 @@ import Foundation
 import Observation
 
 enum NimoPose: String, CaseIterable {
-    case idle = "Nimo", thinking = "Thinking", finding = "Finding videos", reading = "Reading"
+    case idle = "Takes", thinking = "Thinking", finding = "Finding videos", reading = "Reading"
     case watching = "Watching video", editing = "Editing", writing = "Writing"
     case cut = "Edit ready", board = "Storyboard created", draft = "Post written"
     case post = "Post published", style = "Style saved"
+
+    static let assistantName = Self.idle.rawValue
+
+    var spokenLabel: String {
+        self == .idle ? Self.assistantName : "\(Self.assistantName), \(rawValue)"
+    }
 
     var isWin: Bool {
         switch self {

@@ -29,7 +29,7 @@ final class Dictation: ObservableObject {
     /// Feeds audio to the recognizer and ends it.
     private var listener: Listener?
 
-    static let hints = ["Nimo", "Takes", "B-roll", "storyboard", "YouTube", "LinkedIn", "TikTok", "HyperFrames",
+    static let hints = ["Takes", "B-roll", "storyboard", "YouTube", "LinkedIn", "TikTok", "HyperFrames",
                         "voiceover", "Codex", "Ask Codex", "Claude", "keyframe", "Reels", "clip", "clips", "cut", "captions", "thumbnail"]
 
     /// Only the on-device recognizer gets names from the user's videos.

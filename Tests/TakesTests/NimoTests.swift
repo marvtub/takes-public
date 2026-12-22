@@ -4,6 +4,13 @@ import Testing
 @testable import Takes
 
 struct NimoTests {
+    @Test func homeBadgeAndAssistantUseTheAppName() {
+        #expect(NimoPose.assistantName == "Takes")
+        #expect(NimoPose.idle.spokenLabel == "Takes")
+        #expect(NimoPose.editing.spokenLabel == "Takes, Editing")
+        #expect(StartAnswer.context.hasPrefix("You are Takes,"))
+    }
+
     @Test func homeShowsWhatTheChatIsDoing() {
         #expect(NimoPose.activity(.idle, tool: "publish edit") == .idle)
         #expect(NimoPose.activity(.thinking, tool: nil) == .thinking)
