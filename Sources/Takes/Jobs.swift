@@ -46,6 +46,7 @@ struct Job: Identifiable, Hashable, Codable, Sendable {
     var folder: URL
     /// What the job does now, in a few words ("Mixing the sound"), when its command says (TAKES_STAGE).
     var stage: String? = nil
+    var tool: String? = nil
 
     /// The session folder the job file is in now.
     var session: URL { (isGenerate ? folder.deletingLastPathComponent().deletingLastPathComponent() : folder.deletingLastPathComponent()).standardizedFileURL }
@@ -91,7 +92,7 @@ struct Job: Identifiable, Hashable, Codable, Sendable {
                    started: date("started"), ended: date("ended"), pid: number("pid").map { Int32($0) },
                    progress: number("progress"), eta: number("eta_s"), error: d["error"] as? String,
                    stoppedBy: d["stopped_by"] as? String, isGenerate: generate, folder: folder,
-                   stage: (d["stage"] as? String).flatMap { $0.isEmpty ? nil : $0 })
+                   stage: (d["stage"] as? String).flatMap { $0.isEmpty ? nil : $0 }, tool: d["tool"] as? String)
     }
 }
 
@@ -324,6 +325,10 @@ final class JobBoard {
             let took = j.started.map { duration((j.ended ?? Date()).timeIntervalSince($0)) }
             // render_edit's renders: the next step is publish_edit, or render_edit again (2026-10-11).
             let render = j.outputs.first?.hasPrefix("_edit/renders/") == true
+            if j.tool == "muse", j.status == .failed || j.status == .lost {
+                return "[Takes] Muse job \(j.id) stopped. Check get_job id=\(j.id) for recovery. "
+                    + "Do not resubmit or switch billing. Ask before starting a new generation."
+            }
             switch j.status {
             case .done where render:
                 return "[Takes] Job \(j.id) ended: \(j.label) is rendered and checked\(took.map { " after \($0)" } ?? ""). "

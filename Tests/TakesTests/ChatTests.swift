@@ -1,4 +1,5 @@
 import AppKit
+import os
 import Foundation
 import SwiftUI
 import Testing
@@ -326,11 +327,43 @@ struct ChatRefTests {
         let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 4, pixelsHigh: 4, bitsPerSample: 8,
                                    samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
                                    colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
-        let url = try #require(ChatAttach.save(rep.tiffRepresentation!))
-        defer { try? FileManager.default.removeItem(at: url) }
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = try #require(ChatAttach.save(rep.tiffRepresentation!, in: root))
         #expect(url.pathExtension == (ChatAttach.cwebp == nil ? "png" : "webp"))
         #expect(NSImage(contentsOf: url)?.size == NSSize(width: 4, height: 4))
         #expect(!FileManager.default.fileExists(atPath: url.deletingPathExtension().appendingPathExtension("png").path) || url.pathExtension == "png")
+    }
+
+    /// A blank transparent 4K PNG compresses to a valid WebP that some Macs won't open.
+    @MainActor @Test func pastedScreenshotStaysReadable() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let pb = NSPasteboard.withUniqueName()
+        defer { pb.releaseGlobally() }
+        var pending = 0
+        var files: [URL] = []
+        func paste() -> Bool {
+            ChatAttach.paste(from: pb, folder: root, pending: { pending += $0 }) { files.append($0) }
+        }
+        pb.clearContents()
+        pb.setString("Leave this to the editor", forType: .string)
+        #expect(!paste())
+        #expect(pending == 0)
+        let rep = try #require(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 3840, pixelsHigh: 2160,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+            bytesPerRow: 0, bitsPerPixel: 32))
+        let png = try #require(rep.representation(using: .png, properties: [:]))
+        pb.clearContents()
+        pb.setData(png, forType: .png)
+        try #require(paste())
+        #expect(pending == 1)
+        pb.clearContents()
+        let deadline = Date().addingTimeInterval(30)
+        while pending > 0 && Date() < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(pending == 0 && files.count == 1)
+        let file = try #require(files.first)
+        #expect(NSImage(contentsOf: file)?.size == NSSize(width: 3840, height: 2160))
     }
 
     @Test func postKeysMatchAcrossForms() {
@@ -939,7 +972,7 @@ struct ChatRunTests {
     }
 
     /// `body` runs after the ask is saved; $n is its run number, or its PID for overlapping starts.
-    func fake(_ body: String, concurrent: Bool = false) throws {
+    func fake(_ body: String, concurrent: Bool = false, beforeInit: String = "") throws {
         let script = dir.appending(path: "claude")
         try """
         #!/bin/bash
@@ -949,6 +982,7 @@ struct ChatRunTests {
         n=\(concurrent ? "$$" : "$(( $(cat \"\(dir.path)/n\" 2>/dev/null || echo 0) + 1 ))")
         # The ask is whole before the run counts: a test that sees the run reads all of it.
         cat > "\(dir.path)/ask-$n.part"; mv "\(dir.path)/ask-$n.part" "\(dir.path)/ask-$n.txt"; echo $n > "\(dir.path)/n"
+        \(beforeInit)
         echo '{"type":"system","subtype":"init"}'
         \(body)
         echo '{"type":"result","subtype":"success","result":"","modelUsage":{}}'
@@ -975,6 +1009,33 @@ struct ChatRunTests {
     func cleanup() {
         ClaudeChat.claudeOverride = nil
         try? FileManager.default.removeItem(at: dir)
+    }
+
+    @Test func onlyTheTurnHandedOffFromHomeGetsACrown() async throws {
+        defer { cleanup() }
+        try fake(#"""
+        echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"board","name":"mcp__takes__set_storyboard","input":{}}]}}'
+        echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"board","content":"{\"shots\":2,\"ids\":[1,2]}"}]}}'
+        """#)
+        let chat = ClaudeChat(session: session)
+        chat.switchAgent(to: .claude, remember: false)
+        try #require(chat.exePath == dir.appending(path: "claude").path)
+        let observed = expectationForCrown(chat)
+        chat.sendFromHome("Storyboard this", title: "Demo", shown: nil, history: nil)
+        await until { !chat.running && chat.celebration.current == nil }
+        #expect(observed.withLock { $0 })
+        #expect(!chat.running && chat.celebration.current == nil)
+        let ordinary = expectationForCrown(chat)
+        chat.send("Revise the shots", title: "Demo", onStage: nil)
+        await until { !chat.running }
+        #expect(!ordinary.withLock { $0 })
+        #expect(chat.messages.filter { $0.role == .tool && $0.done }.count == 2)
+    }
+
+    private func expectationForCrown(_ chat: ClaudeChat) -> OSAllocatedUnfairLock<Bool> {
+        let changed = OSAllocatedUnfairLock(initialState: false)
+        withObservationTracking { _ = chat.celebration.current } onChange: { changed.withLock { $0 = true } }
+        return changed
     }
 
     /// 2026-10-11: after a rename the waiting message went out with the old title, and the agent kept
@@ -1072,6 +1133,31 @@ struct ChatRunTests {
         #expect(!chat.running)
     }
 
+    /// Stop must end the work tree too, not just the CLI that owns the output pipe.
+    @Test func stopKillsAChildHoldingThePipePromptly() async throws {
+        defer { cleanup() }
+        // Publish the PID only after the child has installed its handler. Both ignore TERM.
+        try fake(#"trap '' TERM; sleep 20 & echo $! > "\#(dir.path)/child"; wait"#)
+        let chat = ClaudeChat(session: session)
+        chat.sendFromHome("Do work", title: "T", shown: nil, history: nil)
+        #expect(chat.homeRequest)
+        func child() -> AgentCommands.Identity? {
+            guard let raw = try? String(contentsOf: dir.appending(path: "child"), encoding: .utf8),
+                  let pid = Int32(raw.trimmingCharacters(in: .whitespacesAndNewlines)) else { return nil }
+            return AgentCommands.identity(pid)
+        }
+        await until { child() != nil }
+        let held = try #require(child())
+        defer { AgentCommands.signal([held], SIGKILL) }
+        let t0 = ContinuousClock.now
+        chat.stop()
+        await until(2) { !chat.running && !held.sameProcess(as: child()) }
+        print("Stop: \(t0.duration(to: .now)) until chat and pipe holder ended")
+        #expect(!chat.running)
+        #expect(!held.sameProcess(as: child()))
+        #expect(chat.messages.last?.text == "Stopped.")
+    }
+
     /// 2026-10-19: what the user does on a board shows as its own line, and the agent gets it once,
     /// with the next message, without a reply of its own.
     @Test func boardActionsShowAndReachTheAgentOnce() async throws {
@@ -1113,6 +1199,23 @@ struct ChatRunTests {
         #expect(ask(2) == "/compact")
         #expect(ask(3) == "And then this")
         #expect(!chat.running)
+    }
+
+    @Test func explicitStopNeverReconnectsAfterANetworkWarning() async throws {
+        defer { cleanup() }
+        try fake(#"""
+        trap 'exit 143' TERM
+        echo 'Connection error.' >&2
+        echo '{"type":"assistant","message":{"content":[{"type":"text","text":"Checking"}]}}'
+        \#(gate)
+        """#)
+        let chat = ClaudeChat(session: session)
+        chat.send("Find posts", title: "T", onStage: nil)
+        await until { chat.messages.contains { $0.text == "Checking" } }
+        chat.stop()
+        await until { !chat.running }
+        #expect(chat.messages.last?.text == "Stopped.")
+        #expect(!chat.reconnecting)
     }
 
     @Test func stopEndsARunAndDropsTheQueue() async throws {
@@ -1182,6 +1285,55 @@ struct ChatRunTests {
         await until { runs == 3 && !chat.running }
         #expect(value("--resume", 3) == id2, "a reply goes on in the run's conversation")
         #expect(!(ask(3) ?? "").contains("The panel showed before it"))
+    }
+
+    @Test func occupiedSessionKeepsTheDraftAndResumesTheReplacement() async throws {
+        defer { cleanup() }
+        try fake("", beforeInit: #"""
+        printf '%s\n' "$@" > "$(dirname "$0")/args-$n.txt"
+        if [ "$n" = 1 ]; then
+            while [ "$#" -gt 1 ] && [ "$1" != --session-id ]; do shift; done
+            echo "Error: Session ID $2 is already in use." >&2; exit 1
+        fi
+        """#)
+        let chat = ClaudeChat(session: session)
+        chat.switchAgent(to: .claude, remember: false)
+        chat.action("Numbers refreshed", agent: "synthetic numbers")
+        chat.draft = "not sent"
+        chat.send("Daily check", title: "T", onStage: nil, fresh: true)
+        await until { !chat.running }
+        let replacement = try #require(value("--session-id", 2))
+        #expect(value("--session-id", 1) != replacement)
+        #expect(ask(2)?.contains("synthetic numbers") == true)
+        #expect(chat.draft == "not sent" && chat.messages.filter { $0.role == .user }.count == 1)
+        #expect(!chat.messages.contains { $0.role == .error })
+        chat.send("What changed?", title: "T", onStage: nil)
+        await until { !chat.running }
+        #expect(value("--resume", 3) == replacement)
+    }
+
+    @Test func occupiedSessionRetriesOnceBeforeInitAndNeverReplaysWork() async throws {
+        defer { cleanup() }
+        try fake(#"""
+        if [ "$n" = 3 ]; then echo "Error: Session ID $id is already in use." >&2; exit 1; fi
+        """#, beforeInit: #"""
+        printf '%s\n' "$@" > "$(dirname "$0")/args-$n.txt"
+        while [ "$#" -gt 1 ] && [ "$1" != --session-id ]; do shift; done
+        id="$2"
+        if [ "$n" -le 2 ]; then echo "Error: Session ID $id is already in use." >&2; exit 1; fi
+        """#)
+        let chat = ClaudeChat(session: session)
+        chat.switchAgent(to: .claude, remember: false)
+        chat.send("Daily check", title: "T", onStage: nil, fresh: true)
+        await until { !chat.running }
+        #expect(runs == 2)
+        #expect(chat.messages.filter { $0.role == .user }.count == 1)
+        #expect(chat.messages.last?.role == .error)
+        chat.send("Heartbeat", title: "T", onStage: nil, fresh: true)
+        await until { !chat.running }
+        #expect(runs == 3, "a failure after init must not replay the request")
+        #expect(Set((1...3).compactMap { value("--session-id", $0) }).count == 3)
+        #expect(chat.messages.filter { $0.role == .user }.map(\.text) == ["Daily check", "Heartbeat"])
     }
 
     /// A fresh ask that waits while a run goes still starts a new conversation when it goes out.

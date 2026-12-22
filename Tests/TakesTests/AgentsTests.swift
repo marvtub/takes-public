@@ -99,6 +99,40 @@ struct AgentsTests {
         #expect(AgentRequest(prompt: "Hi").stdin == "Hi")
     }
 
+    @Test func cancellingTheCallerStopsTheAgent() async throws {
+        let f = try fake("")
+        let dir = f.seen.deletingLastPathComponent()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let script = """
+        #!/bin/bash
+        cat >/dev/null
+        trap 'touch stopped; exit 0' TERM
+        touch ready
+        while [ ! -f release ]; do sleep 0.1; done
+        """
+        try script.write(toFile: f.exe, atomically: false, encoding: .utf8)
+        let request = AgentRequest(prompt: "Wait", folder: dir, seconds: 90)
+        let task = Task {
+            await Agents.$runOverride.withValue(f.exe) { await Agents.run(request, on: .pi) }
+        }
+        func until(_ file: String) async -> Bool {
+            let deadline = Date().addingTimeInterval(30)
+            while !FileManager.default.fileExists(atPath: dir.appending(path: file).path) {
+                if Date() >= deadline { return false }
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+            return true
+        }
+        let ready = await until("ready")
+        task.cancel()
+        #expect(ready)
+        let stopped = await until("stopped")
+        #expect(stopped)
+        if !stopped { try Data().write(to: dir.appending(path: "release")) }
+        let reply = await task.value
+        #expect(reply == .failed("Cancelled."))
+    }
+
     @Test func aSlowAgentStopsAtItsTime() throws {
         let f = try fake("{}", sleep: 5)
         var r = name; r.seconds = 1

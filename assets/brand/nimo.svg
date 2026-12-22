@@ -1,0 +1,422 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1152 1152" width="1152" height="1152">
+  <!-- 6 × 6 tiles, each 160 units plus a 16 unit margin. Rasterize at 1152 square to make nimo.png. Order: NimoView.Part. -->
+  <defs>
+    <linearGradient id="metal" x2=".8" y2="1">
+      <stop stop-color="#f9faff" />
+      <stop offset=".3" stop-color="#dce4f1" />
+      <stop offset=".7" stop-color="#a5b4ce" />
+      <stop offset="1" stop-color="#677797" />
+    </linearGradient>
+    <linearGradient id="edge" x2="0" y2="1">
+      <stop stop-color="#f9fbff" />
+      <stop offset=".4" stop-color="#9eaec7" />
+      <stop offset=".65" stop-color="#566785" />
+      <stop offset="1" stop-color="#354461" />
+    </linearGradient>
+    <linearGradient id="band" x1="0" y1="1" x2=".45" y2=".05">
+      <stop stop-color="#314782" />
+      <stop offset=".5" stop-color="#5970ad" />
+      <stop offset=".86" stop-color="#8499d7" />
+      <stop offset="1" stop-color="#b9cbff" />
+    </linearGradient>
+    <radialGradient id="pad" cx=".36" cy=".31" r=".69">
+      <stop stop-color="#61779a" />
+      <stop offset=".73" stop-color="#2e426b" />
+      <stop offset="1" stop-color="#192540" />
+    </radialGradient>
+    <radialGradient id="shell" cx=".36" cy=".21" r=".8">
+      <stop stop-color="#f6faff" />
+      <stop offset=".44" stop-color="#cbdbff" />
+      <stop offset=".78" stop-color="#a0b7e5" />
+      <stop offset="1" stop-color="#7089c5" />
+    </radialGradient>
+    <radialGradient id="paw" cx=".53" cy=".25" r=".82">
+      <stop stop-color="white" />
+      <stop offset=".58" stop-color="#f4f7ff" />
+      <stop offset="1" stop-color="#a2b9e8" />
+    </radialGradient>
+    <radialGradient id="blush">
+      <stop stop-color="#ffa3a7" stop-opacity=".62" />
+      <stop offset="1" stop-color="#ffa3a7" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="ink" cx=".45" cy=".44" r=".64">
+      <stop stop-color="#0c1935" />
+      <stop offset=".68" stop-color="#172b4e" />
+      <stop offset="1" stop-color="#374d75" />
+    </radialGradient>
+    <radialGradient id="soft">
+      <stop stop-color="#36436c" stop-opacity=".32" />
+      <stop offset="1" stop-color="#36436c" stop-opacity="0" />
+    </radialGradient>
+    <g id="eye">
+      <ellipse rx="7.8" ry="11.5" fill="url(#ink)" />
+      <circle cx="2.3" cy="-5.5" r="2.1" fill="white" opacity=".55" />
+    </g>
+    <linearGradient id="lens" x2=".8" y2="1">
+      <stop stop-color="#92cfff" stop-opacity=".6" />
+      <stop offset=".42" stop-color="#d7f0ff" stop-opacity=".1" />
+      <stop offset="1" stop-color="#569df1" stop-opacity=".33" />
+    </linearGradient>
+    <linearGradient id="mint" x2=".75" y2="1">
+      <stop stop-color="#78e2ce" />
+      <stop offset=".48" stop-color="#3cbaa9" />
+      <stop offset="1" stop-color="#178083" />
+    </linearGradient>
+    <linearGradient id="paper" x2="0" y2="1">
+      <stop stop-color="#fffef4" />
+      <stop offset="1" stop-color="#e1cbab" />
+    </linearGradient>
+    <radialGradient id="cloud" cx=".36" cy=".24" r=".77">
+      <stop stop-color="#f3fcff" />
+      <stop offset=".58" stop-color="#b0daff" />
+      <stop offset="1" stop-color="#6c9df7" />
+    </radialGradient>
+    <g id="cup">
+      <rect x="12" y="65" width="29" height="51" rx="14" fill="url(#pad)" />
+      <rect x="4" y="66" width="27" height="48" rx="13" fill="url(#metal)" />
+      <rect x="2" y="66" width="26" height="47" rx="13" fill="url(#shell)" />
+      <ellipse cx="13.5" cy="89" rx="9.5" ry="17.5" fill="url(#band)" stroke="#d5e4ff" stroke-width="1.7" />
+      <path d="M8 82 Q11 73 16 75" fill="none" stroke="#e9f2ff" opacity=".8" stroke-width="1.8" stroke-linecap="round" />
+    </g>
+    <radialGradient id="sunbeam">
+      <stop stop-color="#ffe370" stop-opacity=".87" />
+      <stop offset="1" stop-color="#ffeb9c" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="honey" cx=".36" cy=".24" r=".77">
+      <stop stop-color="#fffbd3" />
+      <stop offset=".42" stop-color="#ffdf62" />
+      <stop offset="1" stop-color="#ffac33" />
+    </radialGradient>
+    <path id="starlet" d="M0-19Q3-19 6-7Q18-3 18 0Q18 3 6 6Q3 19 0 19Q-3 19-6 6Q-18 3-18 0Q-18-3-6-7Q-3-19 0-19" fill="url(#honey)" stroke="#ec9f3d" stroke-width="1.7" />
+    <linearGradient id="slate" x2=".6" y2="1">
+      <stop stop-color="#485470" />
+      <stop offset=".5" stop-color="#253554" />
+      <stop offset="1" stop-color="#101c34" />
+    </linearGradient>
+    <linearGradient id="aurora">
+      <stop stop-color="#ff89b6" />
+      <stop offset=".3" stop-color="#ffbf69" />
+      <stop offset=".62" stop-color="#81e4d7" />
+      <stop offset="1" stop-color="#ae86ff" />
+    </linearGradient>
+    <linearGradient id="roseGold" x2=".4" y2="1">
+      <stop stop-color="#ffebbc" />
+      <stop offset=".5" stop-color="#ffb79b" />
+      <stop offset="1" stop-color="#ff8597" />
+    </linearGradient>
+    <linearGradient id="amethyst" x2=".3" y2="1">
+      <stop stop-color="#f3eaff" />
+      <stop offset=".45" stop-color="#d7b6ff" />
+      <stop offset="1" stop-color="#a690fa" />
+    </linearGradient>
+  </defs>
+  <g transform="translate(16 16)" id="tile-ground">
+    <ellipse cx="80" cy="139" rx="71" ry="12" fill="url(#soft)" />
+  </g>
+  <g transform="translate(208 16)" id="tile-chin">
+    <g>
+      <ellipse cx="64" cy="119" rx="25" ry="14" fill="url(#soft)" />
+      <ellipse cx="58" cy="118" rx="15" ry="22" transform="rotate(42 58 118)" fill="url(#paw)" />
+    </g>
+  </g>
+  <g transform="translate(400 16)" id="tile-searcher">
+    <g>
+      <g>
+        <path d="M31 110 L13 135" stroke="#273b62" stroke-width="13" stroke-linecap="round" />
+        <path d="M29 112 L15 132" stroke="#546d9f" stroke-width="5" stroke-linecap="round" />
+        <path d="M33 106 L29 112" stroke="#ffb644" stroke-width="14" />
+        <circle cx="53" cy="87" r="28" fill="url(#lens)" stroke="#1c3869" stroke-width="7" />
+        <circle cx="53" cy="86" r="27" fill="none" stroke="#6797d2" stroke-width="3" />
+        <path d="M34 82 Q37 70 49 67" fill="none" stroke="white" stroke-width="5" stroke-linecap="round" />
+        <ellipse cx="25" cy="125" rx="16" ry="12" fill="url(#paw)" transform="rotate(-23 25 125)" />
+      </g>
+    </g>
+  </g>
+  <g transform="translate(592 16)" id="tile-specs">
+    <g fill="url(#lens)" stroke="#142343" stroke-width="6.8">
+      <circle cx="53" cy="88" r="22.7" />
+      <circle cx="107" cy="88" r="22.7" />
+      <path d="M75 85 Q80 80 85 85 M30 82 L15 78 M130 82 L136 79" fill="none" stroke-linecap="round" />
+      <path d="M38 85 Q40 76 48 74 M92 85 Q94 76 102 74" stroke="white" fill="none" stroke-width="4" stroke-linecap="round" />
+    </g>
+  </g>
+  <g transform="translate(784 16)" id="tile-bulb">
+    <g>
+      <circle cx="124" cy="32" r="46" fill="url(#sunbeam)" />
+      <g transform="rotate(12 124 40)">
+        <path d="M124 3V-3M146 12L151 7M102 12L97 7M96 32H89M152 32H159" fill="none" stroke="#ffb02f" stroke-width="4.8" stroke-linecap="round" />
+        <rect x="115" y="46" width="18" height="16" rx="6" fill="url(#band)" />
+        <path d="M117 55H131" stroke="#e7f2ff" stroke-width="3" />
+        <path d="M115 50C115 43 103 41 103 30A21 21 0 1 1 145 30C145 41 133 43 133 50Z" fill="url(#honey)" stroke="#e99b2b" stroke-width="2.6" />
+        <path d="M112 27 Q113 20 120 18 M124 49V37L118 31M124 37L130 31" fill="none" stroke="#fffde1" stroke-width="4" stroke-linecap="round" />
+      </g>
+    </g>
+  </g>
+  <g transform="translate(976 16)" id="tile-bubble0">
+    <circle cx="105" cy="55" r="5" fill="url(#cloud)" />
+  </g>
+  <g transform="translate(16 208)" id="tile-bubble1">
+    <circle cx="117" cy="42" r="8" fill="url(#cloud)" />
+  </g>
+  <g transform="translate(208 208)" id="tile-bubble2">
+    <circle cx="135" cy="21" r="15" fill="url(#cloud)" />
+  </g>
+  <g transform="translate(400 208)" id="tile-band0">
+    <g>
+      <use transform="translate(161 0) scale(-.84 1) rotate(13 20 90)" xlink:href="#cup" />
+    </g>
+  </g>
+  <g transform="translate(592 208)" id="tile-band1">
+    <g>
+      <path d="M24 89 C27 59 51 42 79 42 Q118 41 138 79" fill="none" stroke="#273c69" stroke-width="13" stroke-linecap="round" />
+      <path d="M22 86 C25 57 51 39 79 39 Q118 38 138 78" fill="none" stroke="url(#band)" stroke-width="10" stroke-linecap="round" />
+      <path d="M23 69 C43 23 112 22 135 66" fill="none" stroke="#e2ecff" stroke-width="2" />
+      <path d="M136 73 Q143 89 144 99" stroke="url(#pad)" stroke-width="10" fill="none" stroke-linecap="round" />
+      <ellipse cx="32" cy="92" rx="22" ry="32" fill="url(#soft)" />
+      <use transform="translate(2 2) rotate(16 22 90)" xlink:href="#cup" />
+    </g>
+  </g>
+  <g transform="translate(784 208)" id="tile-book">
+    <g>
+      <g>
+        <g>
+          <path d="M23 94 Q50 87 80 107 Q104 88 137 94 L133 137 Q102 136 80 149 Q58 136 27 137Z" fill="#196a75" />
+          <path d="M27 89 Q53 85 80 102 Q109 84 133 89 L132 131 80 144 28 131Z" fill="url(#paper)" />
+          <path d="M19 95 Q50 93 80 111 Q112 93 141 95 L136 140 Q109 139 80 151 Q51 139 24 140Z" fill="url(#mint)" stroke="#217778" stroke-width="2.5" />
+          <path d="M80 112V149" stroke="#1c7075" stroke-width="6" />
+          <path d="M38 106 Q54 108 66 115 M39 114 L54 118" fill="none" stroke="#c0f9e3" stroke-width="3.5" stroke-linecap="round" />
+          <path d="M116 95 L115 115 109 111 103 118 105 99" fill="#ffb347" />
+          <ellipse cx="24" cy="124" rx="13" ry="12" fill="url(#paw)" />
+          <ellipse cx="136" cy="124" rx="13" ry="12" fill="url(#paw)" />
+        </g>
+      </g>
+    </g>
+  </g>
+  <g transform="translate(976 208)" id="tile-page">
+    <path d="M80 105 Q94 90 131 87 L128 120 Q96 122 80 142Z" fill="url(#paper)" stroke="#c2b89e" stroke-width="1.2" />
+  </g>
+  <g transform="translate(16 400)" id="tile-desk">
+    <g>
+      <ellipse cx="101" cy="143" rx="65" ry="10" fill="url(#soft)" />
+      <path d="M45 134 L106 121 152 134 105 148 Q101 149 96 148 L50 141 Q45 140 45 134Z" fill="url(#edge)" />
+      <path d="M46 134 L97 122 149 131 103 144 47 136 Q44 135 46 134Z" fill="#d5dce9" />
+      <path d="M63 131 L102 124 144 131 107 141 61 134Z" fill="#516281" />
+      <path d="M70 133 L103 126 M78 135 L103 130 M87 137 L104 132" stroke="#9caecb" stroke-width="2" />
+    </g>
+  </g>
+  <g transform="translate(208 400)" id="tile-lid">
+    <g>
+      <path d="M86 141 L95 98 Q96 94 100 93 L153 88 Q158 88 157 93 L148 135 L101 147Z" fill="#687b9c" />
+      <path d="M88 141 L98 98 Q99 94 103 94 L153 89 Q158 89 157 94 L148 134 Q148 136 145 137 L103 146 Q99 147 88 141Z" fill="url(#metal)" stroke="#b6c4d7" stroke-width="1" />
+      <path d="M100 97 Q101 95 104 95 L153 90" stroke="white" stroke-width="1.6" fill="none" />
+      <path d="M119 111 Q120 109 122 110 L131 115 Q133 116 130 118 L119 124 Q116 125 117 122Z" fill="#f9fcff" opacity=".95" />
+    </g>
+  </g>
+  <g transform="translate(400 400)" id="tile-farhand">
+    <g>
+      <ellipse cx="98" cy="125" rx="13" ry="8.5" fill="url(#paw)" transform="rotate(16 98 125)" />
+    </g>
+  </g>
+  <g transform="translate(592 400)" id="tile-nearhand">
+    <g>
+      <ellipse cx="61" cy="133" rx="22" ry="7" fill="url(#soft)" />
+      <path d="M38 115 Q41 111 53 114 L72 120 C84 125 82 136 71 136 Q53 137 42 129 Q34 124 38 115Z" fill="url(#paw)" />
+    </g>
+  </g>
+  <g transform="translate(784 400)" id="tile-slate">
+    <g>
+      <g transform="translate(10 4) rotate(-7 106 124)">
+        <rect x="59" y="106" width="89" height="48" rx="7" fill="url(#slate)" stroke="#101c34" stroke-width="2" />
+        <path d="M72 107H84L77 118H65ZM96 107H108L101 118H89ZM120 107H132L125 118H113Z" fill="#fcfcff" />
+        <path d="M62 121H145" stroke="#899cc0" stroke-width="2" />
+        <path d="M98 128Q98 125 101 127L115 135Q118 137 115 139L101 147Q98 149 98 146Z" fill="white" />
+        <circle cx="62" cy="105" r="5" fill="#a1b6d6" stroke="#243654" stroke-width="2" />
+        <ellipse cx="60" cy="138" rx="14" ry="10" fill="url(#paw)" transform="rotate(16 60 138)" />
+        <ellipse cx="147" cy="133" rx="11" ry="11" fill="url(#paw)" />
+      </g>
+    </g>
+  </g>
+  <g transform="translate(976 400)" id="tile-clap">
+    <g transform="translate(10 4) rotate(-7 106 124)">
+      <g>
+        <rect x="57" y="92" width="92" height="14" rx="3.5" fill="url(#slate)" />
+        <path d="M65 93H77L85 105H73ZM89 93H101L109 105H97ZM113 93H125L133 105H121Z" fill="#fcfcff" />
+      </g>
+    </g>
+  </g>
+  <g transform="translate(16 592)" id="tile-cut">
+    <g>
+      <g transform="rotate(-10 72 43)">
+        <path d="M41 14L60 27L75 3L92 27L111 12L103 48Q74 42 48 50Z" fill="url(#honey)" stroke="#eaa139" stroke-width="3" stroke-linejoin="round" />
+        <g fill="#ffbd43">
+          <circle cx="41" cy="14" r="5" />
+          <circle cx="75" cy="4" r="5" />
+          <circle cx="111" cy="12" r="5" />
+        </g>
+        <path d="M75 19l9 12-9 10-9-10z" fill="#fa5867" />
+        <path d="M53 42q22-5 44-1" fill="none" stroke="#fff4af" stroke-width="4" stroke-linecap="round" />
+      </g>
+    </g>
+  </g>
+  <g transform="translate(208 592)" id="tile-board">
+    <g>
+      <g transform="rotate(-10 72 43)">
+        <path d="M41 14L60 27L75 3L92 27L111 12L103 48Q74 42 48 50Z" fill="url(#mint)" stroke="#23888e" stroke-width="3" stroke-linejoin="round" />
+        <g fill="#35b3ac">
+          <circle cx="41" cy="14" r="5" />
+          <circle cx="75" cy="4" r="5" />
+          <circle cx="111" cy="12" r="5" />
+        </g>
+        <path d="M75 19l9 12-9 10-9-10z" fill="#fff6a1" />
+        <path d="M53 42q22-5 44-1" fill="none" stroke="#fff4af" stroke-width="4" stroke-linecap="round" />
+      </g>
+    </g>
+  </g>
+  <g transform="translate(400 592)" id="tile-draft">
+    <g>
+      <g transform="rotate(-10 72 43)">
+        <path d="M41 14L60 27L75 3L92 27L111 12L103 48Q74 42 48 50Z" fill="url(#cloud)" stroke="#628edb" stroke-width="3" stroke-linejoin="round" />
+        <g fill="#81abff">
+          <circle cx="41" cy="14" r="5" />
+          <circle cx="75" cy="4" r="5" />
+          <circle cx="111" cy="12" r="5" />
+        </g>
+        <path d="M75 19l9 12-9 10-9-10z" fill="white" />
+        <path d="M53 42q22-5 44-1" fill="none" stroke="#fff4af" stroke-width="4" stroke-linecap="round" />
+      </g>
+    </g>
+  </g>
+  <g transform="translate(592 592)" id="tile-post">
+    <g>
+      <g transform="rotate(-10 72 43)">
+        <path d="M41 14L60 27L75 3L92 27L111 12L103 48Q74 42 48 50Z" fill="url(#roseGold)" stroke="#e97758" stroke-width="3" stroke-linejoin="round" />
+        <g fill="#ff926e">
+          <circle cx="41" cy="14" r="5" />
+          <circle cx="75" cy="4" r="5" />
+          <circle cx="111" cy="12" r="5" />
+        </g>
+        <path d="M75 41C73 39 61 33 61 26C61 18 71 17 75 23C79 17 89 18 89 26C89 33 77 39 75 41" fill="#da2350" />
+        <path d="M53 42q22-5 44-1" fill="none" stroke="#fff4af" stroke-width="4" stroke-linecap="round" />
+      </g>
+    </g>
+  </g>
+  <g transform="translate(784 592)" id="tile-style">
+    <g>
+      <g transform="rotate(-10 72 43)">
+        <path d="M41 14L60 27L75 3L92 27L111 12L103 48Q74 42 48 50Z" fill="url(#amethyst)" stroke="#9772df" stroke-width="3" stroke-linejoin="round" />
+        <g fill="#b08afa">
+          <circle cx="41" cy="14" r="5" />
+          <circle cx="75" cy="4" r="5" />
+          <circle cx="111" cy="12" r="5" />
+        </g>
+        <path d="M75 14Q77 26 90 29Q77 31 75 43Q72 31 60 29Q72 26 75 14" fill="#fff7ad" stroke="#8054d9" stroke-width="2.5" />
+        <path d="M53 42q22-5 44-1" fill="none" stroke="#fff4af" stroke-width="4" stroke-linecap="round" />
+      </g>
+    </g>
+  </g>
+  <g transform="translate(976 592)" id="tile-left">
+    <g>
+      <g transform="translate(11 104) rotate(-17 27 19)">
+        <g>
+          <rect width="56" height="42" rx="6" fill="#a284fb" stroke="white" stroke-width="4" />
+          <circle cx="27" cy="14" r="7" fill="#ffe3c3" />
+          <path d="M12 37Q13 19 27 22Q43 19 44 37Z" fill="#f6eeff" />
+        </g>
+      </g>
+      <ellipse cx="13" cy="137" rx="10" ry="9" fill="url(#paw)" />
+    </g>
+  </g>
+  <g transform="translate(16 784)" id="tile-right">
+    <g>
+      <g transform="translate(94 104) rotate(17 27 19)">
+        <g>
+          <rect width="56" height="42" rx="6" fill="#ffab70" stroke="white" stroke-width="4" />
+          <circle cx="37" cy="13" r="7" fill="#fff8ac" />
+          <path d="M4 37L21 16 42 37Z" fill="#a84855" />
+        </g>
+      </g>
+      <ellipse cx="146" cy="137" rx="10" ry="9" fill="url(#paw)" />
+    </g>
+  </g>
+  <g transform="translate(208 784)" id="tile-center">
+    <g>
+      <g transform="translate(47 104)">
+        <g>
+          <rect width="66" height="47" rx="6" fill="#6ad3da" stroke="#24767d" stroke-width="5" />
+          <circle cx="48" cy="13" r="7" fill="#fff3a7" />
+          <path d="M4 39L23 14 42 39Z" fill="#fff" />
+          <path d="M25 42L44 24 61 42Z" fill="#208890" />
+        </g>
+      </g>
+    </g>
+  </g>
+  <g transform="translate(400 784)" id="tile-note">
+    <g>
+      <g transform="rotate(7 109 118)">
+        <path d="M77 88H126L140 102V149Q140 154 134 154H77Q72 154 72 149V93Q72 88 77 88Z" fill="#fff3cd" stroke="#d8a148" stroke-width="4" stroke-linejoin="round" />
+        <path d="M125 89V103H139" fill="#f8cc6f" stroke="#d8a148" stroke-width="3" />
+        <path d="M84 105H112M84 116H124" stroke="#986324" stroke-width="5" stroke-linecap="round" />
+      </g>
+      <ellipse cx="69" cy="130" rx="13" ry="10" fill="url(#paw)" />
+    </g>
+  </g>
+  <g transform="translate(592 784)" id="tile-ink">
+    <g transform="rotate(7 109 118)">
+      <path d="M84 138Q94 116 97 133T107 133T118 134L130 133" stroke="#3865b0" stroke-width="5" fill="none" stroke-linecap="round" />
+    </g>
+  </g>
+  <g transform="translate(784 784)" id="tile-pencil">
+    <g>
+      <g transform="rotate(30 132 127)">
+        <rect x="119" y="56" width="21" height="57" rx="3" fill="url(#honey)" stroke="#aa651b" stroke-width="3" />
+        <path d="M119 113L130 132 140 113Z" fill="#e9b888" stroke="#ab6d3c" stroke-width="2" />
+        <path d="M125 124L130 133 135 124Z" fill="#223355" />
+        <rect x="119" y="49" width="21" height="13" rx="5" fill="#ff8791" />
+        <path d="M118 63H141" stroke="#7485a7" stroke-width="6" />
+        <path d="M125 70V109" stroke="#fff3ae" stroke-width="4" />
+      </g>
+    </g>
+  </g>
+  <g transform="translate(976 784)" id="tile-wand">
+    <g>
+      <path d="M100 138L139 80" stroke="#7457b8" stroke-width="11" stroke-linecap="round" />
+      <path d="M128 94L138 80" stroke="#fff0c7" stroke-width="10" />
+      <ellipse cx="106" cy="132" rx="15" ry="11" fill="url(#paw)" />
+      <g transform="translate(140 72) scale(1.3)">
+        <use xlink:href="#starlet" />
+      </g>
+    </g>
+  </g>
+  <g transform="translate(16 976)" id="tile-aura">
+    <g>
+      <path d="M11 110C-18 20 111 -31 150 66" fill="none" stroke="url(#aurora)" stroke-linecap="round" stroke-width="13" />
+      <path d="M11 110C-18 20 111 -31 150 66" fill="none" stroke="#fff" opacity=".8" stroke-linecap="round" stroke-width="3" />
+    </g>
+  </g>
+  <g transform="translate(208 976)" id="tile-starA">
+    <g transform="translate(31 40) scale(.72)">
+      <use xlink:href="#starlet" />
+    </g>
+  </g>
+  <g transform="translate(400 976)" id="tile-starB">
+    <g transform="translate(12 80) scale(.48)">
+      <use xlink:href="#starlet" />
+    </g>
+  </g>
+  <g transform="translate(592 976)" id="tile-starC">
+    <g transform="translate(138 25) scale(.54)">
+      <use xlink:href="#starlet" />
+    </g>
+  </g>
+  <g transform="translate(784 976)" id="tile-cheeks">
+    <g>
+      <ellipse cx="41" cy="103" rx="12" ry="7" fill="url(#blush)" />
+      <ellipse cx="119" cy="103" rx="12" ry="7" fill="url(#blush)" />
+    </g>
+  </g>
+  <g transform="translate(976 976)" id="tile-eye">
+    <g>
+      <use transform="translate(80 80)" xlink:href="#eye" />
+    </g>
+  </g>
+</svg>

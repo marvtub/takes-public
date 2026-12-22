@@ -986,10 +986,10 @@ final class PhoneServer: PhoneHandler, @unchecked Sendable {
                 let a = Self.attributes(u)
                 let kind = Self.kind(u)
                 let rel = "\(folder)/\(u.lastPathComponent)"
+                let model = folder == "generated" ? MadeWith.label(for: u) : nil
                 files.append(PhoneFile(path: u.standardizedFileURL.path, name: u.lastPathComponent, folder: folder,
-                                       kind: kind, size: a.size, modified: a.modified ?? Date(),
-                                       model: folder == "generated" ? MadeWith.label(for: u) : nil,
-                                       change: kind == "image" ? Higgsfield.imageDraft(rel) : nil,
+                                       kind: kind, size: a.size, modified: a.modified ?? Date(), model: model,
+                                       change: kind == "image" ? Higgsfield.imageDraft(rel, model: model) : nil,
                                        final: kind == "image" && Higgsfield.isDraft(u) ? Higgsfield.finalAsk(rel) : nil))
             }
         }

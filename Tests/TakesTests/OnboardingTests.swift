@@ -77,6 +77,23 @@ extension ChatRunTests {
             #expect(saved.map(\.file) == [take.file] && saved.first?.keeper == true)
         }
 
+        @Test func sidebarHighlightsOnlyVisibleHome() throws {
+            defer { cleanup() }
+            let app = try fresh()
+            app.chooseMode(.record)
+            #expect(!app.homeSelected)
+            app.showHome()
+            #expect(app.homeSelected && app.library.projects.isEmpty)
+            app.board = .styles
+            #expect(!app.homeSelected)
+            app.showHome()
+            #expect(app.homeSelected && app.library.projects.isEmpty)
+            _ = try #require(app.startFromHome(text: "A script"))
+            #expect(!app.homeSelected)
+            app.showHome()
+            #expect(app.homeSelected && app.library.sessions.count == 1)
+        }
+
         @Test func homeWaitsForWordsAndContinuesWithoutARecap() throws {
             defer { cleanup() }
             let app = try fresh()

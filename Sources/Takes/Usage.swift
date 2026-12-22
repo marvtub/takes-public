@@ -340,6 +340,7 @@ struct UsageAskLayer: View {
         }
         .animation(Theme.spring, value: usage.asking)
         .allowsHitTesting(usage.asking)  // on its way out it takes no clicks, like OnboardingLayer
+        .menuLayer(usage.asking)
     }
 }
 

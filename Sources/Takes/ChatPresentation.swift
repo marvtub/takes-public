@@ -247,30 +247,8 @@ struct ChatAccessoryReplacement: Layout {
     }
 }
 
-/// The native field's bounds identify its editor as soon as AppKit changes the responder.
-struct ChatFieldFocus: NSViewRepresentable {
-    @MainActor private static let markers = NSHashTable<Marker>.weakObjects()
-
-    final class Marker: NSView {
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            if window != nil { ChatFieldFocus.markers.add(self) }
-            else { ChatFieldFocus.markers.remove(self) }
-        }
-    }
-
-    func makeNSView(context: Context) -> Marker { Marker() }
-    func updateNSView(_ marker: Marker, context: Context) {}
-
-    @MainActor static func owns(_ responder: NSResponder?) -> Bool {
-        guard let editor = responder as? NSTextView, editor.isEditable, let window = editor.window else { return false }
-        // AppKit reuses the field editor when focus moves between text fields in a window.
-        let field = (editor.delegate as? NSTextField).map { $0 as NSView } ?? editor
-        let center = field.convert(CGPoint(x: field.bounds.midX, y: field.bounds.midY), to: nil)
-        return markers.allObjects.contains {
-            $0.window === window && !$0.isHiddenOrHasHiddenAncestor && $0.convert($0.bounds, to: nil).contains(center)
-        }
-    }
+enum ChatFieldFocus {
+    @MainActor static func owns(_ responder: NSResponder?) -> Bool { responder is ChatEditor.Input }
 }
 
 extension View {

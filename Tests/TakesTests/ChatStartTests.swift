@@ -39,22 +39,25 @@ extension ChatRunTests {
         #expect(chat.warmPID != nil)
     }
 
-    /// A stop while the process is still starting stops the run as soon as it starts.
+    /// Stop during setup settles before the disk returns. Only the next ask starts a process.
     @Test func aStopWhileStartingStopsTheRun() async throws {
         defer { cleanup() }
-        try fake("if [ $n = 1 ]; then \(gate); fi")
+        try fake("")
         let (release, _) = stalledStart()
-        defer { release(); ClaudeChat.startProbe = nil; openGate() }
+        defer { release(); ClaudeChat.startProbe = nil }
         let chat = ClaudeChat(session: session)
         chat.send("Find posts", title: "T", onStage: nil)
         chat.heal(force: true)  // the phone asks: a starting run is not dead
         #expect(chat.running)
         chat.stop()
-        #expect(chat.running, "it ends with its process")
-        release()
-        await until { !chat.running }
+        #expect(!chat.running)
         #expect(chat.messages.last?.text == "Stopped.")
         #expect(chat.queued.isEmpty)
+        chat.send("Only the new ask", title: "T", onStage: nil)
+        release()
+        await until { !chat.running }
+        #expect(!chat.running && runs == 1)
+        #expect(ask(1)?.contains("Only the new ask") == true)
     }
 
     /// A steer while the process starts: the run ends at its start and the steer goes next.

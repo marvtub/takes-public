@@ -544,8 +544,8 @@ enum BoardChromeTable {
         // The start panel sits in the middle of its pane, between two spacers: nothing to sum.
         "start": B.Board(
             root: B.Root(children: []),
-            regions: ["middle": B.Region(ids: ["start.hero", "start.actions"], spacing: [24]),
-                      "foot": B.Region(ids: ["start.continue"], spacing: [24])]),
+            regions: ["middle": B.Region(ids: ["start.hero", "start.actions", "start.continue"], spacing: [24]),
+                      "foot": B.Region(ids: [], spacing: [24])]),
         // The session header: title and meta on the left, tabs and actions on the right.
         "session": B.Board(
             root: B.Root(axis: .horizontal, children: [.region("left"), .region("right")], spacing: [12], loose: true),

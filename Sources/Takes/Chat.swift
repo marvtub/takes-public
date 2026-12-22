@@ -164,6 +164,8 @@ final class StreamLines: @unchecked Sendable {
 /// line means is the agent's own (ChatAdapter in Agents/ChatAdapters.swift).
 struct ChatParser {
     var messages: [ChatMessage]
+    var nimo: NimoSignals?
+    var receivedEvent = false
     var started = false
     var finished = false
     /// Claude Code: background tasks (agents, Bash) still running. Their end starts a turn by itself.
@@ -191,6 +193,7 @@ struct ChatParser {
         guard let data = line.data(using: .utf8),
               let o = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let type = o["type"] as? String else { return }
+        receivedEvent = true
         // A subagent's own steps: the panel shows only the call that started it.
         if let parent = o["parent_tool_use_id"] as? String, !parent.isEmpty { return }
         let a: any ChatAdapter = adapter ?? (type.contains(".") ? CodexAdapter() : ClaudeAdapter())
@@ -309,6 +312,8 @@ final class ClaudeChat {
     /// after a launch). The note stays in the conversation, so its end needs a note too.
     @ObservationIgnored private var lookNoted: Bool?
     @ObservationIgnored private var parser: ChatParser?
+    let celebration = NimoCelebration()
+    private(set) var homeRequest = false
     @ObservationIgnored private var stderr = Data()
 
     nonisolated static func file(_ session: URL) -> URL { session.appending(path: ".claude-chat.json") }
@@ -643,6 +648,7 @@ final class ClaudeChat {
     /// like the terminal, Return queues; ⌘Return steers). Saved with the log (2026-10-03).
     /// Files dragged or pasted in, sent with the next message (ChatAttach). Not saved.
     var attachments: [URL] = []
+    var pendingImages = 0
 
     /// The message box's text, not sent yet. It lives here, not in the view, so a tab or session
     /// switch never loses it; it goes to disk 2 s after the last key, or at once with saveDraft().
@@ -667,6 +673,7 @@ final class ClaudeChat {
     struct QueueItem: Identifiable, Equatable {
         let id = UUID()
         let text: String
+        var fromHome = false
     }
 
     private(set) var queuedItems: [QueueItem] = [] {
@@ -678,7 +685,7 @@ final class ClaudeChat {
 
     var queued: [String] {
         get { queuedItems.map(\.text) }
-        set { queuedItems = newValue.map(QueueItem.init(text:)) }
+        set { queuedItems = newValue.map { QueueItem(text: $0) } }
     }
 
     @discardableResult
@@ -747,6 +754,15 @@ final class ClaudeChat {
     /// The user pressed Stop, and nothing ran since: a job's end waits for his next message.
     var stoppedByYou: Bool { stopped }
 
+    /// Display earlier Home turns only in an empty thread. Send just once, with the transcript as background.
+    func sendFromHome(_ message: String, title: String, shown: String?, history: HomeConversation?) {
+        if let history, !running, messages.isEmpty {
+            messages = history.messages
+        }
+        if !running, exePath == nil, let shown { append(ChatMessage(role: .user, text: shown)) }
+        send(message, title: title, onStage: nil, shown: shown, fromHome: true)
+    }
+
     /// `now`: stop the run and go on with this message (steer). Otherwise it waits its turn.
     /// `origin`: where on his phone the user sent it from (Phone.origin); nil from the Mac.
     /// `shown`: what the panel shows for a button's ask; Claude gets `text`, the instructions.
@@ -754,7 +770,7 @@ final class ClaudeChat {
     /// `fresh`: a board's own run (the Site climb) starts a new conversation that gets a recap of the
     /// panel. One long conversation carried 150k+ tokens into every run (2026-11-05).
     func send(_ text: String, title: String, onStage: URL?, now: Bool = false, origin: String? = nil, shown: String? = nil,
-              notes: [ChatMessage] = [], fresh: Bool = false) {
+              notes: [ChatMessage] = [], fresh: Bool = false, fromHome: Bool = false) {
         var text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         let shown = shown ?? text
@@ -768,7 +784,7 @@ final class ClaudeChat {
         // /compact must be the whole message: as a steer it would become "I interrupted you.
         // /compact", which Claude reads as text and nothing compacts (2026-10-03).
         if running && (!now || compacting || Self.isCompact(text)) {
-            queuedItems.append(QueueItem(text: text))
+            queuedItems.append(QueueItem(text: text, fromHome: fromHome))
             if fresh { freshNext = true }
             return
         }
@@ -799,20 +815,23 @@ final class ClaudeChat {
             return
         }
         if notes.isEmpty { append(ChatMessage(role: .user, text: shown)) } else { notes.forEach(append) }
-        run(text, claude: claude, title: title, onStage: onStage, fresh: fresh)
+        run(text, claude: claude, title: title, onStage: onStage, fresh: fresh, fromHome: fromHome)
     }
 
     /// Claude Code deletes old conversations (after 30 days by default), and one made in another
     /// folder cannot be resumed here. Then start a new one and hand it what the panel shows.
-    private var lastAsk: (text: String, title: String, onStage: URL?)?
+    private var lastAsk: (text: String, title: String, onStage: URL?, recovered: Bool, actions: [String]?)?
     /// Where the newest message came from when the user sent it from his phone, told to Claude with
     /// each run: else it takes him to be at this panel and misreads "this" (2026-10-03).
     private var origin: String?
 
-    /// `note`: a recap for a new conversation, told in front of the ask. `fresh`: start a new conversation.
-    private func run(_ text: String, claude: String, title: String, onStage: URL?, note: String? = nil, fresh: Bool = false) {
-        var note = note
-        if fresh, log.started, !Self.isCompact(text) {
+    /// `fresh`: start a new conversation with a recap. A rejected launch can recover just once.
+    private func run(_ text: String, claude: String, title: String, onStage: URL?, fresh: Bool = false,
+                     fromHome: Bool = false, recovered: Bool = false) {
+        var note: String?
+        follow()
+        // A failed launch can reserve the ID before the first init event (2026-12-22).
+        if fresh, !Self.isCompact(text) {
             // The log stays (pending, draft, actions, agent, messages): only the conversation is new.
             let old = log.conversation
             log.conversation = UUID().uuidString.lowercased()
@@ -821,10 +840,11 @@ final class ClaudeChat {
             log.context = nil
             context = nil
             Self.forgetRules(root: Self.libraryRoot, conversation: old)
-            note = "This is a new conversation for this run. The panel showed before it:\n" + Self.recap(messages.dropLast())
+            let prior = messages.lastIndex { $0.role == .user || $0.isJobNote } ?? messages.endIndex
+            let recap = Self.recap(messages[..<prior])
+            if !recap.isEmpty { note = "This is a new conversation for this run. The panel showed before it:\n" + recap }
         }
-        follow()
-        lastAsk = (text, title, onStage)
+        lastAsk = (text, title, onStage, recovered, log.actions)
         unread = false
         stopped = false
         deadSince = nil
@@ -836,6 +856,8 @@ final class ClaudeChat {
             awake = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .idleSystemSleepDisabled], reason: "Takes is working")
         }
         parser = ChatParser(messages, context: context, adapter: agent.adapter)
+        homeRequest = fromHome
+        if fromHome || boardName == "start" { parser?.nimo = NimoSignals() }
         stderr = Data()
 
         let agent = self.agent
@@ -964,8 +986,8 @@ final class ClaudeChat {
     /// What the process said, or its end, before its start reached the main thread: handled once
     /// the run has its process, in order.
     @ObservationIgnored private var early = Early()
-    /// The process a start made, for a quit that comes before the start reaches the main thread.
-    @ObservationIgnored private let spawned = Spawned()
+    /// One handoff per launch. A stopped launch cannot claim the next turn's process.
+    @ObservationIgnored private var spawned: Spawned?
     /// Main-thread time spent attaching started processes, for ChatStartBench.
     @ObservationIgnored private(set) var startMainMs = 0.0
 
@@ -977,8 +999,20 @@ final class ClaudeChat {
     final class Spawned: @unchecked Sendable {
         private let lock = NSLock()
         private var process: Process?
-        func set(_ p: Process?) { lock.withLock { process = p } }
-        func take() -> Process? { lock.withLock { defer { process = nil }; return process } }
+        private var cancelled = false
+        var pending: Bool { lock.withLock { !cancelled } }
+
+        func accept(_ p: Process) -> Bool {
+            lock.withLock {
+                guard !cancelled else { return false }
+                process = p
+                return true
+            }
+        }
+
+        func cancel() -> Process? {
+            lock.withLock { cancelled = true; return process }
+        }
     }
 
     /// One run's start, as the main thread hands it off.
@@ -1016,16 +1050,18 @@ final class ClaudeChat {
 
     private func launch(_ s: ChatStart, gen: Int, reuse: WarmClaude?) {
         let reuseKey = reuse.flatMap { $0.process.isRunning ? $0.key : nil }
-        let spawned = self.spawned
+        let launch = Spawned()
+        spawned = launch
         Self.starter.async { [weak self] in
             Self.startProbe?(Thread.isMainThread)
+            guard launch.pending else { return }
             let ready = Self.prepare(s)
+            guard launch.pending else { return }
             if let reuseKey, ready.key == reuseKey {
                 DispatchQueue.main.async { self?.started(gen, s, ready, .reuse) }
                 return
             }
-            let result = Self.spawn(s, ready, gen: gen, chat: self)
-            if case .new(let p, _, _, _, _) = result { spawned.set(p) }
+            let result = Self.spawn(s, ready, gen: gen, chat: self, launch: launch)
             DispatchQueue.main.async { self?.started(gen, s, ready, result) }
         }
     }
@@ -1053,7 +1089,7 @@ final class ClaudeChat {
         return Ready(args: args, env: env, key: key)
     }
 
-    nonisolated private static func spawn(_ s: ChatStart, _ r: Ready, gen: Int, chat: ClaudeChat?) -> Started {
+    nonisolated private static func spawn(_ s: ChatStart, _ r: Ready, gen: Int, chat: ClaudeChat?, launch: Spawned) -> Started {
         if let error = r.error { return .failed(error) }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: s.exe)
@@ -1069,6 +1105,13 @@ final class ClaudeChat {
         let lines = StreamLines()
         handlers(p, output: output, errors: errors, lines: lines, gen: gen, chat: chat)
         do { try p.run() } catch { return .failed(error) }
+        // Make Stop possible even if writing a long prompt blocks. If Stop won the race,
+        // close the pipe without ever giving the agent the cancelled request.
+        guard launch.accept(p) else {
+            try? input.fileHandleForWriting.close()
+            AgentCommands.stopAgent(p)
+            return .failed(CancellationError())
+        }
         if s.canWarm {
             // A failed write: the process is gone, and its end settles the run.
             _ = Warm.write(Warm.line(s.ask), to: input.fileHandleForWriting)
@@ -1084,7 +1127,6 @@ final class ClaudeChat {
     private func started(_ gen: Int, _ s: ChatStart, _ r: Ready, _ result: Started) {
         let t0 = CACurrentMediaTime()
         defer { startMainMs += (CACurrentMediaTime() - t0) * 1000 }
-        if case .new = result { _ = spawned.take() }
         guard generation == gen, starting == gen, running else {
             // A reset or a quit came first: the new process is not this chat's any more.
             if case .new(let p, let input, let output, let errors, _) = result {
@@ -1097,6 +1139,7 @@ final class ClaudeChat {
             return
         }
         starting = nil
+        spawned = nil
         switch result {
         case .reuse:
             // The open process takes the message. If it went away meanwhile, a new one starts.
@@ -1207,37 +1250,25 @@ final class ClaudeChat {
     }
 
     func stop() {
+        celebration.clear()
         steer = nil; queued = []; cancelResume(); stopped = true; freshNext = false
+        // A slow file or model lookup must not keep Stop waiting or send the ask later.
+        if starting != nil {
+            dropWarm()
+            end(detach())
+            finish(status: SIGTERM, killed: true)
+            return
+        }
         end(process)
         heal(force: true)
     }
 
-    /// SIGTERM; a process that still runs 5 s later gets SIGKILL, and so does what it started.
+    /// Stop the CLI and the exact process tree it started. Children may hold our pipes or ignore
+    /// TERM, so keep their start identities and escalate quickly without touching other agents.
     private func end(_ p: Process?) {
         guard let p, p.isRunning else { return }
         if warm?.process === p { forgetWarm() }
-        p.terminate()
-        let pid = p.processIdentifier
-        DispatchQueue.global().asyncAfter(deadline: .now() + 5) {
-            guard p.isRunning, p.processIdentifier == pid else { return }
-            for child in Self.descendants(pid) { kill(child, SIGKILL) }
-            kill(pid, SIGKILL)
-        }
-    }
-
-    /// Every process below `pid`, children first.
-    nonisolated static func descendants(_ pid: pid_t) -> [pid_t] {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
-        p.arguments = ["-P", String(pid)]
-        let out = Pipe()
-        p.standardOutput = out
-        p.standardError = FileHandle.nullDevice
-        guard (try? p.run()) != nil else { return [] }
-        let data = out.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        let kids = String(decoding: data, as: UTF8.self).split(separator: "\n").compactMap { pid_t($0) }
-        return kids.flatMap { descendants($0) + [$0] }
+        AgentCommands.stopAgent(p)
     }
 
     /// Reads what a pipe holds now and stops at the first empty read, never waiting for its end.
@@ -1284,7 +1315,8 @@ final class ClaudeChat {
 
     /// Lets go of the running process: its output and its end no longer reach this chat.
     private func detach() -> Process? {
-        let p = process
+        let p = process ?? spawned?.cancel()
+        spawned = nil
         process = nil
         if let p, warm?.process === p { forgetWarm() }
         p?.terminationHandler = nil
@@ -1330,7 +1362,7 @@ final class ClaudeChat {
     func quit() {
         saveDraft()
         // A run still starting: its process, if the start made one by now. A start stuck on a file
-        // does not hold the quit for long; a process it makes later ends with Takes' end of its input.
+        // does not hold the quit for long. Detaching cancels a launch that has not written its ask.
         let pending = starting != nil
         if pending {
             let done = DispatchSemaphore(value: 0)
@@ -1340,7 +1372,7 @@ final class ClaudeChat {
         }
         if !running { dropWarm() }
         guard running else { return }
-        let process = detach() ?? (pending ? spawned.take() : nil)
+        let process = detach()
         guard process != nil || pending else { return }
         // A steer that did not go out yet waits in the queue, which is saved: it goes next launch.
         if let steer { queuedItems.append(QueueItem(text: steer.replacingOccurrences(of: "I interrupted you.\n", with: ""))) }
@@ -1372,6 +1404,7 @@ final class ClaudeChat {
 
     /// A new conversation. The old one goes to the history (and stays in Claude Code's).
     func reset() {
+        celebration.clear()
         // The old run must not finish into the new conversation (2026-10-03: the phone's "Run now"
         // resets and sends at once; the old run's end then put the old messages back and dropped
         // the new ask from the queue).
@@ -1447,6 +1480,10 @@ final class ClaudeChat {
             return
         }
         for line in lines { parser?.consume(line) }
+        if let wins = parser?.nimo?.wins, !wins.isEmpty {
+            parser?.nimo?.wins.removeAll()
+            if !stopped && steer == nil { celebration.show(wins) }
+        }
         clock?.saw(lines)
         if parser?.compacted == true {
             forgetRules()
@@ -1578,14 +1615,15 @@ final class ClaudeChat {
         var parser = self.parser ?? ChatParser(messages, context: context, adapter: agent.adapter)
         Usage.addTokens(parser.spent, out: parser.spentOut)
         let why = String(decoding: stderr, as: UTF8.self)
-        if !killed, agent.adapter.lost(why), log.started, let ask = lastAsk, let claude = self.exePath {
-            // Drop the failed reply; keep the question (or the note of a job that ended).
-            if let q = messages.lastIndex(where: { $0.role == .user || $0.isJobNote }) { messages = Array(messages[...q]) }
-            log = ChatLog(conversation: UUID().uuidString.lowercased(), messages: messages)
-            let note = "The earlier conversation in this panel could not be resumed. What it showed:\n" + Self.recap(messages.dropLast())
+        let rejected = log.started ? agent.adapter.lost(why)
+            : !parser.receivedEvent && status != 0 && agent.adapter.occupied(why, conversation: log.conversation)
+        if rejected, !killed, !stopped, steer == nil, !parser.started, !parser.finished,
+           let ask = lastAsk, !ask.recovered, !Self.isCompact(ask.text), let claude = self.exePath {
+            // Only retry a rejected launch. Never replay a turn that could already have acted.
+            if let actions = ask.actions { log.actions = actions + (log.actions ?? []) }
             self.parser = nil
             process = nil
-            run(ask.text, claude: claude, title: ask.title, onStage: ask.onStage, note: note)
+            run(ask.text, claude: claude, title: ask.title, onStage: ask.onStage, fresh: true, fromHome: homeRequest, recovered: true)
             return
         }
         parser.closeOpen()
@@ -1611,7 +1649,7 @@ final class ClaudeChat {
         // The run ended on a lost connection: go on by itself once the Mac is back online.
         // Only a conversation that exists can go on.
         let last = parser.messages.last
-        let dropped = !killed && steer == nil && last?.role == .error && (log.started || parser.started)
+        let dropped = !stopped && !killed && steer == nil && last?.role == .error && (log.started || parser.started)
             && Self.isConnectionError((last?.text ?? "") + " " + why)
         // The MCP may have marked rules seen whose tool result never reached the conversation.
         if steer != nil || stopped || signal != nil || !parser.finished || dropped { forgetRules() }
@@ -1651,6 +1689,7 @@ final class ClaudeChat {
     private func runQueued(claude: String, title: String, onStage: URL?, cutOff: Bool) {
         guard !queued.isEmpty else { return }
         let next: String
+        let fromHome = queuedItems.prefix { !Self.isCompact($0.text) }.contains(where: \.fromHome)
         if Self.isCompact(queued[0]) {
             next = queuedItems.removeFirst().text
         } else {
@@ -1665,7 +1704,7 @@ final class ClaudeChat {
         // A /compact that goes first leaves the fresh ask for the run after it.
         let fresh = freshNext && !Self.isCompact(next)
         if fresh { freshNext = false }
-        run(ask, claude: claude, title: title, onStage: onStage, fresh: fresh)
+        run(ask, claude: claude, title: title, onStage: onStage, fresh: fresh, fromHome: fromHome)
     }
 
     static let cutOffNote = "(Your last run was cut off before it finished. Check what you already did before you repeat a step.)\n\n"
@@ -2183,6 +2222,7 @@ struct ChatPanel: View {
             if let session = target.session, FileWatch.touches(n, session) { countComments() }
         }
         .background { if let session = target.session { SeenNotices(session: session) } }
+        .menuLayer()
         .onDisappear { hideTools?.cancel(); commands.close() }
     }
 
@@ -2322,7 +2362,15 @@ struct ChatPanel: View {
         HStack(spacing: 10) {
             PanelMascot(chat: chat)
             VStack(alignment: .leading, spacing: 1) {
-                Text("Takes").font(Theme.display(20))
+                ZStack(alignment: .leading) {
+                    // The title sets the height in both states, even at larger text sizes.
+                    Text("Takes").font(Theme.display(20)).opacity(chat.celebration.current == nil ? 1 : 0)
+                    if let win = chat.celebration.current {
+                        Label(win.pose.rawValue, systemImage: "checkmark.circle")
+                            .font(Theme.sans(14, .semibold)).foregroundStyle(Theme.live)
+                            .lineLimit(1).minimumScaleFactor(0.8)
+                    }
+                }
                 agentLine
             }
             Spacer()
@@ -2633,7 +2681,18 @@ private struct ContextMeter: View {
 /// The mascot in the panel's header: it follows the chat's mood.
 private struct PanelMascot: View {
     var chat: ClaudeChat
-    var body: some View { LiveMascot(mood: chat.mood, size: 34) }
+    var body: some View {
+        // Home opens the video before the work starts. Reuse this slot for that turn,
+        // never cover a message or move the model picker when the result arrives.
+        if let win = chat.celebration.current {
+            NimoPortrait(pose: win.pose, platforms: win.platforms, size: 46).frame(width: 34, height: 34)
+        } else if chat.homeRequest && chat.running {
+            let tool = chat.mood == .working ? chat.messages.last?.text : nil
+            let pose = NimoPose.activity(chat.mood, tool: tool)
+            NimoPortrait(pose: pose, platforms: [], size: 46).frame(width: 34, height: 34)
+                .accessibilityElement(children: .ignore).accessibilityLabel("Nimo, \(pose.rawValue)")
+        } else { LiveMascot(mood: chat.mood, size: 34) }
+    }
 }
 
 /// The message box under a chat, with its draft and voice note.
@@ -2644,9 +2703,7 @@ private struct ChatComposer<Tray: View>: View {
     let openComments: Int
     @ViewBuilder var tray: () -> Tray
     @StateObject private var dictation = Dictation()
-    /// What was in the box when the voice note started: the words go after it.
-    @State private var spokenAfter = ""
-    @FocusState private var focused: Bool
+    @State private var focused = false
     @Environment(\.chatLive) private var live
     @State private var mentions = MentionPicker()
 
@@ -2693,12 +2750,15 @@ private struct ChatComposer<Tray: View>: View {
                 PendingFeedbackChip(store: app.copilot)
             }
             tray()
+            if chat.pendingImages > 0 {
+                Text("Adding image…").font(Theme.sans(12)).foregroundStyle(Theme.muted)
+            }
             if !chat.attachments.isEmpty {
                 AttachedFiles(chat: chat)
                     .transition(.opacity.combined(with: .offset(y: 4)))
             }
             ChatField(
-                draft: $chat.draft, focused: $focused, dictation: dictation, spokenAfter: $spokenAfter,
+                draft: $chat.draft, focused: $focused, dictation: dictation,
                 placeholder: chat.messagePlaceholder,
                 running: chat.running, canSend: canSend, micOff: app.isRecording,
                 sendHelp: chat.running ? "Queue: sent when Takes is done (Return). ⌘Return steers now." : "Send (Return)",
@@ -2706,7 +2766,7 @@ private struct ChatComposer<Tray: View>: View {
                 send: { send(chat.draft) }, stop: stop,
                 steer: { send(chat.draft, now: true) },
                 paste: { ChatAttach.paste(into: chat) },
-                mentions: mentions)
+                mentions: mentions, voiceTitles: { [target.title] })
                 .modifier(BoardMark(kind: "child", id: "chat.field", board: "chat", owner: "chat.composer"))
         }
         .padding(12)
@@ -2719,9 +2779,15 @@ private struct ChatComposer<Tray: View>: View {
     }
 
     /// "@comments" alone is not a message: the "Fix my comments" button is for that.
-    private var canSend: Bool { !ClaudeChat.withoutCommentsToken(chat.draft).isEmpty || !chat.attachments.isEmpty }
+    private var canSend: Bool {
+        guard chat.pendingImages == 0 else { return false }
+        if !chat.attachments.isEmpty { return true }
+        if chat.draft.contains(ClaudeChat.commentsToken) { return !ClaudeChat.withoutCommentsToken(chat.draft).isEmpty }
+        return chat.draft.contains { !$0.isWhitespace }
+    }
 
     private func send(_ text: String, now: Bool = false) {
+        guard chat.pendingImages == 0 || text != chat.draft else { return }
         var out = text
         // Only what the user typed: not the buttons' own asks, and /compact must stay the whole message.
         let typed = text == chat.draft
@@ -2808,10 +2874,8 @@ struct QueuedChip: View {
 /// box is empty. Takes' chat and the Connections board's Muse both use it.
 struct ChatField: View {
     @Binding var draft: String
-    var focused: FocusState<Bool>.Binding
+    var focused: Binding<Bool>
     @ObservedObject var dictation: Dictation
-    /// What was in the box when the voice note started: the words go after it.
-    @Binding var spokenAfter: String
     let placeholder: String
     let running: Bool
     let canSend: Bool
@@ -2826,76 +2890,72 @@ struct ChatField: View {
     var paste: (() -> Bool)?
     /// False for a note another button uses (a decline reason): no send arrow.
     var sends = true
+    var escape: (() -> Void)?
     /// The @ list (ChatMentions). Nil: the box has none (Muse).
     var mentions: MentionPicker?
+    /// Home uses a second row of controls and labels its send arrow for VoiceOver.
+    var startLabel: String?
+    /// A small control before the mic (the start field: which agent and model does the work).
+    var accessory: AnyView?
+    var voiceTitles: () -> [String] = { [] }
     @Environment(\.displayScale) private var scale
+
+    @State var link = ChatEditor.Link()
 
     /// While a run goes, the button stops it; with text in the box it sends instead.
     private var stopping: Bool { running && !canSend }
 
-    var body: some View {
-        HStack(alignment: .bottom, spacing: 8) {
-            TextField(placeholder, text: $draft, axis: .vertical)
-                .textFieldStyle(.plain)
-                .font(Theme.sans(13))
-                .lineLimit(1...6)
-                .overlay(alignment: .topLeading) { CommandToken(draft: draft) }
-                .focused(focused)
-                .onSubmit { if sends { submit() } }
-                // While the @ list is open, its keys come first.
-                .onKeyPress(keys: [.upArrow, .downArrow, .return, .tab, .escape], phases: .down) { press in
-                    guard let mentions, press.modifiers.intersection([.command, .shift, .option, .control]).isEmpty else { return .ignored }
-                    let rows = mentions.rows(draft)
-                    guard !rows.isEmpty else { return .ignored }
-                    let lit = min(mentions.lit, rows.count - 1)
-                    switch press.key {
-                    case .upArrow: mentions.lit = (lit - 1 + rows.count) % rows.count
-                    case .downArrow: mentions.lit = (lit + 1) % rows.count
-                    case .escape: mentions.shut = draft
-                    default: pick(rows[lit], mentions)
+    private var field: some View {
+        let layout = startLabel == nil
+            ? AnyLayout(HStackLayout(alignment: .bottom, spacing: DS.Space.s8))
+            : AnyLayout(VStackLayout(spacing: DS.Space.s14))
+        return layout {
+            editor
+            if startLabel != nil {
+                HStack(spacing: DS.Space.s8) {
+                    if let mentions {
+                        Button {
+                            mentions.shut = nil
+                            mentions.lit = 0
+                            if Mentions.query(draft, picked: mentions.picked)?.text != "" {
+                                draft += draft.last?.isWhitespace == false ? " @" : "@"
+                            }
+                            focused.wrappedValue = true
+                        } label: {
+                            Image(systemName: "plus").font(.system(size: DS.FontSize.xl))
+                                .frame(width: DS.Space.s28, height: DS.Space.s28)
+                        }
+                        .buttonStyle(IconButtonStyle())
+                        .disabled(dictation.active)
+                        .help("Mention a video (@)")
+                        .accessibilityLabel("Mention a video")
                     }
-                    return .handled
+                    Spacer()
+                    controls
                 }
-                // Backspace right after a picked name takes the whole name.
-                .onKeyPress(.delete, phases: .down) { press in
-                    guard press.modifiers.isEmpty, let mentions, !mentions.picked.isEmpty,
-                          let editor = MentionTint.editor() else { return .ignored }
-                    let at = editor.selectedRange()
-                    guard at.length == 0 else { return .ignored }
-                    let before = (editor.string as NSString).substring(to: at.location)
-                    guard let token = mentions.picked.map(\.token).sorted(by: { $0.count > $1.count })
-                        .first(where: { before.hasSuffix($0) }) else { return .ignored }
-                    let n = (token as NSString).length
-                    editor.insertText("", replacementRange: NSRange(location: at.location - n, length: n))
-                    return .handled
-                }
-                // Escape cancels dictation, else stops the run (as in Claude Code).
-                .onKeyPress(.escape) {
-                    if dictation.active { dictation.cancel(); return .handled }
-                    guard running else { return .ignored }
-                    stop()
-                    return .handled
-                }
-                .onKeyPress(.return, phases: .down) { press in
-                    guard press.modifiers.contains(.command), running, canSend, let steer else { return .ignored }
-                    steer()
-                    return .handled
-                }
-                .onKeyPress("v", phases: .down) { press in
-                    guard press.modifiers == .command, let paste else { return .ignored }
-                    return paste() ? .handled : .ignored
-                }
-                // Shift-Return: a new line at the cursor (Return sends).
-                .onKeyPress(.return, phases: .down) { press in
-                    guard press.modifiers.contains(.shift),
-                          let editor = NSApp.keyWindow?.firstResponder as? NSTextView else { return .ignored }
-                    editor.insertNewlineIgnoringFieldEditor(nil)
-                    return .handled
-                }
-                .fixedSize(horizontal: false, vertical: true)
-                .wrapsAtItsWidth(focused.wrappedValue)
-                .padding(.vertical, 7)
-                .background { ChatFieldFocus().allowsHitTesting(false) }
+            } else {
+                controls
+            }
+        }
+        .modifier(ChatFieldLook(start: startLabel != nil, focused: focused.wrappedValue, scale: scale))
+    }
+
+    private var editor: some View {
+        let size: CGFloat = startLabel == nil ? 13 : 15
+        return ChatEditor(field: self, size: size * TextSize.shared.factor)
+            .frame(maxWidth: .infinity)
+            .overlay(alignment: .topLeading) {
+                if draft.isEmpty {
+                    Text(placeholder).font(Theme.sans(size)).foregroundStyle(Theme.faint)
+                        .lineLimit(1).allowsHitTesting(false).accessibilityHidden(true)
+                } else if startLabel == nil { CommandToken(draft: draft) }
+            }
+            .padding(.vertical, startLabel == nil ? 7 : 0)
+            .padding(.horizontal, startLabel == nil ? 0 : DS.Space.s6)
+    }
+
+    @ViewBuilder private var controls: some View {
+            if let accessory, !dictation.active { accessory.transition(.opacity) }
             // The voice note is the mic button itself, the same size (2026-10-09): the wide pill
             // took half the box, and the box changing width left wrapped lines cut off at the top.
             if dictation.active {
@@ -2906,21 +2966,32 @@ struct ChatField: View {
                     Image(systemName: "mic").font(.system(size: 13, weight: .medium)).frame(width: 28, height: 28)
                 }
                 .buttonStyle(IconButtonStyle())
-                .disabled(micOff)
-                .help(micOff ? "Not while recording a take" : "Voice note: talk, and the words come into the box")
+                .disabled(micOff || dictation.starting)
+                .help(micOff ? "Not while recording a take" : dictation.starting ? "Starting microphone…" : "Voice note: talk, and the words come into the box")
                 .transition(.opacity)
             }
             if sends { Button {
                 if stopping { stop() } else { submit() }
             } label: {
-                ChatSendGlyph(enabled: canSend || running, stopping: stopping)
+                if let startLabel {
+                    Image(systemName: stopping ? "stop.fill" : "arrow.up")
+                        .font(.system(size: DS.FontSize.xl, weight: .medium))
+                        .foregroundStyle(canSend || running ? Color.white : Theme.faint)
+                        .frame(width: DS.Space.s32, height: DS.Space.s32)
+                        .background(canSend || running ? Theme.accent : Theme.surface, in: Circle())
+                        .contentShape(Circle())
+                        .accessibilityLabel(stopping ? "Stop" : startLabel)
+                } else {
+                    ChatSendGlyph(enabled: canSend || running, stopping: stopping)
+                }
             }
             .buttonStyle(PressStyle())
             .disabled(!canSend && !running && !dictation.active)
             .help(stopping ? stopHelp : sendHelp) }
-        }
-        .chatFieldChrome(focused: focused.wrappedValue, scale: scale)
-        .animation(Theme.spring, value: dictation.active)
+    }
+
+    var body: some View {
+        field.animation(Theme.spring, value: dictation.active)
         // The list stands on the box: a zero-high frame on its top edge, the list growing up from it.
         .overlay(alignment: .top) {
             if let mentions, focused.wrappedValue, case let rows = mentions.rows(draft), !rows.isEmpty {
@@ -2931,22 +3002,19 @@ struct ChatField: View {
                     .transition(.opacity.combined(with: .offset(y: 4)))
             }
         }
-        .onChange(of: dictation.text) { _, words in draft = spokenAfter + words }
-        .onChange(of: draft) { _, _ in
-            guard let mentions else { return }
-            mentions.lit = 0
-            MentionTint.apply(mentions.picked.map(\.token))
+        .onChange(of: draft) { _, _ in mentions?.lit = 0 }
+        .task(id: focused.wrappedValue ? mentions?.request(draft) : nil) {
+            if focused.wrappedValue, let mentions, mentions.request(draft) != nil { await mentions.refresh() }
         }
-        .onChange(of: focused.wrappedValue) { _, on in if on, let mentions { MentionTint.apply(mentions.picked.map(\.token)) } }
         .onDisappear { dictation.cancel() }
     }
 
     /// The typed "@words" become "@Name ". Through the editor, so the cursor stays at the end.
-    private func pick(_ m: Mention, _ mentions: MentionPicker) {
+    func pick(_ m: Mention, _ mentions: MentionPicker) {
         let old = draft
         let q = Mentions.query(old, picked: mentions.picked)
         mentions.add(m)
-        if let q, let editor = MentionTint.editor(), editor.string == old {
+        if let q, let editor = link.text, editor.string == old {
             editor.insertText(m.token + " ", replacementRange: NSRange(q.at..<old.endIndex, in: old))
         } else {
             draft = Mentions.pick(m, into: old)
@@ -2955,18 +3023,35 @@ struct ChatField: View {
     }
 
     private func startDictation() {
-        let kept = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        spokenAfter = kept.isEmpty ? "" : kept + " "
         focused.wrappedValue = true
-        Task { await dictation.start() }
+        Task { await dictation.start(into: $draft, titles: voiceTitles()) }
     }
 
     /// Return or the send button. During a voice note: wait for the last words, then send.
-    private func submit() {
-        guard dictation.active else { send(); return }
-        Task {
-            await dictation.stop()
-            if canSend { send() }
+    func submit(steering: Bool = false) {
+        let action = steering ? steer ?? send : send
+        if dictation.starting { dictation.cancel() }
+        guard dictation.active else { action(); return }
+        Task { if await dictation.stop() { action() } }
+    }
+}
+
+/// The box around the field: the chat's, or Home's two-row composer.
+private struct ChatFieldLook: ViewModifier {
+    let start: Bool
+    let focused: Bool
+    let scale: CGFloat
+
+    func body(content: Content) -> some View {
+        if start {
+            let shape = RoundedRectangle(cornerRadius: 23, style: .continuous)
+            content
+                .padding(.horizontal, DS.Space.s14).padding(.top, DS.Space.s20).padding(.bottom, DS.Space.s12)
+                .background { shape.fill(Theme.paper).shadow(color: Theme.shadow, radius: DS.Space.s8, y: DS.Space.s2) }
+                .overlay(shape.strokeBorder(focused ? Theme.accent.opacity(0.55) : Theme.border, lineWidth: focused ? 1.5 : 1))
+                .animation(Theme.motion, value: focused)
+        } else {
+            content.chatFieldChrome(focused: focused, scale: scale)
         }
     }
 }
@@ -3031,7 +3116,7 @@ struct ChatRows: View {
     /// Items in the first frame. The rest of the page follows a moment later, above the fold,
     /// while the chat still sits at the bottom (2026-10-06: a switch drew 40 items, ~100 ms, before
     /// anything showed). Loading on scroll-up instead made the view jump: SwiftUI keeps the top.
-    static let first = 12
+    nonisolated static let first = 12
     @Environment(\.chatLive) private var live
     /// What the chat showed when it went out of sight. While set, the body does not read
     /// `chat.messages`, so a streamed word does not redraw this copy (2026-10-04).

@@ -511,6 +511,7 @@ struct FileRefCard: View {
         }
         // A vertical or square frame makes a narrow card; a wide one takes the chat's width.
         .frame(maxWidth: visual && ratio < 1.2 ? (ratio < 0.9 ? 210 : 280) : .infinity)
+        .takesContextMenu { [app] in menu(app) }  // the rows run outside body
         .frame(maxWidth: .infinity, alignment: .leading)
         .task(id: url) {
             if let p = postPlatform {
@@ -528,6 +529,23 @@ struct FileRefCard: View {
     }
 
     private var visual: Bool { asset.kind == .video || asset.kind == .image }
+
+    /// The card's right-click rows, for the card's own file, in the order of the Assets tab (2026-12-22).
+    /// No Trash here: the reply still names the file.
+    @MenuBuilder private func menu(_ app: AppModel) -> [MenuItem] {
+        let home = AppModel.session(containing: url)
+        if home != nil {
+            MenuButton("Open in Takes", icon: "play.rectangle") { app.follow(url) }
+        }
+        // The ask goes in the chat box, so only for a file of the session on screen.
+        if let home, home == app.library.current?.url.standardizedFileURL, app.board == nil,
+           asset.kind == .video || asset.kind == .audio, Plugins.isInstalled("voices") {
+            let rel = String(url.standardizedFileURL.path.dropFirst(home.path.count + 1))
+            MenuButton("Fix Words…", icon: "text.badge.checkmark") { app.chats.chat(home).draft = ElevenLabs.fixDraft(rel) }
+            MenuButton("Change Voice…", icon: "waveform") { app.chats.chat(home).draft = ElevenLabs.voiceDraft(rel) }
+        }
+        FileRows.all(url)
+    }
 
     /// In Takes when the file is in a session; else (a file dropped into the chat) in its own app.
     private func open() {

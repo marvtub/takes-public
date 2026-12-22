@@ -18,6 +18,8 @@ final class ScreenPill {
 
     private var panel: NSPanel?
     private var bubble: NSPanel?
+    private var bubbleDragged = false
+    private var followWindow: Task<Void, Never>?
     private weak var app: AppModel?
     /// The Takes windows the pill put away. They come back when it goes.
     private var hidden: [NSWindow] = []
@@ -29,7 +31,7 @@ final class ScreenPill {
     /// the window's edge (2026-10-14: hard, edgy shadows).
     static let room: CGFloat = 32
     static let barHeight: CGFloat = 48
-    static let size = NSSize(width: 460 + 2 * room, height: barHeight + 2 * room)
+    static let size = NSSize(width: 564 + 2 * room, height: barHeight + 2 * room)
     static let bubbleSize: CGFloat = 170
     static var bubbleWindow: CGFloat { bubbleSize + 2 * room }
     // New keys with the room: the old places were for the smaller windows.
@@ -46,10 +48,13 @@ final class ScreenPill {
 
     func show(_ app: AppModel) {
         self.app = app
-        guard app.phase == .idle else { return }
+        guard !app.captureFenced else { return }
         // Opening the pill means the screen: a camera-only mode becomes screen and camera.
         if !app.mode.hasScreen { app.mode = .cameraScreen }
         took = false
+        bubbleDragged = false
+        app.screen.refreshDisplays()
+        app.screen.prepareSelection()
         let p = panel ?? make(movable: true)
         if panel == nil {
             let host = NSHostingView(rootView: ScreenPillView().environment(app))
@@ -58,6 +63,14 @@ final class ScreenPill {
             p.setContentSize(Self.size)
             p.setFrameOrigin(Self.origin(Self.originKey) ?? Self.defaultOrigin())
             watch(p, key: Self.originKey)
+            moves.append(NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
+                                                                 object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.shown else { return }
+                    self.app?.screen.refreshDisplays()
+                    self.followTarget()
+                }
+            })
             panel = p
         }
         p.orderFrontRegardless()
@@ -105,11 +118,12 @@ final class ScreenPill {
     /// is recorded only from the pill.
     func hide() {
         guard let app, app.phase == .idle else { return }
+        followWindow?.cancel()
         panel?.orderOut(nil)
         bubble?.orderOut(nil)
         app.screenPillOpen = false
         app.mode = .camera
-        app.screen.windowID = nil
+        app.screen.prepareSelection()
         bringBack()
         app.holdCamera()
     }
@@ -117,6 +131,7 @@ final class ScreenPill {
     /// The bubble shows while the pill does, for a mode with the camera.
     func syncBubble() {
         guard let app, shown, app.mode.hasCamera else {
+            followWindow?.cancel()
             bubble?.orderOut(nil)
             app?.holdCamera()
             return
@@ -130,10 +145,66 @@ final class ScreenPill {
             b.setContentSize(NSSize(width: side, height: side))
             b.setFrameOrigin(Self.origin(Self.bubbleKey) ?? Self.defaultBubbleOrigin())
             watch(b, key: Self.bubbleKey)
+            // willMove is for a user drag. Programmatic placement also sends didMove.
+            moves.append(NotificationCenter.default.addObserver(forName: NSWindow.willMoveNotification, object: b, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.bubbleDragged = true
+                    self?.followWindow?.cancel()
+                }
+            })
             bubble = b
         }
+        followTarget()
         b.orderFrontRegardless()
-        Task { await app.camera.resume() }
+        Task {
+            guard shown, app.mode.hasCamera, app.wifiCamera == nil else { return }
+            await app.camera.resume()
+        }
+    }
+
+    /// The bubble follows the capture, never the other way round. A drag wins until the pill reopens.
+    func followTarget() {
+        followWindow?.cancel()
+        guard let app, shown, app.mode == .cameraScreen, !bubbleDragged else { return }
+        if let display = app.screen.display {
+            placeBubble(on: display.id)
+        } else if let window = app.screen.window {
+            // A single app window can cross monitors during the take. Use Quartz coordinates
+            // on both sides, then place the panel using the matching AppKit screen.
+            followWindow = Task { [weak self] in
+                var previous: CGDirectDisplayID?
+                while !Task.isCancelled {
+                    if let area = CursorLog.bounds(of: window.id),
+                       let id = Self.displayForWindow(area, screens: NSScreen.screens.compactMap(\.displayNumber).map { ($0, CGDisplayBounds($0)) }),
+                       id != previous {
+                        self?.placeBubble(on: id)
+                        previous = id
+                    }
+                    try? await Task.sleep(for: .milliseconds(500))
+                }
+            }
+        }
+    }
+
+    static func displayForWindow(_ area: CGRect, screens: [(CGDirectDisplayID, CGRect)]) -> CGDirectDisplayID? {
+        screens.compactMap { id, frame -> (CGDirectDisplayID, CGFloat)? in
+            let overlap = frame.intersection(area)
+            return overlap.isEmpty ? nil : (id, overlap.width * overlap.height)
+        }.max { $0.1 < $1.1 }?.0
+    }
+
+    private func placeBubble(on id: CGDirectDisplayID) {
+        guard let frame = NSScreen.screens.first(where: { $0.displayNumber == id })?.visibleFrame,
+              let origin = Self.bubbleOrigin(in: frame, saved: Self.origin(Self.bubbleKey), dragged: bubbleDragged)
+        else { return }
+        bubble?.setFrameOrigin(origin)
+    }
+
+    static func bubbleOrigin(in frame: CGRect, saved: CGPoint?, dragged: Bool) -> CGPoint? {
+        guard !dragged else { return nil }
+        if let saved, frame.contains(CGRect(origin: saved, size: NSSize(width: bubbleWindow, height: bubbleWindow))
+            .insetBy(dx: room, dy: room)) { return saved }
+        return frame.origin
     }
 
     func record() { app?.toggleRecord() }
@@ -200,10 +271,17 @@ private enum Pill {
 
 struct ScreenPillView: View {
     @Environment(AppModel.self) private var app
+    var body: some View { ScreenPillBar(screen: app.screen) }
+}
+
+private struct ScreenPillBar: View {
+    @Environment(AppModel.self) private var app
+    @ObservedObject var screen: ScreenRecorder
     /// Note shortcuts in screen takes (KeyLog.swift). Off by default, remembered.
     @AppStorage(KeyLog.defaultsKey) private var keys = false
     /// Why ⌨ did not turn on, for a few seconds.
     @State private var keysNote: String?
+    private var wifi = WiFiControls()
 
     var body: some View {
         HStack(spacing: 2) {
@@ -225,14 +303,24 @@ struct ScreenPillView: View {
         }
         .frame(width: ScreenPill.size.width, height: ScreenPill.size.height)
         .animation(Theme.motion, value: app.phase)
-        .onChange(of: app.phase) { _, now in ScreenPill.shared.phase(now) }
-        .onChange(of: app.mode) { ScreenPill.shared.syncBubble() }
+        .onChange(of: screen.target) { ScreenPill.shared.followTarget() }
+        .onChange(of: app.phase) { _, now in
+            ScreenPill.shared.phase(now)
+            if now == .idle, app.screenPillOpen, app.mode.hasScreen, app.error != nil, !AppModel.testing {
+                screen.refreshDisplays()
+                Task { await screen.refreshWindows() }
+            }
+        }
+        .onChange(of: app.mode) { wifi.request = nil; ScreenPill.shared.syncBubble() }
+        .onChange(of: app.wifiCamera == nil) { ScreenPill.shared.syncBubble() }
+        .onChange(of: app.screenPillOpen) { _, open in if !open { wifi.request = nil } }
+        .onChange(of: app.captureFenced) { _, busy in if busy { wifi.request = nil } }
     }
 
     @ViewBuilder private var idle: some View {
         ForEach([Mode.cameraScreen, .screen, .camera]) { m in
             round(icon(m), help: m == .cameraScreen ? "Screen and camera" : m == .screen ? "Screen only" : "Camera only",
-                  on: app.mode == m) { app.mode = m }
+                  on: app.mode == m) { if !app.captureFenced { app.mode = m } }
         }
         divider
         round("text.alignleft", help: "Script in the notch (⌥⌘N)", on: app.notchOpen, accent: true) {
@@ -280,6 +368,7 @@ struct ScreenPillView: View {
             Text(countText).font(.system(size: 20, weight: .bold, design: .rounded)).monospacedDigit()
                 .foregroundStyle(Pill.ink).frame(minWidth: 26)
             Text("Get ready").font(Theme.sans(12.5, .medium)).foregroundStyle(Pill.dim)
+            if app.mode.hasScreen { sourceBadge }
             round("xmark", help: "Cancel", on: false) { app.toggleRecord() }
         }
         .padding(.leading, 10)
@@ -302,6 +391,7 @@ struct ScreenPillView: View {
                 }
                 .frame(width: 52, alignment: .leading).padding(.leading, 6)
             }
+            if app.mode.hasScreen { sourceBadge }
             PillKeysLit(screen: app.screen)
             round("arrow.counterclockwise", help: "Start over: this take goes away and the count runs again", on: false) {
                 app.restartTake()
@@ -314,42 +404,71 @@ struct ScreenPillView: View {
         }
     }
 
+    private var sourceBadge: some View {
+        Label(screen.sourceLabel, systemImage: screen.window == nil ? "display" : "macwindow")
+            .font(Theme.sans(12, .medium)).lineLimit(1).frame(maxWidth: 150).fixedSize()
+            .foregroundStyle(Pill.ink).padding(.horizontal, 8)
+    }
+
     private var recordButton: some View {
-        Button { ScreenPill.shared.record() } label: {
+        let missing = app.mode.hasScreen && !screen.canRecord
+        let blocked = missing || app.wifiCamera?.ready == false
+        return Button { ScreenPill.shared.record() } label: {
             Circle().fill(.white).frame(width: 14, height: 14)
                 .frame(width: 38, height: 38).background(Pill.red, in: Circle()).contentShape(Circle())
         }
-        .buttonStyle(.plain).padding(.leading, 4).help("Record")
+        .buttonStyle(.plain).padding(.leading, 4)
+        .disabled(blocked)
+        .opacity(blocked ? 0.4 : 1)
+        .help(missing ? "Pick a screen or window first" : blocked ? "Wait for the Wi-Fi camera picture" : "Record")
     }
 
     private var cameraMenu: some View {
         let camera = app.camera
         return TakesMenuButton(help: "Which camera") {
-            Image(systemName: "video").font(.system(size: 13, weight: .semibold))
+            Image(systemName: app.wifiCamera == nil ? "video" : "wifi").font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(app.mode.hasCamera ? Pill.ink : Pill.dim)
                 .frame(width: 38, height: 38).contentShape(Circle())
         } content: {
-            for d in camera.videoDevices {
-                MenuButton(d.localizedName, icon: "video", checked: d.uniqueID == camera.videoID) { camera.chooseVideo(d.uniqueID) }
+            DevicePanel.cameraRows(mode: app.mode, camera: camera, wireless: app.wifiCamera != nil, choose: { id in
+                guard !app.captureFenced else { return }
+                if app.wifiCamera != nil { app.selectWiFiCamera(nil) }
+                camera.chooseVideo(id)
+            }, wifi: wifi.setup, reconnect: wifi.reconnect)
+            if let source = app.wifiCamera {
+                MenuDivider()
+                source.rotationRows(app)
             }
         }
+        .takesPopover(item: wifi.$request) { wifi.panel($0) }
         .opacity(app.mode.hasCamera ? 1 : 0.4)
         .disabled(!app.mode.hasCamera)
     }
 
-    private var mic: some View {
+    @ViewBuilder private var mic: some View {
+        if app.wifiCamera != nil, !app.mode.hasScreen {
+            Image(systemName: "mic").foregroundStyle(Pill.dim).frame(width: 38, height: 38)
+                .help("The Wi-Fi camera records its own sound")
+        } else {
+            micMenu
+        }
+    }
+
+    private var micMenu: some View {
         let camera = app.camera
-        return TakesMenuButton(help: "Which microphone") {
+        let wireless = app.wifiCamera != nil
+        return TakesMenuButton(help: wireless ? "Screen microphone for sync. The Sony records its own sound." : "Which microphone") {
             VStack(spacing: 3) {
                 Image(systemName: "mic").font(.system(size: 13, weight: .semibold)).foregroundStyle(Pill.ink)
-                LevelMeter(meter: camera.meter, track: Pill.line, fill: Theme.live)
-                    .frame(width: 16, height: 2).clipShape(Capsule())
+                if !wireless {
+                    LevelMeter(meter: camera.meter, track: Pill.line, fill: Theme.live)
+                        .frame(width: 16, height: 2).clipShape(Capsule())
+                }
             }
             .frame(width: 38, height: 38).contentShape(Circle())
         } content: {
-            for d in camera.audioDevices {
-                MenuButton(d.localizedName, icon: "mic", checked: d.uniqueID == camera.audioID) { camera.chooseAudio(d.uniqueID) }
-            }
+            if wireless { MenuLabel("Screen mic for sync · Sony audio on camera") }
+            DevicePanel.inputs(camera.audioDevices, selected: camera.audioID, icon: "mic", choose: camera.chooseAudio)
         }
     }
 
@@ -392,6 +511,7 @@ private struct PillKeysLit: View {
 
 /// You, round, over every app. Drag it anywhere.
 struct PillBubble: View {
+    @Environment(AppModel.self) private var app
     let session: AVCaptureSession
     var rotation: CGFloat = 0
 
@@ -401,9 +521,22 @@ struct PillBubble: View {
         // cut off at the window's edge (2026-10-14).
         ZStack {
             Circle().fill(.black).shadow(color: .black.opacity(0.3), radius: 12, y: 6)
-            CameraPreview(session: session, fill: true, rotation: rotation, corner: (side - 8) / 2)
-                .clipShape(Circle())
-                .overlay(Circle().strokeBorder(.white, lineWidth: 3))
+            if let source = app.wifiCamera {
+                if let picture = source.previewImage {
+                    picture.scaledToFill()
+                        .frame(width: side - 8, height: side - 8).clipShape(Circle())
+                } else {
+                    VStack(spacing: 6) {
+                        Image(systemName: source.problem == nil ? "wifi" : "wifi.slash")
+                        Text(source.problem == nil ? "Start output\non the Sony" : "Camera offline\nOpen Wi-Fi Camera")
+                            .font(Theme.sans(12, .medium)).multilineTextAlignment(.center)
+                    }.foregroundStyle(.white)
+                }
+            } else {
+                CameraPreview(session: session, fill: true, rotation: rotation, corner: (side - 8) / 2)
+                    .clipShape(Circle())
+            }
+            Circle().strokeBorder(.white, lineWidth: 3)
         }
         .frame(width: side - 8, height: side - 8)
         .frame(width: ScreenPill.bubbleWindow, height: ScreenPill.bubbleWindow)
@@ -418,32 +551,31 @@ private struct PillScreenMenu: View {
     let on: Bool
 
     var body: some View {
-        let window = screen.windows.first { $0.id == screen.windowID }
-        TakesMenuButton(help: window.map { "Recording \($0.app) only" } ?? "Recording the whole screen") {
-            Image(systemName: window == nil ? "display" : "macwindow").font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(on ? Pill.ink : Pill.dim)
-                .frame(width: 38, height: 38).contentShape(Circle())
+        let window = screen.window
+        TakesMenuButton(width: 310, help: window?.label ?? screen.display?.name ?? "Pick a screen or window to record") {
+            HStack(spacing: 5) {
+                Image(systemName: window == nil ? "display" : "macwindow").font(.system(size: 13, weight: .semibold))
+                if on {
+                    Text(screen.sourceLabel).font(Theme.sans(12, .medium)).lineLimit(1)
+                    Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
+                }
+            }
+            .foregroundStyle(on ? Pill.ink : Pill.dim)
+            .padding(.horizontal, 9).frame(minWidth: 38, maxWidth: on ? 142 : 38).fixedSize().frame(height: 34)
+            .background(on ? (screen.canRecord ? Pill.on : Theme.accent) : .clear, in: Capsule())
+            .contentShape(Capsule())
         } content: {
             MenuLabel("Whole screen")
-            if screen.displays.count > 1 {
-                for d in screen.displays {
-                    MenuButton(d.name, icon: "display", checked: screen.windowID == nil && d.id == screen.displayID) {
-                        screen.windowID = nil
-                        screen.displayID = d.id
-                    }
-                }
-            } else {
-                MenuButton("Whole screen", icon: "display", checked: screen.windowID == nil) { screen.windowID = nil }
+            for d in screen.displays {
+                MenuButton(d.name, icon: "display", checked: screen.display == d) { screen.choose(d) }
             }
             MenuLabel("One window")
             if screen.windows.isEmpty { MenuLabel("No windows open") }
             for w in screen.windows {
-                MenuButton(w.title.isEmpty ? w.app : "\(w.app) – \(w.title)", icon: "macwindow", checked: w.id == screen.windowID) {
-                    screen.windowID = w.id
-                }
+                MenuButton(w.label, icon: "macwindow", checked: w == window) { screen.choose(w) }
             }
         }
-        .onHover { if $0 { Task { await screen.refreshWindows() } } }
+        .onHover { if $0 && on { screen.refreshDisplays(); Task { await screen.refreshWindows() } } }
         .opacity(on ? 1 : 0.4)
         .disabled(!on)
     }

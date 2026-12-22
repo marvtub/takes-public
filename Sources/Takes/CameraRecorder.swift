@@ -23,8 +23,8 @@ enum Orientation: String, CaseIterable, Identifiable, Codable, Sendable {
 /// that each edit then lost again (2026-10-01).
 final class CameraRecorder: NSObject, ObservableObject {
     let session = AVCaptureSession()
-    @Published var videoDevices: [AVCaptureDevice] = []
-    @Published var audioDevices: [AVCaptureDevice] = []
+    @Published var videoDevices: [CaptureSource] = []
+    @Published var audioDevices: [CaptureSource] = []
     /// What is active now. Set through chooseVideo/chooseAudio from the UI so the choice is remembered.
     @Published private(set) var videoID: String? { didSet { if videoID != oldValue { persistAndConfigure() } } }
     @Published private(set) var audioID: String? { didSet { if audioID != oldValue { persistAndConfigure() } } }
@@ -37,7 +37,7 @@ final class CameraRecorder: NSObject, ObservableObject {
     }
     let meter = MicMeter()
     @Published var permissionProblem: String?
-    /// True when the device frames are landscape but we record vertical (preview must crop too).
+    /// Portrait cut from a landscape shot, not an upright phone's rotated frames.
     @Published private(set) var previewCropsToVertical = false
     /// Degrees the preview turns so an upright iPhone shows upright (0, 90 or 270).
     @Published private(set) var previewRotation: CGFloat = 0
@@ -114,7 +114,7 @@ final class CameraRecorder: NSObject, ObservableObject {
     }
 
     struct Devices {
-        var video: [AVCaptureDevice] = [], audio: [AVCaptureDevice] = []
+        var video: [CaptureSource] = [], audio: [CaptureSource] = []
         var defaultVideo: String?, defaultAudio: String?
     }
 
@@ -127,14 +127,16 @@ final class CameraRecorder: NSObject, ObservableObject {
     nonisolated(unsafe) static var look: () -> Devices = discover
 
     nonisolated static func discover() -> Devices {
-        Devices(
+        var devices = Devices(
             video: AVCaptureDevice.DiscoverySession(
                 deviceTypes: [.builtInWideAngleCamera, .continuityCamera, .external, .deskViewCamera],
-                mediaType: .video, position: .unspecified).devices,
+                mediaType: .video, position: .unspecified).devices.map(CaptureSource.video),
             audio: AVCaptureDevice.DiscoverySession(
-                deviceTypes: [.microphone, .external], mediaType: .audio, position: .unspecified).devices,
+                deviceTypes: [.microphone, .external], mediaType: .audio, position: .unspecified).devices.map(CaptureSource.audio),
             defaultVideo: AVCaptureDevice.default(for: .video)?.uniqueID,
             defaultAudio: AVCaptureDevice.default(for: .audio)?.uniqueID)
+        devices.nameSources()
+        return devices
     }
 
     /// A camera or mic came or went: look again off main, then pick on main.
@@ -273,13 +275,20 @@ final class CameraRecorder: NSObject, ObservableObject {
                 }
                 dev.unlockForConfiguration()
             }
-            let crop = plan?.size != nil, label = plan?.label ?? "", turn = plan?.rotate ?? 0
+            let turn = plan?.rotate ?? 0
+            let crop = Self.cropsLandscape(size: plan?.size, rotate: turn)
+            let label = plan?.label ?? ""
             DispatchQueue.main.async {
                 if self.previewRotation != turn { self.previewRotation = turn }
                 if self.previewCropsToVertical != crop { self.previewCropsToVertical = crop }
                 if self.formatDescription != label { self.formatDescription = label }
             }
         }
+    }
+
+    static func cropsLandscape(size: CMVideoDimensions?, rotate: CGFloat) -> Bool {
+        guard let size else { return false }
+        return rotate == 0 && size.height > size.width
     }
 
     static func bitrate(_ d: CMVideoDimensions) -> Int {

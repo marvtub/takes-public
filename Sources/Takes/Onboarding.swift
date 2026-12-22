@@ -304,6 +304,7 @@ struct OnboardingLayer: View {
         // Write my script closed it, but the window stayed dead and had to be quit). The fade kept
         // every click for its 0.9 s, and an exit that never ends kept them for good.
         .allowsHitTesting(flow.shown)
+        .menuLayer(flow.shown)
     }
 }
 

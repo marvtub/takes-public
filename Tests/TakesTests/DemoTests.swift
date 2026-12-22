@@ -9,9 +9,8 @@ import Testing
 
     func fresh() throws -> Library {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        let lib = Library()
-        lib.setRoot(root)
-        return lib
+        // setRoot publishes the fixture to other tests, which can save Record as its last tab.
+        return Library(root: root)
     }
 
     func cleanup(_ pack: URL) {
@@ -46,7 +45,12 @@ import Testing
         #expect(lib.projects.map(\.name) == ["Start here"])
         let manifest = try String(contentsOf: url.appending(path: "SESSION.md"), encoding: .utf8)
         #expect(manifest.contains(url.path), "SESSION.md names this Mac's folder, not the pack's")
-        #expect(SessionView.read(url).mode == .assets, "it opens on its edit")
+        let name = "demo-view-\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let view = SessionView.read(url, defaults: defaults)
+        #expect(view.mode == .assets, "it opens on its edit")
+        #expect(view.file?.path == url.appending(path: "edits/first-video-v1.mp4").path)
         // Again: the same session opens, no second copy.
         #expect(await Demo.shared.add(lib) == url)
         #expect(try FileManager.default.contentsOfDirectory(atPath: url.deletingLastPathComponent().path)

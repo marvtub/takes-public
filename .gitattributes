@@ -2,3 +2,6 @@
 .github/workflows/installer-checks.yml export-ignore
 .github/workflows/ios-voice-checks.yml export-ignore
 .github/workflows/mcp-tests.yml export-ignore
+
+.github/workflows/claude-installer-monitor.yml export-ignore
+.github/workflows/mcp-registry.yml export-ignore

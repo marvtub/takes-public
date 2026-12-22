@@ -6,21 +6,22 @@ import Testing
 @MainActor
 final class FieldWidthBox: ObservableObject {
     @Published var width: CGFloat = 300
+    var events: [String] = []
 }
 
 private struct FieldHost: View {
     @ObservedObject var box: FieldWidthBox
     @State private var draft = ""
-    @State private var after = ""
-    @FocusState private var focused: Bool
+    @State private var focused = false
     @StateObject private var dictation = Dictation()
 
     var body: some View {
         VStack {
             Spacer()
-            ChatField(draft: $draft, focused: $focused, dictation: dictation, spokenAfter: $after,
-                      placeholder: "Message Takes", running: false, canSend: true,
-                      send: {}, stop: {})
+            ChatField(draft: $draft, focused: $focused, dictation: dictation,
+                      placeholder: "Message Takes", running: true, canSend: true,
+                      send: { box.events.append(draft) }, stop: { box.events.append("stop") },
+                      steer: { box.events.append("steer") })
                 .frame(width: box.width)
         }
         .padding(12)
@@ -32,17 +33,31 @@ private struct FieldHost: View {
 
 @MainActor
 @Suite struct ChatFieldTests {
+    @Test func cancellingPermissionPreventsALateMicStart() async {
+        let mic = Dictation()
+        var requests = 0
+        await mic.start(into: .constant("")) {
+            requests += 1
+            #expect(mic.starting)
+            await mic.start(into: .constant("")) { requests += 1; return false }
+            mic.cancel()
+            return false
+        }
+        #expect(requests == 1)
+        #expect(!mic.starting && !mic.active && mic.problem == nil)
+    }
+
     /// The box got wider while you typed: the words must wrap at the new width, not the old one
     /// (2026-10-09: they broke at half the box and the top line was cut off). TAKES_SNAPSHOT: pictures.
-    @Test func wordsWrapAtTheBoxsWidth() throws {
+    @Test func wordsWrapAtTheBoxsWidth() async throws {
         let dir = ProcessInfo.processInfo.environment["TAKES_SNAPSHOT"]
         let box = FieldWidthBox()
         let host = NSHostingView(rootView: FieldHost(box: box))
         host.appearance = NSAppearance(named: .darkAqua)
-        let win = KeyWindow(contentRect: NSRect(x: -3000, y: -3000, width: 640, height: 260),
+        let win = NSWindow(contentRect: NSRect(x: -3000, y: -3000, width: 640, height: 260),
                             styleMask: .borderless, backing: .buffered, defer: false)
         win.contentView = host
-        win.makeKeyAndOrderFront(nil)
+        defer { win.contentView = nil }
         func spin(_ s: Double = 0.6) { RunLoop.main.run(until: Date().addingTimeInterval(s)) }
         func shot(_ name: String) throws {
             spin()
@@ -54,8 +69,12 @@ private struct FieldHost: View {
             host.cacheDisplay(in: host.bounds, to: rep)
             try rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: dir).appending(path: name + ".png"))
         }
-        spin(1)
-        let ed = try #require(win.firstResponder as? NSTextView, "no editor")
+        let deadline = Date().addingTimeInterval(10)
+        while !(win.firstResponder is ChatEditor.Input), Date() < deadline {
+            ChatBench.frame(host)
+            await Task.yield()
+        }
+        let ed = try #require(win.firstResponder as? ChatEditor.Input, "no editor")
         ed.insertText("Add some hook variations to each of the three posts please", replacementRange: ed.selectedRange())
         try shot("1-narrow")
         box.width = 600
@@ -68,11 +87,17 @@ private struct FieldHost: View {
         try shot("3-lines")
         box.width = 300
         try shot("4-narrow-again")
+        let text = ed.string
+        let keys: [(UInt16, NSEvent.ModifierFlags)] = [(36, []), (36, .command), (Key.escape, [])]
+        for (code, flags) in keys {
+            let chars = code == Key.escape ? "\u{1b}" : "\r"
+            let event = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0,
+                windowNumber: win.windowNumber, context: nil, characters: chars, charactersIgnoringModifiers: chars,
+                isARepeat: false, keyCode: code))
+            ed.keyDown(with: event)
+        }
+        #expect(box.events == [text, "steer", "stop"])
     }
-}
-
-private final class KeyWindow: NSWindow {
-    override var canBecomeKey: Bool { true }
 }
 
 @MainActor
@@ -114,7 +139,7 @@ private final class KeyWindow: NSWindow {
         host.layoutSubtreeIfNeeded()
         let field = try #require(editableField(in: host))
         try #require(window.makeFirstResponder(field))
-        let editor = try #require(field.currentEditor() as? NSTextView)
+        let editor = field
         try #require(window.firstResponder === editor)
         let scroll = SlotHarness.scrollViews(host)
         try #require(!scroll.isEmpty)
@@ -151,8 +176,8 @@ private final class KeyWindow: NSWindow {
         #expect(SlotHarness.scrollViews(host).isSuperset(of: scroll))
     }
 
-    private func editableField(in view: NSView) -> NSTextField? {
-        if let field = view as? NSTextField, field.isEditable { return field }
+    private func editableField(in view: NSView) -> ChatEditor.Input? {
+        if let field = view as? ChatEditor.Input, field.isEditable { return field }
         return view.subviews.lazy.compactMap { editableField(in: $0) }.first
     }
 

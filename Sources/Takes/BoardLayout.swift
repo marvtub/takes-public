@@ -19,7 +19,7 @@ struct BoardRouting {
 
     static let start = BoardRouting(
         hosts: ["middle", "foot"], contexts: [["middle", "foot"]],
-        homes: ["start.hero": "middle", "start.actions": "middle", "start.continue": "foot"],
+        homes: ["start.hero": "middle", "start.actions": "middle", "start.continue": "middle"],
         eligible: ["start.hero": ["middle", "foot"], "start.actions": ["middle", "foot"],
                    "start.continue": ["middle", "foot"]])
 

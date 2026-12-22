@@ -200,13 +200,9 @@ struct Sidebar: View {
             .onAppear { finding = true }
             .transition(.opacity.combined(with: .move(edge: .top)))
             }
-            // New session as a row, as New chat in Codex.
-            SideRow(selected: app.board == nil && library.selectedSessions.isEmpty) {
-                NavLabel(icon: "square.and.pencil", title: "New session", key: "⌘N")
-            }
-            .onTapGesture { app.showHome() }
-            .help("New session (⌘N)")
-            .padding(.horizontal, 6).padding(.bottom, 8)
+            HomeRow(icon: "house", title: "Home", selected: app.homeSelected)
+                .onTapGesture { app.showHome() }
+                .padding(.horizontal, DS.Space.s6).padding(.bottom, DS.Space.s8)
             SessionList(library: library, queue: app.posts, filter: find)
             FirstVideoGuide()
                 .animation(Theme.spring, value: FirstTake.shared.guide)
@@ -218,7 +214,37 @@ struct Sidebar: View {
     }
 }
 
-/// New session and the matching sidebar mod part.
+extension AppModel {
+    // A board can cover Home without selecting a session.
+    var homeSelected: Bool { board == nil && atHome }
+}
+
+struct HomeRow: View {
+    let icon: String
+    let title: String
+    let selected: Bool
+    @State private var hover = false
+
+    var body: some View {
+        let color = selected ? Theme.accentInk : (hover ? Theme.ink : Theme.muted)
+        HStack(spacing: DS.Space.s8) {
+            Image(systemName: icon).font(.system(size: DS.FontSize.md))
+                .foregroundStyle(color).frame(width: DS.Space.s16)
+            Text(title).nativeText(font: Theme.sans(DS.FontSize.md, .medium), color: color)
+        }
+        .padding(.horizontal, DS.Space.s10).padding(.vertical, DS.Space.s8)
+        .frame(maxWidth: .infinity, minHeight: DS.Space.s32, alignment: .leading)
+        .background(selected ? Theme.accentSoft : (hover ? Theme.hover : Color.clear),
+                    in: RoundedRectangle(cornerRadius: DS.Radius.r8))
+        .contentShape(Rectangle())
+        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+        .onHover { hover = $0 }
+        .animation(Theme.motion, value: hover)
+        .animation(Theme.motion, value: selected)
+    }
+}
+
+/// Navigation label for custom sidebar rows.
 struct NavLabel: View {
     let icon: String
     let title: String
@@ -238,7 +264,7 @@ struct NavLabel: View {
     }
 }
 
-/// Top of the sidebar (2026-10-02): the brand and a new session. Projects are sections below.
+/// Top of the sidebar (2026-10-02): the brand and find. Projects are sections below.
 /// Update sits at the bottom, above Performance (2026-10-03): up here it had no room for its name.
 struct BrandHeader: View {
     var library: Library

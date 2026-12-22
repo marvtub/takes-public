@@ -92,6 +92,8 @@ struct TakesPlugin: Identifiable {
     var commands: (@MainActor (AppModel) -> [PluginCommand])? = nil
     /// A key press, before Takes's own keys. True: the plugin took it.
     var keyPress: (@MainActor (_ e: NSEvent, _ typing: Bool) -> Bool)? = nil
+    /// Name active work in the update row. A label never exempts a process from waiting.
+    var updateWait: (@MainActor (Set<pid_t>) -> String?)? = nil
     /// A persistent child the updater can skip while waiting for work, then stop before restart.
     var updateHelper: (pid: @MainActor () -> pid_t?, stop: @MainActor () async -> Void)? = nil
 }
@@ -328,7 +330,11 @@ struct PostSide: Identifiable {
 
 enum Plugins {
     /// Every plugin this build has, on or off: the public ones, then the user's.
-    static var built: [TakesPlugin] { [Feedback.plugin, Consistency.plugin, ReplicatePage.plugin, HiggsfieldPage.plugin, VoicesPage.plugin, SoundFXPage.plugin, SkillsPlugin.plugin] + PrivatePlugins.list }
+    static var built: [TakesPlugin] { [Feedback.plugin, Consistency.plugin, ReplicatePage.plugin, HiggsfieldPage.plugin, MusePage.plugin, VoicesPage.plugin, SoundFXPage.plugin, SkillsPlugin.plugin] + PrivatePlugins.list }
+    @MainActor static func updateWait(_ pids: Set<pid_t>) -> String? {
+        for plugin in built { if let name = plugin.updateWait?(pids) { return name } }
+        return nil
+    }
     @MainActor static var updateHelperPIDs: [pid_t] { built.compactMap { $0.updateHelper?.pid() } }
     @MainActor static func stopUpdateHelpers() async {
         for helper in built.compactMap(\.updateHelper) { await helper.stop() }

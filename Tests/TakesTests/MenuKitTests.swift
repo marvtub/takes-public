@@ -142,4 +142,84 @@ struct MenuKitTests {
             w.orderOut(nil)
         }
     }
+
+    /// The chat floats over the asset list: its own rows answer, and where it has none, nothing
+    /// does. A right-click on a video in the chat revealed a sound under it (2026-12-22).
+    @Test func aFloatingLayerHidesTheMenusUnderIt() async {
+        @MenuBuilder func under() -> [MenuItem] { MenuButton("Sound tile") {} }
+        @MenuBuilder func card() -> [MenuItem] { MenuButton("Chat video") {} }
+        func view(on: Bool) -> some View {
+            ZStack {
+                // Smaller than the card, so the smallest region alone would pick it.
+                HStack(spacing: 0) {
+                    Color.clear.frame(width: 40, height: 40).takesContextMenu { under() }.frame(width: 150)
+                    Color.clear.frame(width: 40, height: 40).takesContextMenu { under() }.frame(width: 150)
+                }
+                HStack(spacing: 0) {
+                    Color.clear.frame(width: 100, height: 100).takesContextMenu { card() }.frame(width: 150)
+                    Color.clear.frame(width: 150)
+                }
+                .frame(width: 300, height: 300)
+                .menuLayer()
+                .liveLayer(on)
+            }
+            .frame(width: 300, height: 300)
+        }
+        for on in [true, false] {
+            let h = NSHostingView(rootView: AnyView(view(on: on)))
+            h.frame = NSRect(x: 0, y: 0, width: 300, height: 300)
+            let w = NSWindow(contentRect: NSRect(x: -6000, y: -6000, width: 300, height: 300), styleMask: [.borderless],
+                             backing: .buffered, defer: false)
+            w.isReleasedWhenClosed = false
+            w.contentView = h
+            w.orderFrontRegardless()
+            h.layoutSubtreeIfNeeded()
+            try? await Task.sleep(for: .milliseconds(100))
+            func title(x: CGFloat) -> String? {
+                let e = NSEvent.mouseEvent(with: .rightMouseDown, location: NSPoint(x: x, y: 150), modifierFlags: [],
+                                           timestamp: 0, windowNumber: w.windowNumber, context: nil,
+                                           eventNumber: 0, clickCount: 1, pressure: 1)!
+                return ContextMenus.shared.region(for: e)?.content?().first?.title
+            }
+            #expect(title(x: 75) == (on ? "Chat video" : "Sound tile"))
+            #expect(title(x: 225) == (on ? nil : "Sound tile"))
+            w.orderOut(nil)
+        }
+    }
+
+    /// A video in a reply has its own menu, with the file rows in the one order (2026-12-22).
+    @Test func aVideoInTheChatHasItsOwnMenu() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "takes-cardmenu-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let session = root.appending(path: "Alpha/2026-12-22-one")
+        try FileManager.default.createDirectory(at: session.appending(path: "edits"), withIntermediateDirectories: true)
+        let doc = SessionDoc(url: session)
+        doc.meta = SessionMeta(title: "One", createdAt: Date(), named: true)
+        doc.save()
+        let video = session.appending(path: "edits/brain-scan-v2.mp4")
+        try Data().write(to: video)
+        let app = AppModel()
+        app.library.setRoot(root)
+        @MenuBuilder func under() -> [MenuItem] { MenuButton("Sound tile") {} }
+        let h = NSHostingView(rootView: AnyView(ZStack {
+            Color.clear.frame(width: 40, height: 40).takesContextMenu { under() }
+            FileRefCard(url: video).frame(width: 280).menuLayer()
+        }.frame(width: 300, height: 300).environment(app)))
+        h.frame = NSRect(x: 0, y: 0, width: 300, height: 300)
+        let w = NSWindow(contentRect: NSRect(x: -6000, y: -6000, width: 300, height: 300), styleMask: [.borderless],
+                         backing: .buffered, defer: false)
+        w.isReleasedWhenClosed = false
+        w.contentView = h
+        w.orderFrontRegardless()
+        defer { w.orderOut(nil) }
+        h.layoutSubtreeIfNeeded()
+        try? await Task.sleep(for: .milliseconds(100))
+        let e = NSEvent.mouseEvent(with: .rightMouseDown, location: NSPoint(x: 150, y: 150), modifierFlags: [],
+                                   timestamp: 0, windowNumber: w.windowNumber, context: nil,
+                                   eventNumber: 0, clickCount: 1, pressure: 1)!
+        let rows = ContextMenus.shared.region(for: e)?.content?() ?? []
+        // The voice rows depend on the Voices plugin of this Mac.
+        let voice = ["Fix Words\u{2026}", "Change Voice\u{2026}"]
+        #expect(rows.map(\.title).filter { !voice.contains($0) } == ["Open in Takes", "Open", "Reveal in Finder", "Copy Path"])
+    }
 }

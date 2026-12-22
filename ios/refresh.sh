@@ -68,10 +68,7 @@ if [[ "${1:-}" != "--force" ]] && (( left > RENEW_DAYS * 24 )); then
 fi
 
 # The paired iPhone, and whether it answers now.
-J=$(mktemp)
-xcrun devicectl list devices --json-output "$J" >/dev/null 2>&1
-DEVICE=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1]))["result"]["devices"]; print(next((x["hardwareProperties"]["udid"] for x in d if x["hardwareProperties"].get("platform")=="iOS" and x["hardwareProperties"].get("reality")=="physical"),""))' "$J" 2>/dev/null)
-rm -f "$J"
+DEVICE=$(xcrun devicectl list devices --quiet --json-output - | python3 iphone.py) || DEVICE=""
 if [[ -z "$DEVICE" ]] || ! xcrun devicectl device info details --device "$DEVICE" --timeout 30 >/dev/null 2>&1; then
   log "iPhone not reachable; profile has ${left}h left. Trying again in an hour."
   # Warn once a day in the last two days, at 9 in the morning.

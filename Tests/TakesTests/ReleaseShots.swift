@@ -79,6 +79,75 @@ let releaseMediaDir = ProcessInfo.processInfo.environment["TAKES_RELEASE_MEDIA"]
         try times.write(to: dir.appending(path: "times.txt"), atomically: true, encoding: .utf8)
     }
 
+    // The automatic draft uses only these public, synthetic scenes, not the changing release film.
+    @Test(.enabled(if: releaseMediaDir != nil && ProcessInfo.processInfo.environment["TAKES_RELEASE_AREAS"] != nil))
+    func automaticRelease() async throws {
+        Self.setUp()
+        defer { Look.shared.reset() }
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appending(path: "automatic-release-\(UUID().uuidString)")
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let suite = "automatic-release-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let arguments = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
+        var isolated = arguments
+        isolated[Plugins.removedKey] = Plugins.available.map(\.id).joined(separator: ",")
+        UserDefaults.standard.setVolatileDomain(isolated, forName: UserDefaults.argumentDomain)
+        defer { UserDefaults.standard.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain) }
+        let app = AppModel(library: Library(root: root), recordingDefaults: defaults)
+        let areas = Set((ProcessInfo.processInfo.environment["TAKES_RELEASE_AREAS"] ?? "").split(separator: ","))
+        if areas.contains("Welcome") {
+            let resources = root.appending(path: "Resources")
+            try fm.createDirectory(at: resources.appending(path: "Brand"), withIntermediateDirectories: true)
+            try fm.copyItem(at: Self.repo.appending(path: "assets/brand/mascot.png"), to: resources.appending(path: "Brand/mascot.png"))
+            ReleaseBundle.use(resources)
+            defer { ReleaseBundle.use(nil) }
+            let welcome = Onboarding.shared
+            welcome.media = Self.repo.appending(path: "assets/onboarding")
+            welcome.mascot = try #require(NSImage(contentsOf: Self.repo.appending(path: "assets/brand/mascot-512.png")))
+            welcome.show()
+            await OnboardingShots().shoot("welcome", OnboardingLayer().environment(app).font(Theme.body)
+                .tint(Theme.accent).background(Theme.canvas), dark: false,
+                size: CGSize(width: 1010, height: 618), directory: out)
+            welcome.shown = false
+        }
+        if areas.contains("Recording") {
+            isolated["notchLines"] = 3
+            UserDefaults.standard.setVolatileDomain(isolated, forName: UserDefaults.argumentDomain)
+            app.followVoice = true
+            app.shot = StoryShot(say: PrompterShots.script)
+            app.voice.source = { PrompterShots.script }
+            app.voice.jump(to: 14)
+            let previousLevel = NotchVoiceLight.testLevel
+            defer { NotchVoiceLight.testLevel = previousLevel }
+            let layout = NotchLayout.make(screen: CGRect(x: 0, y: 0, width: 1512, height: 982), visibleTop: 950,
+                                          notch: CGSize(width: 185, height: 32), body: NotchPanel.body(lines: 3))
+            let size = NotchView.window(for: layout, floating: false)
+            // AppKit captures the script but drops blur. Render the voice light on its own.
+            NotchVoiceLight.testLevel = 0.43
+            let renderer = ImageRenderer(content: NotchVoiceLight(reduceMotion: false, width: layout.frame.width)
+                .environment(app).frame(width: layout.frame.width, height: layout.frame.height)
+                .clipShape(NotchShape(necked: true)))
+            renderer.scale = 2
+            let light = try #require(renderer.nsImage)
+            NotchVoiceLight.testLevel = nil
+            let panel = NotchView(layout: layout, reduceMotionOverride: true, close: {}).environment(app)
+                .overlay(alignment: .top) { Image(nsImage: light).padding(.top, layout.neck).blendMode(.screen) }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                .background(LinearGradient(colors: [Color(red: 0.06, green: 0.16, blue: 0.34),
+                                                   Color(red: 0.17, green: 0.37, blue: 0.77)],
+                                           startPoint: .top, endPoint: .bottom))
+            await still("recording", panel, size: CGSize(width: size.width + 90, height: size.height + 30))
+        }
+        if areas.contains("Plugins") {
+            defaults.set(Plugins.available.first?.id ?? "", forKey: Plugins.pickedKey)
+            await still("plugins", PluginsBoard().environment(app).defaultAppStorage(defaults).tint(Theme.accent),
+                        size: CGSize(width: 1100, height: 640))
+        }
+    }
+
     // MARK: This release
 
     @Test(.enabled(if: releaseMediaDir != nil)) func thisRelease() async throws {

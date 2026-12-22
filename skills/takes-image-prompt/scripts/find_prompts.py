@@ -9,7 +9,7 @@ their authors; every result carries the author and the source link.
   find_prompts.py thumbnail text               # best matches for these words
   find_prompts.py --category poster -n 3       # three from one use case
 """
-import argparse, json, os, re, sys, time, urllib.request
+import argparse, json, os, re, sys, tempfile, time, urllib.request
 
 URL = "https://raw.githubusercontent.com/youart-open-source/awesome-gpt-image-2-5-prompts/main/data/prompts.json"
 CACHE = os.path.expanduser("~/.cache/takes/gpt-image-2-5-prompts.json")
@@ -18,17 +18,27 @@ CACHE = os.path.expanduser("~/.cache/takes/gpt-image-2-5-prompts.json")
 def load(refresh=False):
     fresh = os.path.exists(CACHE) and time.time() - os.path.getmtime(CACHE) < 86400
     if refresh or not fresh:
+        temporary = None
         try:
             with urllib.request.urlopen(URL, timeout=20) as r:
                 data = r.read()
             json.loads(data)
-            os.makedirs(os.path.dirname(CACHE), exist_ok=True)
-            with open(CACHE + ".tmp", "wb") as f:
+            directory = os.path.dirname(CACHE)
+            os.makedirs(directory, exist_ok=True)
+            with tempfile.NamedTemporaryFile("wb", dir=directory, prefix=".gpt-image-prompts.",
+                                             suffix=".tmp", delete=False) as f:
+                temporary = f.name
                 f.write(data)
-            os.replace(CACHE + ".tmp", CACHE)
+            os.replace(temporary, CACHE)
         except Exception as e:  # offline: an older copy still helps
             if not os.path.exists(CACHE):
                 sys.exit("Could not download the prompts (%s)." % e)
+        finally:
+            if temporary:
+                try:
+                    os.remove(temporary)
+                except FileNotFoundError:
+                    pass
     with open(CACHE, encoding="utf-8") as f:
         return json.load(f)["prompts"]
 

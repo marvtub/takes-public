@@ -14,6 +14,56 @@ struct ScreenPillTests {
         #expect(Mode(rawValue: "Camera + Screen") == .cameraScreen)
     }
 
+    @Test func chooseOnceForTwoScreensAndNeverSubstituteAnotherSource() throws {
+        let rig = try CaptureTestRig()
+        defer { rig.remove() }
+        let screen = rig.app.screen
+        let mac = ScreenRecorder.Display(id: 1, name: "Built-in", key: "laptop")
+        let right = ScreenRecorder.Display(id: 2, name: "Studio", key: "external")
+        screen.displays = [mac, right]
+        screen.prepareSelection()
+        rig.app.mode = .cameraScreen
+        #expect(!screen.canRecord && !rig.app.admitRecord())
+        screen.choose(right)
+        #expect(screen.sourceLabel == "Studio" && screen.canRecord)
+        screen.displays = [mac]
+        #expect(!screen.canRecord && !rig.app.admitRecord())
+        screen.prepareSelection()
+        #expect(!screen.canRecord)
+        screen.displays = [.init(id: 77, name: "Studio", key: "external"), mac]
+        screen.prepareSelection()
+        #expect(screen.display?.id == 77)
+        let window = ScreenRecorder.Window(id: 4, app: "Notes", title: "Script", pid: 22)
+        screen.windows = [window]
+        screen.choose(window)
+        #expect(screen.canRecord && screen.display == nil)
+        screen.windows = [.init(id: 4, app: "Mail", title: "Inbox", pid: 33)]
+        #expect(!screen.canRecord && screen.display == nil && !rig.app.admitRecord())
+        screen.choose(mac)
+        #expect(screen.canRecord && screen.window == nil && screen.display == mac)
+        screen.selectionLocked = true
+        screen.choose(right)
+        screen.choose(window)
+        #expect(screen.display == mac)
+    }
+
+    @Test func bubbleFollowsTheChosenScreenUnlessDragged() {
+        let left = CGRect(x: -1600, y: 180, width: 1600, height: 900)
+        let old = CGPoint(x: 44, y: 20)
+        let custom = CGPoint(x: -800, y: 280)
+        #expect(ScreenPill.bubbleOrigin(in: left, saved: old, dragged: false) == left.origin)
+        #expect(ScreenPill.bubbleOrigin(in: left, saved: custom, dragged: false) == custom)
+        #expect(ScreenPill.bubbleOrigin(in: left, saved: old, dragged: true) == nil)
+    }
+
+    @Test func windowFollowsTheDisplayContainingMostOfIt() {
+        let screens: [(CGDirectDisplayID, CGRect)] = [(1, CGRect(x: 0, y: 0, width: 1728, height: 1117)),
+                                                      (2, CGRect(x: 1728, y: -323, width: 2560, height: 1440))]
+        #expect(ScreenPill.displayForWindow(CGRect(x: 1200, y: 0, width: 700, height: 800), screens: screens) == 1)
+        #expect(ScreenPill.displayForWindow(CGRect(x: 1600, y: -200, width: 700, height: 800), screens: screens) == 2)
+        #expect(ScreenPill.displayForWindow(CGRect(x: -800, y: 0, width: 700, height: 800), screens: screens) == nil)
+    }
+
     @Test func aPlaceOffEveryScreenIsForgotten() {
         let key = "pillOriginTest"
         UserDefaults.standard.set([-99999.0, -99999.0], forKey: key)
@@ -28,10 +78,15 @@ struct ScreenPillTests {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appending(path: "../../assets")
         for f in (try? FileManager.default.contentsOfDirectory(at: root.appending(path: "fonts"), includingPropertiesForKeys: nil)) ?? []
         where f.pathExtension == "ttf" { CTFontManagerRegisterFontsForURL(f as CFURL, .process, nil) }
-        let app = AppModel()
+        let rig = try CaptureTestRig()
+        defer { rig.remove() }
+        let app = rig.app
         let mode = app.mode
+        app.screen.displays = [.init(id: 1, name: "Built-in", key: "laptop"), .init(id: 2, name: "VG27AQL5A", key: "external")]
+        app.screen.prepareSelection()
         defer { app.mode = mode }
         let states: [(String, Mode, Bool, Phase)] = [
+            ("pick", .cameraScreen, false, .idle),
             ("idle-both", .cameraScreen, false, .idle),
             ("idle-screen-notch", .screen, true, .idle),
             ("countdown", .cameraScreen, false, .countdown(2)),
@@ -44,6 +99,7 @@ struct ScreenPillTests {
         defer { KeyLog.on = keys; app.screen.keysLive = false }
         for (name, m, notch, phase) in states {
             // 2026-10-30: the pill's ⌨, on before Record and lit while the take notes shortcuts.
+            if name == "idle-both" { app.screen.choose(app.screen.displays[1]) }
             KeyLog.on = name.hasSuffix("-keys")
             app.screen.keysLive = name == "recording-keys"
             app.mode = m

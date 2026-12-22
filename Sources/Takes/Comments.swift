@@ -1456,11 +1456,11 @@ struct GlassPlayer: View {
     @State private var hoverX: CGFloat?
     @State private var muted = false
 
-    init(url: URL, autoplay: Bool = true, onOpen: (() -> Void)? = nil) {
+    init(url: URL, autoplay: Bool = true, clock: PlayerClock? = nil, onOpen: (() -> Void)? = nil) {
         self.url = url
         self.autoplay = autoplay
         self.onOpen = onOpen
-        _clock = StateObject(wrappedValue: PlayerClock(url: url))
+        _clock = StateObject(wrappedValue: clock ?? PlayerClock(url: url))
     }
 
     var body: some View {

@@ -4,6 +4,17 @@ import Testing
 @testable import Takes
 
 @MainActor @Suite(.serialized) struct StageTests {
+    @Test func idleClockWithoutMeterStaysLevelWithRecordingTime() {
+        let meter = MicMeter()
+        func size(_ phase: Phase, showsMeter: Bool = false) -> CGSize {
+            NSHostingView(rootView: RecordPillClock(phase: phase, meter: meter, elapsed: 0,
+                                                   showsMeter: showsMeter)).fittingSize
+        }
+        let idle = size(.idle)
+        #expect(idle == size(.recording(.distantPast)))
+        #expect(size(.idle, showsMeter: true).height > idle.height)
+    }
+
     @Test func nativeStageKeepsTheCameraAndCaptureLaneInEveryPhase() async throws {
         let meter = MicMeter()
         meter.level = 0.55

@@ -39,7 +39,7 @@ struct RecordStage: View {
     private func snapshot() -> StagePillInput {
         let session = library.current?.url
         let notice = session == nil ? app.notice(for: nil) : nil
-        return StagePillInput(session: session, orientation: camera.orientation, mode: app.mode,
+        return StagePillInput(session: session, orientation: app.wifiCamera?.rotation.orientation ?? camera.orientation, mode: app.mode,
                               lightsDown: app.lightsDown, previewing: app.preview != nil,
                               notice: notice.map { StageNoticeSample(id: $0.id.uuidString, text: $0.path.lastPathComponent) })
     }
@@ -49,7 +49,7 @@ struct RecordStage: View {
         let idle = visible && !app.captureFenced
         let hook = stageHook
         let plugged = hook.map { _ in
-            StageLayout(size: stageSize, top: notchReach, clip: app.stageAspect, vertical: camera.orientation == .vertical)
+            StageLayout(size: stageSize, top: notchReach, clip: app.stageAspect, vertical: (app.wifiCamera?.rotation.orientation ?? camera.orientation) == .vertical)
         }
         VStack(spacing: 0) {
             ZStack {
@@ -92,7 +92,7 @@ struct RecordStage: View {
                 }
                 if app.preview == nil || app.captureFenced {
                     StageOverlayHost(lane: .center) {
-                        StageStatus(phase: app.phase, warmedUp: app.warmedUp, permission: camera.permissionProblem,
+                        StageStatus(phase: app.phase, warmedUp: app.warmedUp, permission: app.wifiCamera == nil ? camera.permissionProblem : nil,
                                     error: app.error, countdown: app.stageCountdown, dismiss: { app.error = nil })
                     }
                 }
@@ -139,7 +139,10 @@ struct RecordStage: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background { if idle { Plugins.stageSource(owner, snapshot) } }
-        .onDisappear { app.recordStageSize = nil }
+        .onDisappear {
+            app.recordStageSize = nil
+            if !app.screenPillOpen, app.wifiCamera != nil { app.selectWiFiCamera(nil) }
+        }
         // The stage, the pill and its popover all follow the lights.
         .environment(\.colorScheme, app.lightsDown ? .dark : scheme)
     }
@@ -202,11 +205,14 @@ struct CameraCard: View {
     /// Plugin buttons in the caption ("React to a video").
     var accessory: AnyView? = nil
     var body: some View {
-        StageCameraFace(orientation: camera.orientation, corner: corner, accessory: accessory,
+        let wifi = app.wifiCamera
+        StageCameraFace(orientation: wifi?.rotation.orientation ?? camera.orientation, corner: corner, accessory: accessory,
                         next: (doc?.meta.takes.map(\.number).max() ?? 0) + 1,
                         rolling: app.phase.isRolling, lightsDown: app.lightsDown, mode: app.mode,
-                        paused: camera.paused, format: camera.formatDescription, wake: { camera.setPaused(false) }) {
+                        paused: wifi == nil && camera.paused, format: wifi == nil ? camera.formatDescription : "Wi-Fi · Camera audio",
+                        wake: { camera.setPaused(false) }) {
             CameraPreview(session: camera.session, fill: true, rotation: camera.previewRotation, corner: StageCameraFaceMetrics.radius)
+                .overlay { if let wifi { WiFiViewfinder(source: wifi) } }
         }
     }
 }
@@ -273,7 +279,8 @@ struct StageCameraFace<Preview: View>: View {
                 Label(mode.hasCamera ? "Screen too" : "Screen only", systemImage: "display").font(Theme.sans(11.5, .medium)).foregroundStyle(Theme.muted)
             }
             if !format.isEmpty && !paused {
-                Text(format).font(Theme.mono(11)).foregroundStyle(Theme.faint).lineLimit(1)
+                Text(format).font(Theme.mono(DS.FontSize.xs))
+                    .foregroundStyle(Theme.muted).lineLimit(1).help(format)
             }
         }
         .frame(height: 24)
@@ -413,15 +420,21 @@ struct RecordPill: View {
     let owner: UUID
     let snapshot: () -> StagePillInput
     @State private var devices = false
+    private var wifi = WiFiControls()
     @State private var fitted: UUID?
     @AppStorage(Plugins.removedKey) private var pluginsRemoved = ""
 
     var body: some View {
         let _ = pluginsRemoved
-        let native = StagePillAccessories(orientation: camera.orientation, format: camera.formatDescription,
+        let wireless = app.wifiCamera != nil
+        let cropped = camera.orientation == .vertical && camera.previewCropsToVertical && !camera.paused
+        let phone = camera.videoDevices.contains { $0.uniqueID == camera.videoID && !$0.desk && $0.model.hasPrefix("iPhone") }
+        let hint = cropped && phone ? ". Hold your iPhone upright before recording." : ""
+        let native = StagePillAccessories(orientation: camera.orientation, format: camera.formatDescription + hint,
+                                         cropped: cropped,
                                          flip: flip, screen: showScreen) { devicesButton }
         let clock = RecordPillClock(phase: app.phase, meter: camera.meter)
-        let mod = visible && !app.captureFenced ? Plugins.stagePill(StagePillContext(owner: owner, input: snapshot, part: { id in
+        let mod = visible && !wireless && !app.captureFenced ? Plugins.stagePill(StagePillContext(owner: owner, input: snapshot, part: { id in
             switch id {
             case "stage.meter": AnyView(clock.meterView)
             case "stage.orientation": AnyView(native.orientationButton)
@@ -432,18 +445,31 @@ struct RecordPill: View {
         })) : nil
         RecordPillFace(phase: app.phase, record: app.toggleRecord) {
             RecordPillClock(phase: app.phase, meter: camera.meter,
-                            showsMeter: mod?.decoration == nil || mod?.decoration?.id != fitted)
+                            showsMeter: !wireless && (mod?.decoration == nil || mod?.decoration?.id != fitted))
         } accessories: {
-            StagePillLane(decoration: mod?.decoration, native: native, fitted: $fitted)
+            if let source = app.wifiCamera {
+                TakesMenuButton(help: "Auto uses your face angle on this Mac. The picture locks when you press Record.") {
+                    HStack(spacing: 4) {
+                        Text(source.automatic ? "Auto · \(source.rotation.orientation.rawValue)" : source.rotation.label)
+                        Image(systemName: "chevron.down")
+                    }.font(Theme.sans(12, .medium)).padding(.horizontal, 8).frame(height: 28)
+                } content: { source.rotationRows(app) }
+                native.screenButton
+                Button(action: wifi.setup) { Label("Wi-Fi Camera", systemImage: "wifi").padding(DS.Space.s8) }
+                    .buttonStyle(PillGhostStyle()).help("Connection settings and disconnect")
+            } else {
+                StagePillLane(decoration: mod?.decoration, native: native, fitted: $fitted)
+            }
         }
-        .onChange(of: app.captureFenced) { _, on in if on { devices = false } }
-        .onChange(of: session) { devices = false }
+        .onChange(of: app.captureFenced) { _, on in if on { devices = false; wifi.request = nil } }
+        .onChange(of: session) { devices = false; wifi.request = nil }
+        .sheet(item: wifi.$request, content: wifi.panel)
     }
 
     private var devicesButton: some View {
         StageDevicesButton(action: { if !app.captureFenced { devices.toggle() } })
             .takesMenu(isPresented: $devices, width: 270) { [app, camera, screen] in
-                DevicePanel.rows(mode: app.mode, camera: camera, screen: screen)
+                DevicePanel.rows(mode: app.mode, camera: camera, screen: screen, wifi: wifi.setup, reconnect: wifi.reconnect)
             }
     }
 
@@ -461,6 +487,7 @@ struct RecordPill: View {
 struct StagePillAccessories<Devices: View>: View {
     let orientation: Orientation
     var format = ""
+    var cropped = false
     var flip: () -> Void = {}
     var screen: () -> Void = {}
     @ViewBuilder let devices: () -> Devices
@@ -474,7 +501,7 @@ struct StagePillAccessories<Devices: View>: View {
     }
 
     var orientationButton: some View {
-        ghost(orientation == .vertical ? "Vertical" : "Horizontal",
+        ghost(orientation == .horizontal ? "Horizontal" : cropped ? "Vertical · Cropped" : "Vertical",
               help: "Switch between vertical and horizontal. \(format)", action: flip)
             .stageMark("part", "stage.orientation", in: "bottom", owner: "stage.pill")
     }
@@ -580,7 +607,6 @@ struct RecordPillClock: View {
             VStack(alignment: .leading, spacing: 5) {
                 Text("0:00").font(Theme.sans(13).monospacedDigit()).foregroundStyle(Theme.muted)
                 if showsMeter { meterView }
-                else { Color.clear.frame(width: 36, height: 3) }
             }
             .frame(minWidth: 44, alignment: .leading)
         }

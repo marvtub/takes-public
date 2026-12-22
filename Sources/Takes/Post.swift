@@ -906,27 +906,52 @@ struct PlatformPostPane: View {
     /// right group, the post or the empty state, and the drawers beside the post.
     typealias SectionIDs = (bar: [String], tools: [String], main: [String], side: [String])
     private var sectionIDs: SectionIDs {
-        Self.sectionIDs(content: post.content != nil, slides: CarouselFile.platforms.contains(platform))
+        Self.sectionIDs(content: post.content != nil, slides: CarouselFile.platforms.contains(platform),
+                        variants: !post.variants.isEmpty || post.draft != "main",
+                        counter: Self.showsCounter(platform, editing: expanded, over: overLimit))
+    }
+    /// The bar is quiet (2026-12-19): a post with no variant shows no "Main" tab, and the length shows
+    /// only when it helps. LinkedIn has its count under the text while you edit, so its ring comes
+    /// only for a post that is too long. The other platforms show theirs while you edit, or when too long.
+    nonisolated static func showsCounter(_ platform: PostPlatform, editing: Bool, over: Bool) -> Bool {
+        switch platform {
+        case .article: true  // words and reading time: the article is always in its editor
+        case .linkedin: over
+        default: editing || over
+        }
+    }
+    /// The post is longer than its platform takes.
+    private var overLimit: Bool {
+        let count = shownText.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).count
+        switch platform {
+        case .article: return false
+        case .linkedin: return count > PostFile.limit
+        case .x: return (PostFile.tweets(post.text).map(\.count).max() ?? 0) > PostPlatform.x.limit
+        default: return count > platform.limit
+        }
     }
     /// Every section of the floating bar. The room the page keeps under the bar follows these.
     nonisolated static let barIDs = ["post.switch", "post.variants", "post.slides", "post.counter", "post.actions"]
     /// The room the page keeps for the bar, or none when a layout hides the whole bar.
     private func barRoom(_ size: CGFloat) -> CGFloat { layouts.draws("post", Self.barIDs) ? size : 0 }
 
-    nonisolated static func sectionIDs(content: Bool, slides: Bool) -> SectionIDs {
+    nonisolated static func sectionIDs(content: Bool, slides: Bool, variants: Bool = true, counter: Bool = true) -> SectionIDs {
         guard content else { return (["post.switch"], [], ["post.empty"], []) }
-        return (["post.switch", "post.variants"] + (slides ? ["post.slides"] : []), ["post.counter", "post.actions"], ["post.feed"], ["post.side"])
+        return (["post.switch"] + (variants ? ["post.variants"] : []) + (slides ? ["post.slides"] : []),
+                (counter ? ["post.counter"] : []) + ["post.actions"], ["post.feed"], ["post.side"])
     }
 
     @ViewBuilder private func section(_ id: String) -> some View {
         switch id {
         case "post.switch": PostSideSwitch(doc: doc, current: platform.rawValue, from: from, pick: { post.close(); pick($0) })
-        case "post.variants": PostDraftBar(post: post, showHistory: $showHistory)
+        case "post.variants": PostDraftBar(post: post, showHistory: $showHistory, history: false)
         case "post.slides": slideControls
         case "post.counter": counter
         case "post.actions": barActions
         case "post.empty": empty  // its room under the bar is the board's (BoardChromeTable)
-        case "post.feed": feedView
+        case "post.feed":
+            // The cover is picked on the post's video (Cover.swift). Slides and the article have none.
+            feedView.environment(\.postCover, platform != .article && !slidesOn ? PostCover(session: doc.url, platform: platform) : nil)
         case "post.side": sideTabs
         default: EmptyView()
         }
@@ -1016,7 +1041,9 @@ struct PlatformPostPane: View {
         }
     }
 
-    /// Edit or feed view, components, cover, comment and copy.
+    /// History and copy (2026-12-19). The pen, the cover and the comment button left the bar: a click on the
+    /// text opens it and "show less" closes it, the cover is on the video, and Comment is on selected text
+    /// and under the post. The article keeps its components and its comment button: it has no card.
     private var barActions: some View {
         HStack(spacing: 2) {
             if platform == .article {
@@ -1028,21 +1055,11 @@ struct PlatformPostPane: View {
                             insertComponent = (md, (insertComponent?.token ?? 0) + 1)
                         }
                     }
-            } else {
-            Button {
-                withAnimation(Theme.motion) { expanded.toggle() }
-                if expanded { focusToken += 1 } else { releaseKeys() }
-            } label: {
-                Image(systemName: expanded ? "eye" : "pencil").frame(width: 30, height: 28)
-                    .contentTransition(.symbolEffect(.replace))
+                Button { startComment() } label: { Image(systemName: "text.bubble").frame(width: 30, height: 28) }
+                    .help("Comment for Takes: on the selected text, or on the whole post")
             }
-            .help(expanded ? "Feed view: cut after three lines, as the feed does" : "Show the whole post and edit it")
-            }
-            if platform != .article, !slidesOn, let media, Asset.kind(of: media) == .video {
-                CoverPicker(session: doc.url, platform: platform, video: media)
-            }
-            Button { startComment() } label: { Image(systemName: "text.bubble").frame(width: 30, height: 28) }
-                .help("Comment for Takes: on the selected text, or on the whole post")
+            Button { showHistory = true } label: { Image(systemName: "clock.arrow.circlepath").frame(width: 30, height: 28) }
+                .help("Post history: \(post.historyCount) versions")
             Button {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(post.text.trimmingCharacters(in: .whitespacesAndNewlines), forType: .string)
@@ -1783,10 +1800,19 @@ struct LinkedInCard: View {
             VStack(alignment: .trailing, spacing: 4) {
                 PostEditor(text: $text, identity: draft, highlights: highlights, reveal: reveal, focusToken: focusToken,
                            onSelect: onSelect, onComment: onComment)
-                Button("show less", action: onCollapse)
-                    .buttonStyle(.plain)
-                    .font(LinkedIn.font(14)).foregroundStyle(LinkedIn.muted)
-                    .help("Back to the feed view, cut after three lines")
+                HStack(alignment: .firstTextBaseline) {
+                    // The length is here, not in the bar (2026-12-19): you need it while you write.
+                    let count = text.trimmingCharacters(in: .whitespacesAndNewlines).count
+                    Text("\(count.formatted()) of \(PostFile.limit.formatted()) characters")
+                        .font(LinkedIn.font(12)).monospacedDigit()
+                        .foregroundStyle(count > PostFile.limit ? Theme.accentInk : LinkedIn.muted)
+                        .help(count > PostFile.limit ? "LinkedIn cuts posts over \(PostFile.limit.formatted()) characters" : "")
+                    Spacer(minLength: 8)
+                    Button("show less", action: onCollapse)
+                        .buttonStyle(.plain)
+                        .font(LinkedIn.font(14)).foregroundStyle(LinkedIn.muted)
+                        .help("Back to the feed view, cut after three lines")
+                }
             }
         } else if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             Text("What do you want to talk about?").font(LinkedIn.font(14)).foregroundStyle(LinkedIn.muted)
@@ -1983,6 +2009,7 @@ struct PostMedia: View {
         }
         .onHover { h in withAnimation(Theme.motion) { hover = h } }
         .help(url.lastPathComponent)
+        .modifier(CoverOnHover(video: url))
     }
 
     /// Where comments on the video live: the library it sits in, else its session.

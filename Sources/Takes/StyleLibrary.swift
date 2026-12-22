@@ -736,7 +736,7 @@ struct StylesBoard: View {
         .onTapGesture { opened = dir }
         .help([c.description, c.source.map { "From \($0)" }].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n\n"))
         .takesContextMenu {
-            MenuButton("Show in Finder", icon: "folder") { NSWorkspace.shared.revealSoon([dir]) }
+            MenuButton("Reveal in Finder", icon: "folder") { NSWorkspace.shared.revealSoon([dir]) }
             if let p = c.preview { MenuButton("Open to comment on it", icon: "text.bubble") { opened = dir; app.styleFile = p } }
             if c.preview != nil { MenuButton("Render the preview again", icon: "arrow.clockwise") { ask(Self.previewAsk(c.name)) } }
             MenuDivider()
@@ -937,7 +937,7 @@ struct LibrarySection: View {
                 Spacer()
             }
             .takesContextMenu {
-                if store.exists { MenuButton("Show in Finder", icon: "folder") { NSWorkspace.shared.revealSoon([dir]) } }
+                if store.exists { MenuButton("Reveal in Finder", icon: "folder") { NSWorkspace.shared.revealSoon([dir]) } }
             }
             if !store.hasContent {
                 empty
@@ -1148,12 +1148,7 @@ struct LibrarySection: View {
 
     /// A library file's right-click rows (Takes menu kit, 2026-10-11).
     @MenuBuilder private func fileMenu(_ url: URL, _ rel: String, _ app: AppModel) -> [MenuItem] {
-        MenuButton("Open", icon: "arrow.up.forward.app") { NSWorkspace.shared.openSoon(url) }
-        MenuButton("Reveal in Finder", icon: "folder") { NSWorkspace.shared.revealSoon([url]) }
-        MenuButton("Copy Path", icon: "doc.on.doc") {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(url.path, forType: .string)
-        }
+        FileRows.all(url)
         MenuDivider()
         MenuGroup("Copy to Library", icon: "square.on.square") {
             for t in copyTargets {

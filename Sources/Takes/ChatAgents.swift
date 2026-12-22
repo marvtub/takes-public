@@ -293,6 +293,8 @@ struct AgentLine: View {
 struct AgentCard: View {
     var chat: ClaudeChat
     var previewModels: [ChatModel]? = nil
+    /// Home also owns a routing conversation, so it handles the switch itself.
+    var pickAgent: ((ChatAgent) -> Void)? = nil
     let close: () -> Void
     @Environment(\.openSettings) private var openSettings
     @AppStorage("chatAgent") private var agentRaw = ChatAgent.claude.rawValue
@@ -357,6 +359,7 @@ struct AgentCard: View {
         let line = !there ? "Not on this Mac" : (status.signedIn[a] ?? nil) ?? a.plan
         return Button {
             guard !selected, there else { return }
+            if let pickAgent { pickAgent(a); return }
             if chat.switchAgent(to: a) { switched = a } else { switched = nil }
         } label: {
             HStack(spacing: 10) {

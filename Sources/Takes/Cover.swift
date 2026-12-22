@@ -6,7 +6,7 @@ import SwiftUI
 // A cover is a thumbnail baked into the video as its first frames, so the feed and the player show
 // it before the video plays (2026-10-02: The user had thumbnails but no way to get one into the video).
 //
-// The Cover button on the Post tab picks one for the platform on show: each platform has its own
+// The Cover label on the post's video (Post tab, 2026-12-19: it was a button in the bar) picks one for the platform on show: each platform has its own
 // video, and its versions (Main, Short, ...) share it. Takes makes the next edit version: the
 // image for `Cover.seconds`, then that post's video. That post then shows the new version. Its
 // front matter keeps the choice, so Claude can put the same cover on each later edit:
@@ -291,7 +291,7 @@ extension AppModel {
     }
 }
 
-/// The Cover button on the Post toolbar: the post's cover, and the session's thumbnails of the
+/// The Cover label on the post's video (`pill`), or a button for a bar: the post's cover, and the session's thumbnails of the
 /// same shape to pick from.
 struct CoverPicker: View {
     @Environment(AppModel.self) var app
@@ -299,6 +299,10 @@ struct CoverPicker: View {
     let platform: PostPlatform
     /// The video the post shows.
     let video: URL
+    /// On the video: a small "Cover" label that shows while the pointer is on the video (`shown`), while its panel
+    /// is open and while a cover is made. Else it is an icon button for a bar.
+    var pill = false
+    var shown = true
     @State private var open = false
     @State private var current: URL?
     @State private var choices: [URL] = []
@@ -306,25 +310,45 @@ struct CoverPicker: View {
 
     private var busy: Bool { app.coverWork.contains(PostFile.url(session, platform).standardizedFileURL) }
 
-    var body: some View {
-        Button { open.toggle() } label: {
-            ZStack {
-                if busy {
-                    LayerSpinner(color: Theme.ink, lineWidth: 1.5, inset: 1).frame(width: 13, height: 13)
-                } else if let current, let img = images[current] {
-                    Image(nsImage: img).resizable().scaledToFill()
-                        .frame(width: 18, height: 18).clipShape(RoundedRectangle(cornerRadius: 4))
-                } else {
-                    Image(systemName: "photo.on.rectangle")
-                }
-            }
-            .frame(width: 30, height: 28)
+    @ViewBuilder private var mark: some View {
+        if busy {
+            LayerSpinner(color: pill ? .white : Theme.ink, lineWidth: 1.5, inset: 1).frame(width: 13, height: 13)
+        } else if let current, let img = images[current] {
+            Image(nsImage: img).resizable().scaledToFill()
+                .frame(width: pill ? 14 : 18, height: pill ? 14 : 18).clipShape(RoundedRectangle(cornerRadius: pill ? 3 : 4))
+        } else {
+            Image(systemName: "photo.on.rectangle")
         }
+    }
+
+    var body: some View {
+        let visible = !pill || shown || open || busy
+        // In a bar the button takes the bar's style; on the video it is the label alone.
+        Group { if pill { button.buttonStyle(.plain) } else { button } }
+        .opacity(visible ? 1 : 0).allowsHitTesting(visible)
+        .animation(Theme.motion, value: visible)
         .help(busy ? "Making the cover version…" : current == nil
               ? "Cover: put a thumbnail in the first frames of the \(platform.name) video"
               : "Cover: \(current!.lastPathComponent). Click to change it")
         .takesPopover(isPresented: $open) { panel }
         .task(id: "\(video.path)|\(busy)") { await load() }
+    }
+
+    private var button: some View {
+        Button { open.toggle() } label: {
+            if pill {
+                HStack(spacing: 5) {
+                    mark
+                    Text("Cover")
+                }
+                .font(Theme.sans(11, .semibold)).foregroundStyle(.white)
+                .padding(.horizontal, 8).padding(.vertical, 3)
+                .background(.black.opacity(0.6), in: Capsule())
+                .contentShape(Capsule())
+            } else {
+                ZStack { mark }.frame(width: 30, height: 28)
+            }
+        }
     }
 
     private func load() async {
@@ -410,5 +434,41 @@ struct CoverPicker: View {
         .buttonStyle(.plain)
         .disabled(busy || app.isRecording)
         .help(on ? "The cover now. Click to make the newest edit again with it." : "Use as the \(platform.name) cover")
+    }
+}
+
+/// What the cover on a post's video needs: set by the Post tab for a video post, nil where a post has no cover (slides, the article).
+struct PostCover: Equatable {
+    let session: URL
+    let platform: PostPlatform
+}
+
+private struct PostCoverKey: EnvironmentKey {
+    static let defaultValue: PostCover? = nil
+}
+
+extension EnvironmentValues {
+    var postCover: PostCover? {
+        get { self[PostCoverKey.self] }
+        set { self[PostCoverKey.self] = newValue }
+    }
+}
+
+/// The cover is picked on the video it belongs to (2026-12-19), not in the bar: "Cover" shows at the top right
+/// of the post's video while the pointer is on it.
+struct CoverOnHover: ViewModifier {
+    let video: URL?
+    @Environment(\.postCover) private var cover
+    @State private var hover = false
+
+    func body(content: Content) -> some View {
+        content
+            .overlay(alignment: .topTrailing) {
+                if let cover, let video, Asset.kind(of: video) == .video {
+                    CoverPicker(session: cover.session, platform: cover.platform, video: video, pill: true, shown: hover)
+                        .padding(10)
+                }
+            }
+            .onHover { hover = $0 }
     }
 }

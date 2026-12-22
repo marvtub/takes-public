@@ -256,6 +256,7 @@ struct VerticalCard: View {
                 VerticalEmpty(height: phoneHeight).environment(\.colorScheme, scheme)
             } else {
                 VerticalPhone(place: preview, media: media, name: name, caption: text, title: title, height: phoneHeight)
+                    .modifier(CoverOnHover(video: media))
                 placePicker
             }
         }

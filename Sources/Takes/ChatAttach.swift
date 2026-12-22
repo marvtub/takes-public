@@ -49,21 +49,23 @@ enum ChatAttach {
     /// ⌘V: files or an image on the clipboard become files of the chat. False when the clipboard
     /// has text, so the box pastes it as usual. Reads the clipboard; never writes it.
     @MainActor static func paste(into chat: ClaudeChat) -> Bool {
-        paste { add($0, to: chat) }
+        paste(pending: { chat.pendingImages += $0 }) { add($0, to: chat) }
     }
 
-    @MainActor static func paste(add: @escaping @MainActor (URL) -> Void) -> Bool {
-        let pb = NSPasteboard.general
+    @MainActor static func paste(from pb: NSPasteboard = .general, folder directory: URL = folder,
+                                 pending: @escaping @MainActor (Int) -> Void = { _ in }, add: @escaping @MainActor (URL) -> Void) -> Bool {
         let urls = (pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
         if !urls.isEmpty {
             urls.forEach { add($0) }
             return true
         }
+        // Take encoded bytes now; don't decode a screenshot and make a TIFF on the UI thread.
         guard pb.string(forType: .string) == nil,
-              let image = NSImage(pasteboard: pb), let tiff = image.tiffRepresentation else { return false }
-        Task.detached {
-            guard let url = save(tiff) else { return }
-            await MainActor.run { add(url) }
+              let bytes = pb.data(forType: .png) ?? pb.data(forType: .tiff) ?? NSImage(pasteboard: pb)?.tiffRepresentation else { return false }
+        pending(1)
+        Task {
+            defer { pending(-1) }
+            if let url = await Task.detached(priority: .userInitiated, operation: { save(bytes, in: directory) }).value { add(url) }
         }
         return true
     }
@@ -76,20 +78,22 @@ enum ChatAttach {
         .first { FileManager.default.isExecutableFile(atPath: $0) }
 
     /// Saves image data as lossless WebP, else as a PNG; returns its file. Slow: not on the main thread.
-    nonisolated static func save(_ data: Data) -> URL? {
-        guard let png = savePNG(data) else { return nil }
+    nonisolated static func save(_ data: Data, in directory: URL = folder) -> URL? {
+        guard let png = savePNG(data, in: directory) else { return nil }
         guard let cwebp else { return png }
         let webp = png.deletingPathExtension().appendingPathExtension("webp")
         let p = Process()
         p.executableURL = URL(fileURLWithPath: cwebp)
         // -exact keeps the colour under transparent pixels too: every pixel stays as it was.
-        p.arguments = ["-quiet", "-lossless", "-exact", "-z", "6", "-metadata", "icc", png.path, "-o", webp.path]
+        // Level 1 roughly halved the encoding time for screenshots (2026-12-21).
+        p.arguments = ["-quiet", "-lossless", "-exact", "-z", "1", "-metadata", "icc", png.path, "-o", webp.path]
         p.standardOutput = FileHandle.nullDevice
         p.standardError = FileHandle.nullDevice
         guard (try? p.run()) != nil else { return png }
         p.waitUntilExit()
         let size = { (u: URL) in (try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0 }
-        guard p.terminationStatus == 0, size(webp) > 0, size(webp) < size(png) else {
+        // macOS can reject a valid, highly compressed image. Keep the readable original.
+        guard p.terminationStatus == 0, size(webp) > 0, size(webp) < size(png), NSImage(contentsOf: webp) != nil else {
             try? FileManager.default.removeItem(at: webp)
             return png
         }
@@ -97,13 +101,12 @@ enum ChatAttach {
         return webp
     }
 
-    nonisolated private static func savePNG(_ data: Data) -> URL? {
+    nonisolated private static func savePNG(_ data: Data, in dir: URL) -> URL? {
         guard let rep = NSBitmapImageRep(data: data),
               let png = rep.representation(using: .png, properties: [:]) else { return nil }
         let f = DateFormatter()
         f.dateFormat = "yyyy-MM-dd 'at' HH.mm.ss"
         let name = "Image \(f.string(from: Date())) \(UUID().uuidString.prefix(4)).png"
-        let dir = folder
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let url = dir.appending(path: name)
         return (try? png.write(to: url)) != nil ? url : nil

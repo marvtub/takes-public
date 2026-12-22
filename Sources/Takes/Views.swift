@@ -35,7 +35,7 @@ struct TakesApp: App {
                 .frame(minWidth: 960, minHeight: 580)
                 .overlay(alignment: .top) { PhonePairBanner().environment(app) }
                 .overlay { ScreenFindLayer().ignoresSafeArea() }
-                .overlay { SearchPalette().environment(app) }
+                .overlay { SearchPalette().menuLayer().environment(app) }
                 .overlay { OnboardingLayer().environment(app) }
                 .overlay { FirstTakeLayer().environment(app) }
                 .overlay { Plugins.autopost.map { $0.layer(app) } }
@@ -1149,13 +1149,24 @@ struct DetailView: View {
             } else {
                 HStack(spacing: DS.Space.s12) {
                     Text("Home").font(Theme.sans(DS.FontSize.lg, .semibold))
-                    if let project = library.selectedProject {
-                        Text(project.lastPathComponent).foregroundStyle(Theme.muted).lineLimit(1)
+                    if app.start.talking {
+                        Spacer()
+                        Button {
+                            app.start.startOver()
+                            app.start.focusToken += 1
+                        } label: {
+                            Label("New chat", systemImage: "square.and.pencil")
+                                .font(Theme.sans(12.5, .medium)).foregroundStyle(Theme.muted).padding(8)
+                        }.buttonStyle(PressStyle())
+                    } else {
+                        if let project = library.selectedProject {
+                            Text(project.lastPathComponent).foregroundStyle(Theme.muted).lineLimit(1)
+                        }
+                        Spacer()
+                        ModeSwitcher(tab: Binding(get: { SessionMode.record.rawValue }, set: {
+                            if let mode = SessionMode(rawValue: $0) { app.chooseMode(mode) }
+                        }))
                     }
-                    Spacer()
-                    ModeSwitcher(tab: Binding(get: { SessionMode.record.rawValue }, set: {
-                        if let mode = SessionMode(rawValue: $0) { app.chooseMode(mode) }
-                    }))
                 }
                 .padding(.leading, DS.Space.s20 + titleInset).padding(.trailing, DS.Space.s12)
                 .frame(height: Chrome.bar).gesture(WindowDragGesture())
@@ -1258,7 +1269,6 @@ struct DetailView: View {
                     // Keep the camera layer attached while the capture session powers down.
                     RecordStage(library: library, camera: camera, screen: screen, rightTab: rightTab, visible: cover == nil && !app.atHome)
                         .liveLayer(!app.atHome).accessibilityHidden(app.atHome)
-                    if app.atHome { EmptySessionView(library: library) }
                 }
             } right: {
                 // Not under a full-window tab: that tab shows the chat, and a second copy out of
@@ -1281,12 +1291,19 @@ struct DetailView: View {
                             }
                         }
                         .environment(\.colorScheme, app.lightsDown ? .dark : scheme)
+                    } else if app.atHome {
+                        // Under the start screen: no hidden script box that could take the keys.
+                        Theme.paper
                     } else {
                         HomeScript()
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+            // Home takes the whole pane (2026-12-19): one field for what you want. Before, the start
+            // panel had the left half and an empty script box the right. A pasted script still starts
+            // a session (StartRouter.isScript).
+            .overlay { if app.atHome { EmptySessionView(library: library) } }
     }
 
 }
@@ -1327,15 +1344,39 @@ struct LivePill: View {
 /// A Takes menu since 2026-10-11: one list, a section each for camera, microphone and screen.
 enum DevicePanel {
     @MainActor @MenuBuilder
-    static func rows(mode: Mode, camera: CameraRecorder, screen: ScreenRecorder) -> [MenuItem] {
+    static func inputs(_ sources: [CaptureSource], selected: String?, icon: String,
+                       choose: @escaping (String) -> Void) -> [MenuItem] {
+        for d in sources.filter({ !$0.desk }) {
+            MenuButton(d.name, icon: icon, checked: d.uniqueID == selected) { choose(d.uniqueID) }
+        }
+        let desks = sources.filter(\.desk)
+        if !desks.isEmpty {
+            MenuGroup("Desk View", detail: desks.first { $0.uniqueID == selected }?.name) {
+                for d in desks {
+                    MenuButton(d.name, icon: "deskview", checked: d.uniqueID == selected) { choose(d.uniqueID) }
+                }
+            }
+        }
+    }
+
+    @MainActor @MenuBuilder
+    static func cameraRows(mode: Mode, camera: CameraRecorder, wireless: Bool, choose: @escaping (String) -> Void,
+                           wifi: @escaping () -> Void, reconnect: (() -> Void)?) -> [MenuItem] {
+        if mode.hasCamera {
+            inputs(camera.videoDevices, selected: wireless ? nil : camera.videoID, icon: "video", choose: choose)
+            if !wireless, let reconnect { MenuButton("Connect Sony", icon: "wifi", detail: "Trusted Wi-Fi", action: reconnect) }
+            MenuButton("Wi-Fi Camera…", icon: "wifi", detail: !wireless && reconnect == nil ? "Set up Sony" : "Settings",
+                       checked: wireless, action: wifi)
+        }
+    }
+
+    @MainActor @MenuBuilder
+    static func rows(mode: Mode, camera: CameraRecorder, screen: ScreenRecorder, wifi: @escaping () -> Void,
+                     reconnect: (() -> Void)? = nil) -> [MenuItem] {
         MenuLabel("Camera")
-        for d in camera.videoDevices {
-            MenuButton(d.localizedName, icon: "video", checked: d.uniqueID == camera.videoID) { camera.chooseVideo(d.uniqueID) }
-        }
+        cameraRows(mode: mode, camera: camera, wireless: false, choose: camera.chooseVideo, wifi: wifi, reconnect: reconnect)
         MenuLabel("Microphone")
-        for d in camera.audioDevices {
-            MenuButton(d.localizedName, icon: "mic", checked: d.uniqueID == camera.audioID) { camera.chooseAudio(d.uniqueID) }
-        }
+        inputs(camera.audioDevices, selected: camera.audioID, icon: "mic", choose: camera.chooseAudio)
         MenuView("meter") {
             LevelMeter(meter: camera.meter, track: Theme.border, fill: Theme.live)
                 .frame(height: 2).clipShape(Capsule())
@@ -1345,7 +1386,7 @@ enum DevicePanel {
         if mode.hasScreen {
             MenuLabel("Screen")
             for d in screen.displays {
-                MenuButton(d.name, icon: "display", checked: d.id == screen.displayID) { screen.displayID = d.id }
+                MenuButton(d.name, icon: "display", checked: d == screen.display) { screen.choose(d) }
             }
             MenuView("screen-note") {
                 Text("Takes hides itself from the screen file.").font(Theme.sans(11)).foregroundStyle(Theme.faint)
@@ -1884,52 +1925,70 @@ struct EmptySessionView: View {
         let _ = Perf.body("EmptySessionView")
         let sessions = library.projects.flatMap { library.grouped[$0.url] ?? [] }
         StartPanel(last: last?.session.title, lastPath: last?.session.url.path,
-                   video: last?.video, time: last?.time, importing: flow.importing, importError: flow.importError,
+                   video: last?.video, importing: flow.importing, importError: flow.importError,
+                   flow: app.start, sessionURLs: Set(sessions.map { $0.url.standardizedFileURL }),
+                   micOff: app.isRecording, toast: { app.show(toast: $0) },
                    // A plugin's part at the top (2026-11-06, the admin Mods slot "home").
                    top: Plugins.slot("home", open: { app.follow($0) }), checkIn: checkIn,
                    record: { app.chooseMode(.record) },
                    importFootage: { flow.chooseVideo(app: app, fromHome: true) },
-                   open: { if let last { app.continueEditing(last) } },
-                   mascot: Mascot(size: DS.Space.s32 * 3, artwork: flow.mascot))
+                   mascot: Mascot(size: 64, artwork: flow.mascot))
+            .environment(\.openURL, ChatReply.links(app))
+            .onAppear { app.wireStart() }
             .task(id: sessions) {
-                let work = Task.detached(priority: .userInitiated) { SessionView.latest(sessions) }
+                let work = Task.detached(priority: .userInitiated) { (SessionView.latest(sessions), StartVideos.load(sessions)) }
                 let result = await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
-                if !Task.isCancelled { last = result }
+                if !Task.isCancelled { last = result.0; app.start.videos = result.1 }
             }
     }
 }
 
-/// The start panel (2026-11-10): the mascot, one line and Record in the middle, the last session at the foot.
+/// The start panel: the mascot and one question, the field for the answer, and your videos to continue
+/// (2026-12-19; before, Record and a "Continue editing" card). After you send, the thread takes the hero's place.
 /// Its three parts are named sections (2026-11-11, board "start"), so a mod can hide, move or redraw them live.
 struct StartPanel: View {
     var last: String?
     /// The last session's folder, for a mod's open_session.
     var lastPath: String? = nil
     var video: URL?
-    var time: Double?
     var importing = false
     var importError: String?
-    @State private var thumbnail: NSImage?
+    /// The field and what came of its message (Start.swift). A test gets a new one, with no videos.
+    var flow = StartFlow()
+    var sessionURLs: Set<URL> = []
+    var micOff = false
+    var toast: (String) -> Void = { _ in }
     var top: AnyView? = nil
     var checkIn: AnyView? = nil
     var record: () -> Void = {}
     var importFootage: () -> Void = {}
-    var open: () -> Void = {}
-    var mascot = Mascot(size: DS.Space.s32 * 3)
+    var mascot = Mascot(size: 64)
+    /// A picture test: the agent card's models with no agent on this Mac.
+    var previewModels: [ChatModel]? = nil
 
-    static let title = "Ready when you are."
-    static let sample = Bundle.main.resourceURL.flatMap { NSImage(contentsOf: $0.appending(path: "Onboarding/svalbard.jpg")) }
-    /// The sections on screen, in Takes's order: the middle group, then the foot.
+    static let title = "What’s on your mind?"
+    static let hint = "Ask a question or tell me what you want to make."
+    /// The welcome artwork and question.
+    static let heroHeight: CGFloat = 148
+    /// The sections on screen, in Takes's order. All are in the middle: the foot is for a layout that wants it.
     nonisolated static func sectionIDs(last: Bool) -> (middle: [String], foot: [String]) {
-        (["start.hero", "start.actions"], last ? ["start.continue"] : [])
+        (["start.hero", "start.actions"] + (last ? ["start.continue"] : []), [])
+    }
+    /// The videos under the field: those with a picture. With none, the last session alone.
+    private var shown: [StartVideo] {
+        let pictured = flow.videos.filter { $0.picture != nil }
+        if !pictured.isEmpty { return pictured }
+        if let first = flow.videos.first { return [first] }
+        return last.map { [StartVideo(url: URL(fileURLWithPath: lastPath ?? "/"), title: $0, picture: video)] } ?? []
     }
     private func snapshots(for ids: [String]) -> [String: [String: Any]] {
         let session: [String: Any] = ["title": last ?? NSNull(), "path": lastPath ?? NSNull()]
         return Dictionary(uniqueKeysWithValues: ids.map { id in
             switch id {
-            case "start.hero": (id, ["title": Self.title, "last": session])
+            case "start.hero": (id, ["title": Self.title, "hint": Self.hint, "last": session])
             case "start.actions": (id, ["record_key": "⌘R", "new_key": "⌘N", "last": session])
-            default: (id, ["label": "Continue editing", "title": last ?? NSNull(), "path": lastPath ?? NSNull()])
+            default: (id, ["label": "Continue a video", "title": last ?? NSNull(), "path": lastPath ?? NSNull(),
+                           "videos": shown.map { ["title": $0.title, "path": $0.url.path, "status": $0.status] }])
             }
         })
     }
@@ -1938,30 +1997,44 @@ struct StartPanel: View {
     @Environment(\.boardShot) private var shot
 
     var body: some View {
-        let ids = Self.sectionIDs(last: last != nil)
+        let preview = flow.preview
+        let ids = Self.sectionIDs(last: !flow.talking && (last != nil || !flow.videos.isEmpty))
         let routing = BoardRouting.start
         let plan = routing.resolve(board: "start", offered: ids.middle + ids.foot,
                                    active: Set(routing.hosts), layout: layouts.of("start"))
         let _ = shot?.offer("start", plan.offered)
         let _ = shot?.plans.updateValue(plan, forKey: "start")
-        VStack(spacing: 24) {
-            if let top { top.frame(maxWidth: .infinity, alignment: .leading) }
-            Spacer(minLength: 0)
-            host("middle", plan: plan)
-            Spacer(minLength: 0)
-            host("foot", plan: plan)
+        GeometryReader { geo in
+            let narrow = geo.size.width < 820
+            let clip = flow.talking ? preview.clip : nil
+            let showing = clip != nil && !preview.collapsed && (!narrow || preview.expanded)
+            let pane = min(geo.size.width * 0.94, narrow ? 380 : min(455, max(300, geo.size.width * 0.36)))
+            ZStack(alignment: .trailing) {
+                VStack(spacing: 0) {
+                    if let clip, !showing { StartPreviewStrip(clip: clip, preview: preview) }
+                    VStack(spacing: flow.talking ? 0 : 24) {
+                        if !flow.talking, let top { top.frame(maxWidth: .infinity, alignment: .leading) }
+                        if !flow.talking { Spacer(minLength: 0) }
+                        host("middle", plan: plan)
+                        if !flow.talking { Spacer(minLength: 0) }
+                        host("foot", plan: plan)
+                    }
+                    .environment(\.boardPlan, plan)
+                    .frame(maxWidth: flow.talking ? 760 : 640, maxHeight: .infinity)
+                    .padding(.horizontal, geo.size.width < 600 ? 14 : 32)
+                    .padding(.bottom, geo.size.height < 500 ? 12 : 32)
+                    .padding(.top, flow.talking ? 0 : 16)
+                    .frame(maxWidth: .infinity)
+                }
+                .padding(.trailing, showing && !narrow ? pane : 0)
+                if let clip, showing {
+                    if narrow { Color.black.opacity(0.18).onTapGesture { preview.expanded = false } }
+                    StartVideoPane(clip: clip, preview: preview).id(clip.file).frame(width: pane)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .environment(\.boardPlan, plan)
-        .frame(maxWidth: 380)
-        .padding(DS.Space.s24)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(RadialGradient(colors: [Theme.accentSoft, Theme.canvas], center: .center, startRadius: 0, endRadius: 340))
-        .task(id: video) {
-            thumbnail = nil
-            guard let video else { return }
-            let image = await Thumbs.shared.frame(waitingFor: video, tries: 1)
-            if !Task.isCancelled { thumbnail = image }
-        }
+        .background(Theme.paper)
     }
 
     private func host(_ name: String, plan: BoardPlan) -> some View {
@@ -1978,77 +2051,44 @@ struct StartPanel: View {
     @ViewBuilder private func section(_ id: String) -> some View {
         switch id {
         case "start.hero":
-            if let checkIn { checkIn }
-            else {
-                VStack(spacing: DS.Space.s20) {
-                    HStack(spacing: 0) {
-                        if let art = thumbnail ?? Self.sample {
-                            Image(nsImage: art).resizable().scaledToFill()
-                                .frame(width: DS.Space.s32, height: DS.Space.s24 * 2).clipped()
-                                .padding(DS.Space.s4).padding(.bottom, DS.Space.s4)
-                                .background(Theme.paper, in: RoundedRectangle(cornerRadius: DS.Radius.r6))
-                                .rotationEffect(.degrees(-14)).offset(y: -DS.Space.s14)
-                        }
-                        mascot
-                        Image(systemName: "movieclapper.fill").font(.system(size: DS.Space.s24 * 2))
-                            .foregroundStyle(Theme.accent).rotationEffect(.degrees(12)).offset(y: -DS.Space.s14)
+            if flow.talking {
+                VStack(spacing: 0) {
+                    StartNimo(mood: StartNimo.mood(flow.stage, chat: flow.chat?.mood),
+                              tool: flow.chat?.mood == .working ? flow.chat?.messages.last?.text : nil,
+                              win: flow.chat?.celebration.current)
+                        .padding(.top, 12).zIndex(1)
+                    StartThreadRoom(sent: flow.chat?.sent ?? 0) {
+                        StartThread(flow: flow, sessionURLs: sessionURLs)
+                            .padding(.top, 20).padding(.bottom, 12)
                     }
-                    .overlay(alignment: .topTrailing) {
-                        Image(systemName: "sparkle").foregroundStyle(Theme.warn).offset(x: -DS.Space.s32, y: -DS.Space.s6)
+                    .overlay(alignment: .top) {
+                        LinearGradient(colors: [Theme.paper, Theme.paper.opacity(0)], startPoint: .top, endPoint: .bottom)
+                            .frame(height: 18).allowsHitTesting(false)
                     }
-                    .accessibilityHidden(true)
-                    Text(Self.title)
-                        .font(Theme.display(DS.FontSize.displayLg)).foregroundStyle(Theme.ink)
-                        .multilineTextAlignment(.center)
                 }
+            } else if let checkIn { checkIn }
+            else {
+                VStack(spacing: 0) {
+                    Mascot(size: 64, artwork: mascot.artwork).accessibilityHidden(true)
+                    Text(Self.title)
+                        .font(Theme.display(30)).foregroundStyle(Theme.ink)
+                        .multilineTextAlignment(.center).padding(.top, 14)
+                    Text(Self.hint)
+                        .font(Theme.sans(14)).foregroundStyle(Theme.muted)
+                        .multilineTextAlignment(.center).padding(.top, 6)
+                }
+                .frame(minHeight: Self.heroHeight, alignment: .bottom)
             }
         case "start.actions":
             VStack(spacing: DS.Space.s8) {
-                HStack(spacing: DS.Space.s10) {
-                    Button(action: record) { Label("Record", systemImage: "video") }
-                        .buttonStyle(AccentButtonStyle(kind: .accent)).help("Set up a take")
-                    Button(action: importFootage) {
-                        Label(importing ? "Copying video…" : "Import footage", systemImage: "arrow.down.to.line")
-                    }.buttonStyle(AccentButtonStyle(kind: .quiet))
-                }.disabled(importing)
+                StartField(flow: flow, micOff: micOff, importing: importing, record: record, importFootage: importFootage, toast: toast,
+                           previewModels: previewModels)
                 if let importError { Text(importError).font(Theme.sans(DS.FontSize.sm)).foregroundStyle(Theme.muted) }
             }
         case "start.continue":
-            Button(action: open) {
-                HStack(spacing: DS.Space.s12) {
-                    if let thumbnail {
-                        Image(nsImage: thumbnail).resizable().scaledToFill()
-                            .frame(width: DS.Space.s20 * 2, height: DS.Space.s20 * 2)
-                            .clipShape(RoundedRectangle(cornerRadius: DS.Radius.r8))
-                    }
-                    VStack(alignment: .leading, spacing: DS.Space.s2) {
-                        Text("Continue editing").font(Theme.sans(DS.FontSize.sm, .medium)).foregroundStyle(Theme.accentInk)
-                        Text(last ?? "").font(Theme.sans(DS.FontSize.body, .semibold)).foregroundStyle(Theme.ink).lineLimit(1)
-                    }
-                    Spacer(minLength: 0)
-                    if let time { Text(SessionDoc.clock(time)).font(Theme.sans(DS.FontSize.sm)).foregroundStyle(Theme.muted) }
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: DS.FontSize.sm, weight: .semibold)).foregroundStyle(Theme.muted)
-                        .padding(.trailing, DS.Space.s8)
-                }
-                .padding(.leading, DS.Space.s16).padding(.trailing, DS.Space.s8).frame(minHeight: 56)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(StartCardStyle())
+            StartContinue(flow: flow, videos: shown)
         default: EmptyView()
         }
-    }
-}
-
-private struct StartCardStyle: ButtonStyle {
-    @State private var hover = false
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .background(RoundedRectangle(cornerRadius: 16).fill(hover ? Theme.raised : Theme.paper))
-            .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Theme.border))
-            .scaleEffect(configuration.isPressed ? 0.97 : 1)
-            .onHover { hover = $0 }
-            .animation(Theme.motion, value: hover)
     }
 }
 

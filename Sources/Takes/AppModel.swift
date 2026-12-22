@@ -22,13 +22,17 @@ enum Phase: Equatable {
 final class AppModel {
     let library: Library
     let camera = CameraRecorder()
-    let screen = ScreenRecorder()
+    private(set) var wifiCamera: WiFiCamera?
+    @ObservationIgnored @AppStorage("wifiCameraLastServer") private(set) var lastWiFiServer = ""
+    let screen: ScreenRecorder
     /// Claude chats, one per session (Chat.swift).
     let chats = ChatHub()
     /// Posts marked ready, scheduled or posted, with their times.
     let posts = PostQueue()
     /// Long jobs the takes MCP runs (renders and the like), per session (Jobs.swift).
     let jobs = JobBoard()
+    /// The start screen's field and what came of its message (Start.swift).
+    let start = StartFlow()
 
     @ObservationIgnored @AppStorage("mode") private var modeStore: Mode = .camera
     @ObservationIgnored @AppStorage("countdown") private var countdownStore = true
@@ -39,7 +43,10 @@ final class AppModel {
     @ObservationIgnored @AppStorage("prompterFollowVoice") private var followVoiceStore = true
     var mode: Mode {
         get { access(keyPath: \.mode); return modeStore }
-        set { withMutation(keyPath: \.mode) { modeStore = newValue } }
+        set {
+            withMutation(keyPath: \.mode) { modeStore = newValue }
+            if !newValue.hasCamera, wifiCamera != nil { selectWiFiCamera(nil) }
+        }
     }
     var countdownOn: Bool {
         get { access(keyPath: \.countdownOn); return countdownStore }
@@ -239,7 +246,7 @@ final class AppModel {
     @ObservationIgnored private lazy var captureDevices = CaptureDevices(
         resumeCamera: { [camera] in await camera.resume() },
         startCamera: { [camera] in try await camera.startRecording(to: $0) },
-        startScreen: { [screen] in try await screen.startRecording(to: $0, micID: $1) },
+        startScreen: { [screen] in try await screen.startRecording(to: $0, micID: $1, target: screen.target) },
         cancelStart: { [camera, screen] in camera.cancelStart(); screen.cancelStart() },
         stopCamera: { [camera] in await camera.stopRecording() },
         stopScreen: { [screen] in await screen.stopRecording() })
@@ -335,6 +342,81 @@ final class AppModel {
         return doc
     }
 
+    // MARK: The start screen's routes (Start.swift)
+
+    /// What the start screen's field does in the app. Set when the start screen shows.
+    func wireStart() {
+        // The field's agent and model control is the start chat's own.
+        if start.chat == nil { start.chat = chats.boardChat("start") }
+        start.actions = StartActions(
+            // A route may come in up to 25 s after the message: it acts only while Home still shows.
+            ready: { [weak self] in self?.atHome == true && self?.board == nil },
+            open: { [weak self] session, tab, message, shown in self?.openFromStart(session, tab: tab, message: message, shown: shown) ?? false },
+            new: { [weak self] title, named, message, shown in self?.newFromStart(title, named: named, message: message, shown: shown) ?? false },
+            script: { [weak self] text in self?.startFromHome(.write, text: text) != nil },
+            answer: { [weak self] message, shown, first in self?.answerOnStart(message, shown: shown, first: first) },
+            stop: { [weak self] in self?.chats.existingBoardChat("start")?.stop() })
+    }
+
+    /// Work on one video: it opens on the tab where the result will show, and the words are the
+    /// next line in its chat. With no words it only opens. False: it did not open.
+    @discardableResult
+    func openFromStart(_ session: URL, tab: SessionMode?, message: String?, shown: String?) -> Bool {
+        guard !captureFenced else { return false }
+        // A session renamed or moved since it was tagged: its folder now.
+        var session = session
+        if !FileManager.default.fileExists(atPath: session.path), let now = Store.followMoves(session) { session = now }
+        guard let summary = library.grouped.values.joined().first(where: { $0.url.standardizedFileURL == session.standardizedFileURL }) else {
+            show(toast: "That video is not there any more", icon: "exclamationmark.triangle")
+            return false
+        }
+        // A busy chat queues only raw text, losing the distinction between history and the current ask.
+        if message != nil, start.continuing, chats.chat(session).running {
+            show(toast: "That video’s chat is busy. Try again when it finishes.", icon: "clock")
+            return false
+        }
+        let was = SessionView.read(session)
+        // Words with no tab of their own never land on Record: the chat does not show there, and the camera would come on.
+        let tab = tab ?? (message != nil && was.mode == .record ? .write : nil)
+        if let tab {
+            // The session opens on the tab it showed last: make that this tab, and keep its file and time.
+            SessionView.write(session, mode: tab, file: was.file, time: was.time)
+        }
+        library.select(session)
+        if let tab { SessionMode.set(tab) }
+        guard let message else { return true }
+        chats.open = true
+        chats.onRecord = tab == .record
+        let chat = chats.chat(session)
+        // You picked an agent in the start field: the work runs on it. A conversation of this video
+        // on another agent goes to Past conversations (a run that goes on keeps its own).
+        if start.agentPicked, chat.agent != ChatAgent.current { chat.switchAgent(to: .current) }
+        chat.sendFromHome(message, title: summary.title, shown: shown, history: start.history)
+        return true
+    }
+
+    /// A new video: a new session with a name from the words, on Script, with the words in its chat.
+    @discardableResult
+    func newFromStart(_ title: String, named: Bool, message: String, shown: String) -> Bool {
+        guard let doc = startFromHome(.write) else {
+            show(toast: "Takes could not make a new session", icon: "exclamationmark.triangle")
+            return false
+        }
+        rename(doc, to: title, named: named)
+        chats.open = true
+        chats.chat(doc.url).sendFromHome(message, title: doc.meta.title, shown: shown, history: start.history)
+        return true
+    }
+
+    /// A question: the start chat answers, and the start screen shows it. Each thread is a new conversation.
+    func answerOnStart(_ message: String, shown: String, first: Bool) {
+        let chat = chats.boardChat("start")
+        if first { chat.reset() }
+        start.chat = chat
+        let recent = StartRouter.smallTalk(message) || ClaudeChat.isCompact(message) ? "" : StartAnswer.recent(start.videos)
+        chat.send(recent + message, title: "Home", onStage: nil, shown: shown)
+    }
+
     func continueEditing(_ draft: SessionView.Draft) {
         guard !captureFenced, library.selectedSessions.isEmpty,
               library.grouped.values.contains(where: { $0.contains { $0.url == draft.session.url && !$0.done } }),
@@ -397,9 +479,11 @@ final class AppModel {
     init(library: Library? = nil, captureDevices: CaptureDevices? = nil, recordingDefaults: UserDefaults? = nil) {
         let library = library ?? Library()
         self.library = library
+        screen = ScreenRecorder(defaults: recordingDefaults ?? .standard)
         if let captureDevices { self.captureDevices = captureDevices }
         if let recordingDefaults {
             _modeStore = AppStorage(wrappedValue: .camera, "mode", store: recordingDefaults)
+            _lastWiFiServer = AppStorage(wrappedValue: "", "wifiCameraLastServer", store: recordingDefaults)
             _countdownStore = AppStorage(wrappedValue: true, "countdown", store: recordingDefaults)
             _autoScrollStore = AppStorage(wrappedValue: true, "autoScroll", store: recordingDefaults)
         }
@@ -438,6 +522,7 @@ final class AppModel {
         }
         if let doc = library.current { _ = chats.chat(doc.url); wire(doc); shown = doc.url }
         screen.refreshDisplays()
+        screen.prepareSelection()
         if !Self.testing {
             holdCamera()
             Task { await camera.boot() }
@@ -467,6 +552,7 @@ final class AppModel {
             forName: NSApplication.willTerminateNotification, object: nil, queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
+                self?.wifiCamera?.close()
                 self?.rememberView()
                 self?.library.current?.close()
                 self?.chats.stopAll()  // a running claude would go on without the app
@@ -708,6 +794,41 @@ final class AppModel {
 
     // MARK: Camera
 
+    func setWiFiRotation(_ rotation: WiFiRotation?) {
+        guard !captureFenced, let wifiCamera else { return }
+        wifiCamera.automatic = rotation == nil
+        if let rotation { wifiCamera.rotation = rotation }
+    }
+
+    /// Leave the native preview mounted but turn its camera and mic off. Never switch sources
+    /// under a countdown or fall back to the laptop camera when the network drops.
+    func selectWiFiCamera(_ source: WiFiCamera?) {
+        guard !captureFenced, source == nil || mode.hasCamera else { return }
+        if let previous = wifiCamera {
+            source?.rotation = previous.rotation
+            source?.automatic = previous.automatic
+        }
+        wifiCamera?.connected = nil
+        wifiCamera?.lost = nil
+        wifiCamera?.close()
+        wifiCamera = source
+        error = nil
+        guard let source else { return }
+        camera.setPaused(true)
+        // The Record window may be hidden while the screen pill owns the connection.
+        source.connected = { [weak self] server in self?.lastWiFiServer = server }
+        source.canRotate = { [weak self] in
+            guard let self, !self.captureFenced else { return false }
+            return self.screenPillOpen || (self.preview == nil && self.board == nil && !self.stageCovered)
+        }
+        source.lost = { [weak self, weak source] in
+            guard let self, let source, self.wifiCamera === source else { return }
+            self.error = source.problem
+            if self.phase.isRolling { self.toggleRecord() }
+        }
+        do { try source.listen() } catch { self.error = error.localizedDescription; wifiCamera = nil }
+    }
+
     /// The live camera costs the most. Stop it while a file plays over it, the post view covers it,
     /// or no window shows it.
     /// Recording, and the countdown before it, always keep it on.
@@ -778,7 +899,7 @@ final class AppModel {
             }
         case .starting:
             recordTask?.cancel()
-            captureDevices.cancelStart()
+            if let wifiCamera { wifiCamera.cancelStart() } else { captureDevices.cancelStart() }
         case .finishing: break
         }
     }
@@ -787,6 +908,15 @@ final class AppModel {
     @discardableResult
     func admitRecord(style: @MainActor () -> StageCountdownStyle? = Plugins.stageCountdown) -> Bool {
         guard !captureFenced else { return false }
+        if let wifiCamera, !wifiCamera.ready || !mode.hasCamera {
+            error = wifiCamera.problem ?? "Wait for the Wi-Fi camera picture before recording."
+            return false
+        }
+        if mode.hasScreen, !screen.canRecord {
+            error = "Pick a screen or window to record."
+            return false
+        }
+        screen.selectionLocked = true
         let token = UUID()
         captureToken = token
         captureBoundary = Date()
@@ -816,6 +946,7 @@ final class AppModel {
         recordTask = nil
         guard phase == .idle else { return }
         captureToken = nil
+        screen.selectionLocked = false
         library.unpinCapture()
         stageCountdown = nil
         captureBoundary = Date()
@@ -841,7 +972,7 @@ final class AppModel {
         warmedUp = false
         phase = .warming
         let rec = mode
-        let woke = rec.hasCamera ? await captureDevices.resumeCamera() : false
+        let woke = rec.hasCamera && wifiCamera == nil ? await captureDevices.resumeCamera() : false
         warmedUp = true
         if Task.isCancelled || phase != .warming { return }
         if woke && countdownOn {
@@ -888,9 +1019,10 @@ final class AppModel {
             for h in Plugins.recordHooks { h.take(TakeMoment(session: doc.url, number: n, started: started)) }
             Plugins.emit("take_started", ["session": doc.url.path, "number": n])
             if autoScroll && Plugins.recordStage(doc.url) == nil { scrolling = true }
+            if wifiCamera?.problem != nil { toggleRecord() }
         } catch {
-            self.error = error is CancellationError ? nil : error.localizedDescription
-            async let a = captureDevices.stopCamera()
+            self.error = wifiCamera?.problem ?? (error is CancellationError ? nil : error.localizedDescription)
+            async let a = stopCamera()
             async let b = captureDevices.stopScreen()
             _ = await (a, b)
             try? FileManager.default.removeItem(at: folder)
@@ -908,7 +1040,7 @@ final class AppModel {
         recordTask = Task {
             defer { captureWorkFinished(token) }
             scrolling = false
-            async let a = captureDevices.stopCamera()
+            async let a = stopCamera()
             async let b = captureDevices.stopScreen()
             _ = await (a, b)
             try? FileManager.default.removeItem(at: p.folder)
@@ -924,7 +1056,13 @@ final class AppModel {
     private func startCamera(_ url: URL?) async throws -> Date? {
         guard let url else { return nil }
         try Task.checkCancellation()
+        if let wifiCamera { return try await wifiCamera.start(url) }
         return try await captureDevices.startCamera(url)
+    }
+
+    private func stopCamera() async -> Bool {
+        if let wifiCamera { return await wifiCamera.stop() }
+        return await captureDevices.stopCamera()
     }
 
     /// The camera runs while the phase is .warming: the stage says "Get ready".
@@ -948,7 +1086,7 @@ final class AppModel {
             }
         }
         scrolling = false
-        async let cameraDone = captureDevices.stopCamera()
+        async let cameraDone = stopCamera()
         async let screenDone = captureDevices.stopScreen()
         let (cameraFinished, screenFinished) = await (cameraDone, screenDone)
         Store.markRecording(library.root, false)

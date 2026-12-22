@@ -95,6 +95,7 @@ flowchart LR
 ## Good to know
 
 - **Needs:** a Mac with Apple silicon, macOS 15+, and Claude Code, Codex or pi on your own plan.
+- **Muse:** Open Plugins › Muse to save a [Meta Model API key](https://dev.meta.ai/) in Keychain or check your [Muse Code](https://dev.meta.ai/docs/muse-code) subscription (version 1.5 or later). Ask in a session, “Use my Muse plan to make a five-second video of a lighthouse.” Images and clips appear in Assets. API keys use separate pay-as-you-go billing. For a plan, sign in with your browser and remove any saved API key in Muse Code first. Takes turns Contributor mode off for that run only. If a render stops, ask Takes to recover the existing clip before starting another one.
 - **Optional:** `whisper` for transcripts. A Gemini key for storyboard sketches, B-roll names and best cuts: Settings › Gemini says what it adds and saves it.
 - **Questions and ideas:** [Discussions](https://github.com/marvtub/takes-public/discussions). Takes does not take pull requests, so one person keeps it consistent. Forks are welcome. More in [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
 - The pictures are the real app on a made-up library.

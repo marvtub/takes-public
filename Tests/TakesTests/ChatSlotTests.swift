@@ -78,7 +78,7 @@ enum SlotHarness {
         defer { window.contentView = nil }
         SlotHarness.settle(host)
 
-        let editableField = descendants(host).compactMap { $0 as? NSTextField }.first { $0.isEditable }
+        let editableField = descendants(host).compactMap { $0 as? ChatEditor.Input }.first { $0.isEditable }
         let field = try #require(editableField)
         try #require(window.makeFirstResponder(other))
         #expect(!ChatFieldFocus.owns(window.firstResponder))
@@ -122,7 +122,7 @@ enum SlotHarness {
         queue.reflectScrolledClipView(clip)
         #expect(queue.documentVisibleRect.minY > 0)
         #expect(transcript.documentVisibleRect.origin == transcriptOffset)
-        let hasField = descendants(host).compactMap { $0 as? NSTextField }.contains { $0.isEditable }
+        let hasField = descendants(host).compactMap { $0 as? ChatEditor.Input }.contains { $0.isEditable }
         #expect(hasField)
     }
 
@@ -135,14 +135,19 @@ enum SlotHarness {
         let (view, window, _, _) = SlotHarness.host(slot, session: session)
         defer { window.orderOut(nil) }
         SlotHarness.settle(view)
-        let before = SlotHarness.scrollViews(view)
+        // The hidden slot drops its composer, including the editor's own six-line viewport.
+        func transcriptScrolls() -> Set<ObjectIdentifier> {
+            Set(descendants(view).compactMap { $0 as? NSScrollView }
+                .filter { !($0.documentView is ChatEditor.Input) }.map(ObjectIdentifier.init))
+        }
+        let before = transcriptScrolls()
         #expect(!before.isEmpty)
         SlotHarness.set(slot, false)
         SlotHarness.settle(view)
-        #expect(SlotHarness.scrollViews(view) == before)
+        #expect(transcriptScrolls() == before)
         SlotHarness.set(slot, true)
         SlotHarness.settle(view)
-        #expect(SlotHarness.scrollViews(view) == before)
+        #expect(transcriptScrolls() == before)
     }
 }
 

@@ -1253,7 +1253,7 @@ private struct ShotDetail: View {
         MenuButton("Ask Takes for a variant", icon: "sparkles") { askVariant() }
         if let media {
             MenuButton(clip != nil ? "Open the clip" : "Open the still", icon: "arrow.up.forward.app") { NSWorkspace.shared.openSoon(media) }
-            MenuButton("Show in Finder", icon: "folder") { NSWorkspace.shared.revealSoon([media]) }
+            MenuButton("Reveal in Finder", icon: "folder") { NSWorkspace.shared.revealSoon([media]) }
         } else if let n = shot.image {
             MenuButton("Open the sketch", icon: "scribble") { NSWorkspace.shared.openSoon(Storyboard.folder(doc.url).appending(path: n)) }
         }

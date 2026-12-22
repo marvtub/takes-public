@@ -12,8 +12,12 @@ import SwiftUI
 @MainActor
 final class Dictation: ObservableObject {
     @Published private(set) var active = false
-    /// The words so far. Empty again after cancel.
-    @Published private(set) var text = ""
+    @Published private(set) var starting = false
+    // Write words straight into the field. Send must not wait for a SwiftUI redraw.
+    private var draft: Binding<String>?
+    private var before = "", written = ""
+    private var stopInput: (() -> Void)?
+    private var finishing = false
     @Published private(set) var started: Date?
     @Published var problem: String?
     /// The level bars: their own object, so 20 updates a second redraw the bars, not the chat.
@@ -25,10 +29,26 @@ final class Dictation: ObservableObject {
     /// Feeds audio to the recognizer and ends it.
     private var listener: Listener?
 
-    func start() async {
-        guard !active else { return }
+    static let hints = ["Nimo", "Takes", "B-roll", "storyboard", "YouTube", "LinkedIn", "TikTok", "HyperFrames",
+                        "voiceover", "Codex", "Ask Codex", "Claude", "keyframe", "Reels", "clip", "clips", "cut", "captions", "thumbnail"]
+
+    /// Only the on-device recognizer gets names from the user's videos.
+    static func localHints(_ titles: [String]) -> [String] {
+        let names = VoiceFollow.hints(titles.prefix(12).map { String($0.prefix(160)) }.joined(separator: " "))
+        return hints + names.prefix(100 - hints.count)
+    }
+
+    func start(into draft: Binding<String>, titles: [String] = [],
+               permission: () async -> Bool = { await AVCaptureDevice.requestAccess(for: .audio) }) async {
+        guard !active, !starting else { return }
+        run += 1
+        let mine = run
+        starting = true
+        defer { if run == mine { starting = false } }
         problem = nil
-        guard await AVCaptureDevice.requestAccess(for: .audio) else {
+        let allowed = await permission()
+        guard run == mine, !Task.isCancelled else { return }
+        guard allowed else {
             problem = "Takes needs the microphone: System Settings › Privacy & Security › Microphone."
             return
         }
@@ -36,23 +56,25 @@ final class Dictation: ObservableObject {
         let format = input.outputFormat(forBus: 0)
         guard format.sampleRate > 0 else { problem = "No microphone found."; return }
 
-        run += 1
-        let mine = run
         let heard: @MainActor (String?, String?) -> Void = { [weak self] words, failure in
             guard let self, self.run == mine else { return }
-            if let words { self.text = words }
-            if let failure, self.text.isEmpty {
+            if let words { self.receive(words) }
+            if let failure, self.written == self.before {
                 self.problem = "Takes couldn't hear words: \(failure)"
                 self.cancel()
             }
         }
+        let report: @MainActor (String) -> Void = { [weak self] reason in
+            if self?.run == mine { self?.problem = reason }
+        }
         let made: Listener?
         if #available(macOS 26, *) {
-            made = await AnalyzerListener.make(input: format, heard: heard, problem: { [weak self] in self?.problem = $0 })
+            made = await AnalyzerListener.note(input: format, hints: Self.localHints(titles), heard: heard, problem: report)
         } else {
-            made = await RecognizerListener.make(heard: heard, problem: { [weak self] in self?.problem = $0 })
+            made = await RecognizerListener.make(hints: Self.hints, heard: heard, problem: report)
         }
-        guard let listener = made, run == mine else { return }
+        guard run == mine, !Task.isCancelled else { made?.cancel(); return }
+        guard let listener = made else { return }
 
         input.installTap(onBus: 0, bufferSize: 1024, format: format, block: Self.tap(listener.feed, meter))
         do {
@@ -64,8 +86,29 @@ final class Dictation: ObservableObject {
             problem = "Couldn't start the microphone: \(error.localizedDescription)"
             return
         }
+        stopInput = { [engine] in
+            engine.stop()
+            input.removeTap(onBus: 0)
+        }
+        attach(listener, to: draft)
+    }
+
+    func receive(_ words: String) {
+        guard let draft, !words.isEmpty else { return }
+        // A paste, edit or session change owns the box now, not a late speech result.
+        guard draft.wrappedValue == written else { cancel(); return }
+        let prefix = before.trimmingCharacters(in: .whitespacesAndNewlines)
+        let next = prefix.isEmpty ? words : prefix + " " + words
+        guard next != written else { return }
+        written = next
+        draft.wrappedValue = next
+    }
+
+    func attach(_ listener: Listener, to draft: Binding<String>) {
         self.listener = listener
-        text = ""
+        self.draft = draft
+        before = draft.wrappedValue
+        written = before
         meter.reset()
         started = Date()
         active = true
@@ -86,27 +129,38 @@ final class Dictation: ObservableObject {
     }
 
     /// Stops listening and waits for the last words.
-    func stop() async {
-        guard active else { return }
-        endAudio()
-        let l = listener
-        listener = nil
-        await l?.finish()
+    @discardableResult func stop() async -> Bool {
+        guard active, !finishing, let listener else { return false }
+        finishing = true
+        stopInput?()
+        stopInput = nil
+        let mine = run
+        await listener.finish()
+        guard run == mine else { return false }
+        let ready = written != before && draft?.wrappedValue == written
+        if written == before { problem = "No words came through. Talk again or type." }
+        reset()
+        return ready
     }
 
-    /// Stops and throws the words away.
+    /// Esc can still cancel a send while the recognizer finishes the last word.
     func cancel() {
-        guard active || listener != nil else { return }
-        run += 1
-        endAudio()
+        guard active || starting else { return }
+        stopInput?()
+        stopInput = nil
         listener?.cancel()
-        listener = nil
-        text = ""
+        if let draft, draft.wrappedValue == written, written != before { draft.wrappedValue = before }
+        reset()
     }
 
-    private func endAudio() {
-        engine.stop()
-        engine.inputNode.removeTap(onBus: 0)
+    private func reset() {
+        run += 1
+        listener = nil
+        draft = nil
+        before = ""
+        written = ""
+        finishing = false
+        starting = false
         active = false
         started = nil
     }
@@ -146,6 +200,23 @@ final class AnalyzerListener: Listener {
         self.feed = feed; self.analyzer = analyzer; self.input = input; self.results = results
     }
 
+    /// Use the installed dictation model for quick first words and names. Do not require
+    /// a second download or change the prompter's continuous speech model.
+    static func note(input format: AVAudioFormat, hints: [String],
+                     heard: @escaping @MainActor (String?, String?) -> Void,
+                     problem: @escaping @MainActor (String) -> Void) async -> AnalyzerListener? {
+        let locale = Locale(identifier: "en-US")
+        var preset = DictationTranscriber.Preset.progressiveLongDictation
+        preset.transcriptionOptions.insert(.punctuation)
+        let note = DictationTranscriber(locale: locale, preset: preset)
+        if await AssetInventory.status(forModules: [note]) == .installed,
+           let listener = await listen(note, input: format, hints: hints, text: { $0.text }, heard: heard, problem: { _ in }) {
+            return listener
+        }
+        guard !Task.isCancelled else { return nil }
+        return await make(input: format, locale: locale, hints: hints, heard: heard, problem: problem)
+    }
+
     static func make(input format: AVAudioFormat, locale: Locale = Locale(identifier: "en-US"), hints: [String] = [],
                      heard: @escaping @MainActor (String?, String?) -> Void,
                      problem: @escaping @MainActor (String) -> Void) async -> AnalyzerListener? {
@@ -160,6 +231,13 @@ final class AnalyzerListener: Listener {
             problem("Couldn't get the speech model: \(error.localizedDescription)")
             return nil
         }
+        return await listen(transcriber, input: format, hints: hints, text: { $0.text }, heard: heard, problem: problem)
+    }
+
+    private static func listen<M: SpeechModule>(_ transcriber: M, input format: AVAudioFormat, hints: [String],
+                       text: @escaping (M.Result) -> AttributedString,
+                       heard: @escaping @MainActor (String?, String?) -> Void,
+                       problem: @escaping @MainActor (String) -> Void) async -> AnalyzerListener? {
         guard let target = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber]),
               let converter = AVAudioConverter(from: format, to: target) else {
             problem("Speech recognition can't read this microphone.")
@@ -182,7 +260,7 @@ final class AnalyzerListener: Listener {
             var done = "", now = ""
             do {
                 for try await r in transcriber.results {
-                    let words = String(r.text.characters)
+                    let words = String(text(r).characters)
                     if r.isFinal { done += words; now = "" } else { now = words }
                     heard((done + now).trimmingCharacters(in: .whitespaces), nil)
                 }
@@ -257,6 +335,7 @@ final class RecognizerListener: Listener {
             return nil
         }
         let request = SFSpeechAudioBufferRecognitionRequest()
+        request.taskHint = .dictation
         request.shouldReportPartialResults = true
         request.addsPunctuation = true
         if recognizer.supportsOnDeviceRecognition { request.requiresOnDeviceRecognition = true }
@@ -416,8 +495,6 @@ struct AskBox: View {
     /// shot's note, 2026-10-04: the two-row box with a Voice pill looked sloppy there).
     var inline = false
     @StateObject private var dictation = Dictation()
-    /// What was in the box before the voice note: the spoken words go after it.
-    @State private var before = ""
 
     private var canSend: Bool { !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
@@ -441,10 +518,11 @@ struct AskBox: View {
 
     /// Esc that the field does not use (no voice note to stop) cancels the box.
     private var chatBody: some View {
-        ChatField(draft: $text, focused: focus, dictation: dictation, spokenAfter: $before,
-                  placeholder: placeholder, running: false, canSend: canSend, micOff: app.isRecording,
-                  send: { if canSend { send?() } }, stop: {}, sends: send != nil)
-            .onKeyPress(.escape) { cancel(); return .handled }
+        ChatField(draft: $text, focused: Binding(get: { focus.wrappedValue }, set: { focus.wrappedValue = $0 }),
+                  dictation: dictation, placeholder: placeholder,
+                  running: false, canSend: canSend, micOff: app.isRecording,
+                  send: { if canSend { send?() } }, stop: {}, sends: send != nil, escape: cancel)
+            .focused(focus)
     }
 
     private var field: some View {
@@ -503,23 +581,17 @@ struct AskBox: View {
                           lineWidth: focus.wrappedValue || dictation.active ? 1.5 : 1))
         .contentShape(RoundedRectangle(cornerRadius: 20))
         .onTapGesture { focus.wrappedValue = true }
-        .onChange(of: dictation.text) { _, words in text = before + words }
     }
 
     private func listen() {
-        let kept = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        before = kept.isEmpty ? "" : kept + " "
         focus.wrappedValue = true
-        Task { await dictation.start() }
+        Task { await dictation.start(into: $text) }
     }
 
     /// Return or the arrow. During a voice note: wait for the last words, then send.
     private func submit() {
         guard let send else { return }
         guard dictation.active else { if canSend { send() }; return }
-        Task {
-            await dictation.stop()
-            if canSend { send() } else { app.show(toast: "No words came through. Talk again or type.") }
-        }
+        Task { if await dictation.stop() { send() } }
     }
 }

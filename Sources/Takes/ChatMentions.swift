@@ -10,7 +10,8 @@ import SwiftUI
 // Design board, variant A "One list": https://claude.ai/artifact/2YE4US6uuJYdBBtvG8fXWo
 
 struct Mention: Identifiable, Hashable {
-    enum Kind: String, CaseIterable { case style = "Styles", effect = "Effects", skill = "Skills", asset = "Assets" }
+    /// `video`: one of your videos (a session), on the start screen only (Start.swift).
+    enum Kind: String, CaseIterable { case style = "Styles", effect = "Effects", skill = "Skills", asset = "Assets", video = "Videos" }
     let kind: Kind
     let name: String
     var detail: String?
@@ -78,6 +79,10 @@ enum Mentions {
                     + "Read it and follow it for this message."
             case .asset:
                 return "- \(m.token): the file \(m.path.path)"
+            case .video:
+                return session?.standardizedFileURL == m.path.standardizedFileURL
+                    ? "- \(m.token): the video of this session."
+                    : "- \(m.token): the video (session) at \(m.path.path)"
             }
         }
         return mark + lines.joined(separator: "\n")
@@ -120,7 +125,7 @@ enum Mentions {
     }
 
     /// Everything the list can show for a chat. Reads a few folders: call it when the list opens.
-    static func all(session: URL?, root: URL, effects: URL = EffectLib.shipped) -> [Mention] {
+    static func all(session: URL?, root: URL, effects: URL = EffectLib.shipped, skills directory: URL = SkillShelf.home) -> [Mention] {
         let fm = FileManager.default
         var out: [Mention] = []
         let inUse = session.flatMap { s in
@@ -139,7 +144,7 @@ enum Mentions {
         }
         var titles = Set<String>()
         // Takes' own skills and packs first: the rest of ~/.claude/skills can be long.
-        let skills = SkillShelf.list(in: SkillShelf.home)
+        let skills = SkillShelf.list(in: directory)
         let ours = skills.filter { SkillShelf.source(of: $0.folder) != nil }
         for skill in ours + skills.filter({ !ours.contains($0) }) where titles.insert(skill.title.lowercased()).inserted {
             out.append(Mention(kind: .skill, name: skill.title, path: skill.folder))
@@ -168,16 +173,37 @@ final class MentionPicker {
     var lit = 0
     /// The box's text when Esc closed the list: it stays closed until the text changes.
     var shut: String?
-    @ObservationIgnored private var all: [Mention] = []
-    @ObservationIgnored private var wasOpen = false
+    private var snapshot: (folder: URL, rows: [Mention])?
     @ObservationIgnored var root: URL = ClaudeChat.libraryRoot
+    @ObservationIgnored var skills = SkillShelf.home
+    /// The start screen's list: your videos, not the styles and files of one session.
+    @ObservationIgnored var source: (() -> [Mention])?
 
-    /// The rows to show now. Empty: the list is closed.
+    // Opening the menu refreshes the previous snapshot, never the keystrokes that filter it.
+    func request(_ draft: String) -> URL? {
+        guard source == nil, shut != draft, Mentions.query(draft, picked: picked) != nil else { return nil }
+        return session ?? root
+    }
+
+    func loading(_ draft: String) -> Bool {
+        guard let folder = request(draft) else { return false }
+        return snapshot?.folder != folder
+    }
+
+    func refresh() async {
+        let session = session, root = root, skills = skills
+        let rows = await Task.detached(priority: .userInitiated) {
+            Mentions.all(session: session, root: root, skills: skills)
+        }.value
+        guard !Task.isCancelled, session == self.session, root == self.root else { return }
+        snapshot = (session ?? root, rows)
+    }
+
     func rows(_ draft: String) -> [Mention] {
-        guard shut != draft, let q = Mentions.query(draft, picked: picked) else { wasOpen = false; return [] }
-        // Read the folders each time the list opens: a new edit or style shows at once.
-        if !wasOpen { all = Mentions.all(session: session, root: root); wasOpen = true }
-        return Mentions.filter(all, q.text)
+        guard shut != draft, let q = Mentions.query(draft, picked: picked) else { return [] }
+        if let source { return Mentions.filter(source(), q.text) }
+        guard let snapshot, snapshot.folder == (session ?? root) else { return [] }
+        return Mentions.filter(snapshot.rows, q.text)
     }
 
     func add(_ m: Mention) { if !picked.contains(m) { picked.append(m) } }
@@ -260,7 +286,7 @@ private struct MentionThumb: View {
     @State private var image: NSImage?
 
     var body: some View {
-        let shown = image ?? still
+        let shown = image
         ZStack {
             if let image = shown {
                 Image(nsImage: image).resizable().scaledToFill()
@@ -276,24 +302,13 @@ private struct MentionThumb: View {
             }
         }
         .task(id: mention.image) {
-            // A video gives a frame, later. A picture shows at once (still).
-            guard let url = mention.image, Asset.kind(of: url) == .video else { image = nil; return }
-            image = await Thumbs.shared.image(Asset.at(url))
+            image = nil
+            guard let url = mention.image else { return }
+            let asset = await Task.detached { Asset.at(url) }.value
+            guard !Task.isCancelled else { return }
+            let thumb = await Thumbs.shared.image(asset)
+            if !Task.isCancelled { image = thumb }
         }
-    }
-
-    /// A picture opens as it is: NSImage reads its pixels only when drawn.
-    private var still: NSImage? {
-        guard let url = mention.image, Asset.kind(of: url) == .image else { return nil }
-        return Self.picture(url)
-    }
-
-    private static var pictures: [URL: NSImage] = [:]
-    private static func picture(_ url: URL) -> NSImage? {
-        if let hit = pictures[url] { return hit }
-        let image = NSImage(contentsOf: url)
-        pictures[url] = image
-        return image
     }
 
     private var icon: String {
@@ -302,44 +317,7 @@ private struct MentionThumb: View {
         case .effect: "sparkles"
         case .skill: "wand.and.stars"
         case .asset: "doc"
-        }
-    }
-}
-
-/// A TextField cannot style part of its text, so the picked names are tinted in its editor while
-/// you type: drawing-only colours, the text itself stays plain.
-@MainActor
-enum MentionTint {
-    /// The editor of the box being typed in: the key window's, else any window's (a test window).
-    static func editor() -> NSTextView? {
-        for window in [NSApp.keyWindow].compactMap({ $0 }) + NSApp.windows {
-            if let editor = window.firstResponder as? NSTextView, editor.isFieldEditor { return editor }
-        }
-        return nil
-    }
-
-    static func apply(_ tokens: [String]) {
-        RunLoop.main.perform {
-            guard let editor = editor() else { return }
-            let text = editor.string
-            let ranges = Mentions.ranges(of: tokens, in: text).map { NSRange($0, in: text) }
-            let colours: [NSAttributedString.Key: Any] = [.backgroundColor: NSColor(Theme.accentSoft),
-                                                          .foregroundColor: NSColor(Theme.accentInk)]
-            if let layout = editor.textLayoutManager, let content = layout.textContentManager {
-                layout.removeRenderingAttribute(.backgroundColor, for: layout.documentRange)
-                layout.removeRenderingAttribute(.foregroundColor, for: layout.documentRange)
-                for r in ranges {
-                    guard let start = content.location(content.documentRange.location, offsetBy: r.location),
-                          let end = content.location(start, offsetBy: r.length),
-                          let range = NSTextRange(location: start, end: end) else { continue }
-                    for (key, value) in colours { layout.addRenderingAttribute(key, value: value, for: range) }
-                }
-            } else if let layout = editor.layoutManager {
-                let all = NSRange(location: 0, length: (text as NSString).length)
-                layout.removeTemporaryAttribute(.backgroundColor, forCharacterRange: all)
-                layout.removeTemporaryAttribute(.foregroundColor, forCharacterRange: all)
-                for r in ranges { layout.addTemporaryAttributes(colours, forCharacterRange: r) }
-            }
+        case .video: "film"
         }
     }
 }

@@ -32,6 +32,13 @@ final class Releaser {
     var notesMedia: [URL] = []
     var approving = false
     var approveError: String?
+    enum Preparation { case idle, working, ready, failed }
+    var preparation = Preparation.idle
+    @ObservationIgnored private var preparer: Process?
+    @ObservationIgnored private var reviewed: String?
+    @ObservationIgnored private var localDraft: String?
+    @ObservationIgnored private var approvedCommit: String?
+    var canApprove: Bool { !approving && !running && (preparation == .idle || preparation == .ready) }
 
     /// The release that runs or last ended; nil once dismissed.
     var run: ReleaseRun?
@@ -52,7 +59,7 @@ final class Releaser {
     /// Asks first (the push is public once the repo is), then runs. `toast` gets the result.
     /// A Takes confirm card on the main window since 2026-10-11 (was an NSAlert).
     func confirmAndRun(toast: @escaping (String) -> Void) {
-        guard Self.repo != nil, !running else { return }
+        guard Self.repo != nil, !running, !approving, preparer == nil else { return }
         self.toast = toast
         askMedia = false
         asking = true
@@ -61,20 +68,25 @@ final class Releaser {
     /// The card's Release button.
     func confirmed() {
         asking = false
+        approvedCommit = nil
         start(args: askMedia ? ["--media"] : [], toast: toast)
     }
 
-    func retry() { start(args: lastArgs, toast: toast) }
+    func retry() {
+        guard run?.canRetryPublication != false else { return }
+        start(args: lastArgs, toast: toast)
+    }
 
     /// The card's Approve and release: The user's yes, with the lines as he left them.
     func approveNotes() {
-        guard let repo = Self.repo, let text = notes, !approving, !running else { return }
+        guard let repo = Self.repo, let text = notes?.nonEmpty, canApprove, reviewed != nil else { return }
         approving = true
         approveError = nil
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/bash")
         p.arguments = ["-c", Self.command(repo, script: "approve-notes.sh")]
         var env = ProcessInfo.processInfo.environment
+        env["TAKES_REVIEWED"] = reviewed
         env["PATH"] = ClaudeChat.shellPath
         p.environment = env
         let input = Pipe(), out = Pipe()
@@ -102,18 +114,54 @@ final class Releaser {
             approveError = lines.suffix(4).joined(separator: "\n").nonEmpty ?? "The notes could not be approved."
             return
         }
+        guard let line = said.split(separator: "\n").last, line.hasPrefix("@approved ") else {
+            approveError = "Could not confirm the approval. Reopen Release to check the notes."
+            return
+        }
+        approvedCommit = String(line.dropFirst(10))
         notes = nil
+        if preparation == .ready { lastArgs = ["--prepared"] }
         retry()
     }
 
+    /// Only the admin app has a ReleaseRepo. A draft can start local work, never publication.
+    func prepare() {
+        guard let repo = Self.repo, notes != nil, preparer == nil, !running, !approving, lastArgs.isEmpty else { return }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/bash")
+        p.arguments = ["-c", Self.command(repo) + " --prepare 2>&1"]
+        var env = ProcessInfo.processInfo.environment
+        env["PATH"] = ClaudeChat.shellPath
+        env["TAKES_REVIEWED"] = reviewed
+        p.environment = env
+        p.standardInput = FileHandle.nullDevice
+        let log = URL(fileURLWithPath: NSHomeDirectory()).appending(path: "Library/Logs/Takes/release-prepare-status.log")
+        let fm = FileManager.default
+        try? fm.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
+        fm.createFile(atPath: log.path, contents: nil)
+        p.standardOutput = (try? FileHandle(forWritingTo: log)) ?? FileHandle.nullDevice
+        run?.log = log.path
+        p.terminationHandler = { finished in
+            Task { @MainActor in
+                let r = Releaser.shared
+                guard r.preparer === finished else { return }
+                r.preparer = nil
+                r.preparation = finished.terminationStatus == 0 ? .ready : .failed
+            }
+        }
+        preparer = p
+        preparation = .working
+        do { try p.run() } catch { preparer = nil; preparation = .failed; approveError = error.localizedDescription }
+    }
+
     /// Copies the notes' pictures out of origin/main, so the card can show what the release shows.
-    nonisolated static func fetchMedia(_ names: [String], repo: String) -> [URL] {
+    nonisolated static func fetchMedia(_ names: [String], repo: String, ref: String) -> [URL] {
         let dir = FileManager.default.temporaryDirectory.appending(path: "takes-release-notes")
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return names.compactMap { name in
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-            p.arguments = ["-C", repo, "show", "origin/main:scripts/public/notes/media/\(name)"]
+            p.arguments = ["-C", repo, "show", "\(ref):scripts/public/notes/media/\(name)"]
             let out = Pipe()
             p.standardOutput = out
             p.standardError = FileHandle.nullDevice
@@ -126,13 +174,23 @@ final class Releaser {
         }
     }
 
-    /// Reads notes/next.md from origin/main (the release fetched it just now).
+    /// Use the exact local draft if we made one, otherwise the notes on main.
     private func loadNotes() {
         guard let repo = Self.repo else { return }
+        let began = run?.started
+        let source = localDraft ?? "origin/main"
         Task.detached {
+            let revision = Process(), sha = Pipe()
+            revision.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+            revision.arguments = ["-C", repo, "rev-parse", "--verify", source]
+            revision.standardOutput = sha
+            guard (try? revision.run()) != nil else { return }
+            revision.waitUntilExit()
+            guard revision.terminationStatus == 0 else { return }
+            let ref = String(decoding: sha.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-            p.arguments = ["-C", repo, "show", "origin/main:scripts/public/notes/next.md"]
+            p.arguments = ["-C", repo, "show", "\(ref):scripts/public/notes/next.md"]
             let out = Pipe()
             p.standardOutput = out
             p.standardError = FileHandle.nullDevice
@@ -140,16 +198,26 @@ final class Releaser {
             let text = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
             p.waitUntilExit()
             let body = p.terminationStatus == 0 ? ReleaseRun.notesBody(text) : nil
-            let media = Releaser.fetchMedia(ReleaseRun.notesMedia(body ?? ""), repo: repo)
+            let media = Releaser.fetchMedia(ReleaseRun.notesMedia(body ?? ""), repo: repo, ref: ref)
             await MainActor.run {
-                Releaser.shared.notes = body?.nonEmpty
-                Releaser.shared.notesMedia = media
+                let r = Releaser.shared
+                guard r.run?.started == began else { return }
+                r.reviewed = ref
+                r.notes = body?.nonEmpty
+                r.notesMedia = media
+                r.prepare()
             }
         }
     }
 
     func dismiss() {
-        guard !running else { return }
+        guard !running, !approving else { return }
+        if let p = preparer, p.isRunning {
+            for pid in Self.descendants(of: p.processIdentifier).reversed() { kill(pid, SIGTERM) }
+            p.terminate()
+        }
+        preparer = nil
+        preparation = .idle
         run = nil
         showDetail = false
     }
@@ -166,11 +234,16 @@ final class Releaser {
     private func start(args: [String], toast: @escaping (String) -> Void) {
         guard let repo = Self.repo, !running else { return }
         lastArgs = args
+        preparation = .idle
+        reviewed = nil
+        localDraft = nil
         self.toast = toast
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/bash")
         p.arguments = ["-c", Self.command(repo) + " " + args.joined(separator: " ")]
         var env = ProcessInfo.processInfo.environment
+        env["TAKES_APPROVED_COMMIT"] = approvedCommit
+        env["TAKES_DRAFT"] = args.isEmpty && approvedCommit == nil ? "1" : nil
         env["PATH"] = ClaudeChat.shellPath
         p.environment = env
         let out = Pipe()
@@ -204,21 +277,30 @@ final class Releaser {
         }
     }
 
+    nonisolated static func draftRevision(_ line: String) -> String? {
+        guard line.range(of: #"^@draft [a-f0-9]{40}$"#, options: .regularExpression) != nil else { return nil }
+        return String(line.dropFirst(7))
+    }
+
     private func read(_ text: String) {
         let lines = (partial + text).components(separatedBy: "\n")
         partial = lines.last ?? ""
-        for l in lines.dropLast() { run?.read(l, at: .now) }
+        for l in lines.dropLast() {
+            if let ref = Self.draftRevision(l) { localDraft = ref }
+            else { run?.read(l, at: .now) }
+        }
     }
 
     private func finish(ok: Bool) {
         if !partial.isEmpty { run?.read(partial, at: .now); partial = "" }
         process = nil
         guard var r = run else { return }
-        if r.outcome == .stopped {
+        if r.outcome == .stopped, r.url == nil {
             run = nil
             toast("Release stopped")
             return
         }
+        if r.outcome == .stopped { r.outcome = .running }
         r.end(ok: ok, at: .now)
         run = r
         if ok {
@@ -247,6 +329,9 @@ final class Releaser {
     /// A ready ask for an agent in the Takes repo: where it stopped, why and where the log is.
     var agentAsk: String {
         guard let r = run else { return "" }
+        if let url = r.url {
+            return "Takes is already public at \(url). Do not publish again. Check the live update and repair the mismatch.\n" + r.failure.items.joined(separator: "\n")
+        }
         // No approved notes (2026-10-18): not a bug to fix, a text to write with the user.
         if r.failedStep?.title == "Checking the release notes" {
             return "The Takes public release needs its release notes first. In \(Self.repo ?? "the Takes repo"), follow "
@@ -323,6 +408,9 @@ struct ReleaseRun: Equatable {
         if line.hasPrefix("▸ ") {
             let title = String(line.dropFirst(2))
             if let i = currentIndex { steps[i].ended = now }
+            if title == "Checking the prepared download" {
+                steps.removeAll { $0.started == nil && ["Removing personal data", "Testing the copy", "Building the download", "Waiting for Apple's check"].contains($0.title) }
+            }
             if let i = steps.firstIndex(where: { $0.title == title }) {
                 steps[i].started = now
             } else {
@@ -395,7 +483,12 @@ struct ReleaseRun: Equatable {
     // MARK: Why it stopped
 
     /// The reason in plain words: the failed tests by name, build errors, personal data left.
+    var canRetryPublication: Bool { url == nil }
+
     var failure: (title: String, items: [String]) {
+        if !canRetryPublication {
+            return ("Already public. Live check failed.", Array(errors.suffix(3)))
+        }
         // The notes check (2026-10-18) prints "Release notes not ready:" and one "- " line per problem.
         if let i = errors.firstIndex(where: { $0.hasPrefix("Release notes not ready") }) {
             let items = errors[(i + 1)...].filter { $0.hasPrefix("- ") }.map { String($0.dropFirst(2)) }
@@ -530,7 +623,7 @@ struct ReleaseRow: View {
 
     private func tint(_ run: ReleaseRun) -> Color {
         switch run.outcome {
-        case .failed: Theme.danger
+        case .failed: releaser.notes == nil || releaser.preparation == .failed ? Theme.danger : Theme.accentInk
         case .released, .nothingNew: Theme.live
         default: Theme.accentInk
         }
@@ -543,7 +636,7 @@ struct ReleaseRow: View {
                 Group {
                     switch run.outcome {
                     case .running, .stopped: ProgressView().controlSize(.mini)
-                    case .failed: Image(systemName: "exclamationmark.triangle.fill")
+                    case .failed: Image(systemName: releaser.notes == nil ? "exclamationmark.triangle.fill" : "doc.text")
                     case .released, .nothingNew: Image(systemName: "checkmark.circle.fill")
                     }
                 }
@@ -578,7 +671,7 @@ struct ReleaseRow: View {
     private func title(_ run: ReleaseRun) -> String {
         switch run.outcome {
         case .running, .stopped: "Releasing to GitHub"
-        case .failed: "Release stopped"
+        case .failed: releaser.notes != nil ? "Review release notes" : (run.canRetryPublication ? "Release stopped" : "Published. Check needed")
         case .released: run.tag.map { "Released \($0)" } ?? "Released to GitHub"
         case .nothingNew: "Nothing new to release"
         }
@@ -591,7 +684,13 @@ struct ReleaseRow: View {
             guard let left = run.remaining(now: now, estimates: e) else { return "\(step) · longer than last time" }
             return "\(step) · \(ReleaseDetail.minutes(left))"
         case .stopped: return "Stopping…"
-        case .failed: return run.failure.title
+        case .failed:
+            switch releaser.preparation {
+            case .idle: return run.failure.title
+            case .working: return "Preparing download…"
+            case .ready: return "Ready for approval"
+            case .failed: return "Preparation stopped"
+            }
         case .released, .nothingNew: return "took \(ReleaseDetail.clock((run.ended ?? now).timeIntervalSince(run.started)))"
         }
     }
@@ -642,10 +741,12 @@ struct ReleaseDetail: View {
                 .frame(height: 5)
                 .animation(.linear(duration: 1), value: now)
             }
-            VStack(alignment: .leading, spacing: 8) {
-                ForEach(run.steps) { s in row(s, run: run, now: now, e: e) }
+            if releaser.notes == nil {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(run.steps) { s in row(s, run: run, now: now, e: e) }
+                }
             }
-            if run.outcome == .failed { failure(run) }
+            if run.outcome == .failed, releaser.notes == nil || run.failure.items.contains(where: { !$0.hasPrefix("The user has not approved") }) { failure(run) }
             if run.outcome == .failed, releaser.notes != nil { notesCard }
             buttons(run)
         }
@@ -748,7 +849,13 @@ struct ReleaseDetail: View {
                     }
                 }
             }
-            Text("Change a line here if you want. Approve sends these notes with the release.")
+            let hint: String = switch r.preparation {
+            case .idle: "Change a line here if you want. Approve sends these notes with the release."
+            case .working: "Testing the app and getting Apple’s approval. You can edit the notes now."
+            case .ready: "The download is ready. Approve to publish it with these notes."
+            case .failed: "Preparation stopped. Nothing was published. Check the log and try again."
+            }
+            Text(hint)
                 .font(Theme.sans(11)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
             if let e = r.approveError {
                 Text(e).font(Theme.sans(11)).foregroundStyle(Theme.danger).fixedSize(horizontal: false, vertical: true)
@@ -776,10 +883,16 @@ struct ReleaseDetail: View {
                 .help("Copies where it stopped, why, and the log path, ready to paste into Claude Code")
                 logButton(run)
                 Spacer(minLength: 4)
-                if releaser.notes != nil {
-                    Button(releaser.approving ? "Approving…" : "Approve and release") { releaser.approveNotes() }
-                        .buttonStyle(AccentButtonStyle(kind: .accent)).fixedSize().disabled(releaser.approving)
-                        .help("Sets the notes to approved on main, then runs the release again")
+                if let url = run.url {
+                    Button("Open on GitHub") { NSWorkspace.shared.open(url) }.buttonStyle(AccentButtonStyle(kind: .accent)).fixedSize()
+                } else if releaser.notes != nil {
+                    if releaser.preparation == .failed {
+                        Button("Prepare again") { releaser.prepare() }.buttonStyle(AccentButtonStyle(kind: .accent))
+                    } else {
+                        Button(releaser.approving ? "Approving…" : "Approve and release") { releaser.approveNotes() }
+                            .buttonStyle(AccentButtonStyle(kind: .accent)).fixedSize().disabled(!releaser.canApprove || releaser.notes?.nonEmpty == nil)
+                            .help("Sets the notes to approved on main, then runs the release again")
+                    }
                 } else {
                     Button("Try again") { releaser.retry() }.buttonStyle(AccentButtonStyle(kind: .accent)).fixedSize()
                 }

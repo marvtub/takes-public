@@ -90,14 +90,13 @@ import Testing
 private struct MentionHost: View {
     let picker: MentionPicker
     @State private var draft = ""
-    @State private var after = ""
-    @FocusState private var focused: Bool
+    @State private var focused = false
     @StateObject private var dictation = Dictation()
 
     var body: some View {
         VStack {
             Spacer()
-            ChatField(draft: $draft, focused: $focused, dictation: dictation, spokenAfter: $after,
+            ChatField(draft: $draft, focused: $focused, dictation: dictation,
                       placeholder: "Message Takes", running: false, canSend: true,
                       send: {}, stop: {}, mentions: picker)
                 .frame(width: 366)
@@ -109,34 +108,47 @@ private struct MentionHost: View {
     }
 }
 
-private final class MentionWindow: NSWindow {
-    override var canBecomeKey: Bool { true }
-}
-
 @MainActor
 @Suite struct ChatMentionsViewTests {
+    @Test func sessionMenuLoadsOutsideDrawingAndNeverShowsAnotherSessionsFiles() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let picker = MentionPicker()
+        picker.root = root
+        picker.session = root.appending(path: "One")
+        let assets = root.appending(path: "One/assets")
+        try FileManager.default.createDirectory(at: assets, withIntermediateDirectories: true)
+        try Data().write(to: assets.appending(path: "clip.jpg"))
+        #expect(picker.rows("@clip").isEmpty)
+        #expect(picker.loading("@clip"))
+        picker.skills = root.appending(path: "skills")
+        await picker.refresh()
+        #expect(picker.rows("@clip").contains { $0.name == "clip.jpg" })
+        #expect(!picker.loading("@clip"))
+        picker.session = root.appending(path: "Two")
+        #expect(picker.rows("@clip").isEmpty)
+        #expect(!picker.loading("hello"))
+    }
+
     /// Type @, filter, pick with Return: the list shows and the pick lands in the box.
     /// TAKES_SNAPSHOT: pictures of each step.
-    @Test func typeAtFilterAndPick() throws {
+    @Test func typeAtFilterAndPick() async throws {
         let dir = ProcessInfo.processInfo.environment["TAKES_SNAPSHOT"]
         let root = FileManager.default.temporaryDirectory.appending(path: "mentions-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
-        let real = FileManager.default.homeDirectoryForCurrentUser.appending(path: "Movies/Takes")
         for name in ["Magazine", "Green Room", "Green Room Argon", "Ember Split"] {
             let d = StyleLib.style(name, root: root)
             try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
-            let png = StyleLib.style(name, root: real).appending(path: "preview.png")
-            if FileManager.default.fileExists(atPath: png.path) {
-                try FileManager.default.copyItem(at: png, to: d.appending(path: "preview.png"))
-            }
+            try Data().write(to: d.appending(path: "style.md"))
         }
         let picker = MentionPicker()
         picker.root = root
+        picker.skills = root.appending(path: "skills")
         let host = NSHostingView(rootView: MentionHost(picker: picker))
-        let win = MentionWindow(contentRect: NSRect(x: -3000, y: -3000, width: 390, height: 460),
+        let win = NSWindow(contentRect: NSRect(x: -3000, y: -3000, width: 390, height: 460),
                                 styleMask: .borderless, backing: .buffered, defer: false)
         win.contentView = host
-        win.makeKeyAndOrderFront(nil)
+        defer { win.contentView = nil }
         func spin(_ s: Double = 0.6) { RunLoop.main.run(until: Date().addingTimeInterval(s)) }
         func shot(_ name: String) throws {
             spin()
@@ -145,9 +157,17 @@ private final class MentionWindow: NSWindow {
             host.cacheDisplay(in: host.bounds, to: rep)
             try rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: dir).appending(path: "mention-" + name + ".png"))
         }
-        spin(1)
-        let ed = try #require(win.firstResponder as? NSTextView, "no editor")
+        func until(_ ready: () -> Bool) async {
+            let deadline = Date().addingTimeInterval(10)
+            while !ready() && Date() < deadline {
+                ChatBench.frame(host)
+                await Task.yield()
+            }
+        }
+        await until { win.firstResponder is ChatEditor.Input }
+        let ed = try #require(win.firstResponder as? ChatEditor.Input, "no editor")
         ed.insertText("Make the hook card in @", replacementRange: ed.selectedRange())
+        await until { !picker.loading(ed.string) }
         try shot("1-open")
         #expect(!picker.rows(ed.string).isEmpty)
         ed.insertText("gre", replacementRange: ed.selectedRange())
@@ -156,12 +176,25 @@ private final class MentionWindow: NSWindow {
         let enter = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
                                                   windowNumber: win.windowNumber, context: nil, characters: "\r",
                                                   charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
-        win.sendEvent(enter)
+        ed.keyDown(with: enter)
         spin(0.3)
         ed.insertText("and put it at 0:03", replacementRange: ed.selectedRange())
         try shot("3-picked")
         #expect(ed.string == "Make the hook card in @Green Room and put it at 0:03")
         #expect(picker.picked.map(\.name) == ["Green Room"])
         #expect(picker.rows(ed.string).isEmpty)
+        ed.setSelectedRange(NSRange(location: ("Make the hook card in @Green Room" as NSString).length, length: 0))
+        func press(_ code: UInt16, _ chars: String, _ flags: NSEvent.ModifierFlags = []) throws {
+            let event = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0,
+                windowNumber: win.windowNumber, context: nil, characters: chars, charactersIgnoringModifiers: chars,
+                isARepeat: false, keyCode: code))
+            ed.keyDown(with: event)
+            ChatBench.frame(host)
+        }
+        try press(51, "\u{7f}")
+        #expect(!ed.string.contains("@Green Room"))
+        try press(36, "\r", .shift)
+        #expect(ed.string.contains("\n"))
+        #expect(ed.string.contains("and put it at 0:03"))
     }
 }

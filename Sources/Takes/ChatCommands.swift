@@ -130,12 +130,19 @@ enum AgentCommands {
         for target in targets where target.sameProcess(as: identity(target.pid)) { kill(target.pid, signal) }
     }
 
-    /// Also used by the command-process integration test.
-    static func stop(_ pid: pid_t) {
-        guard let shell = identity(pid), let parent = identity(shell.parent) else { return }
+    static func stopAgent(_ process: Process) {
+        guard process.isRunning else { return }
+        if !stop(process.processIdentifier, grace: .milliseconds(500)), process.isRunning { process.terminate() }
+    }
+
+    /// A process launched directly by this app. Never escalate by PID alone: it may have been reused.
+    @discardableResult static func stop(_ pid: pid_t, grace: DispatchTimeInterval = .seconds(2)) -> Bool {
+        guard let shell = identity(pid), shell.parent == getpid(), let parent = identity(shell.parent) else { return false }
         let victims = targets(AgentCommand(pid: pid, command: "", seconds: 0, identity: shell, parent: parent))
+        guard !victims.isEmpty else { return false }
         signal(victims, SIGTERM)
-        DispatchQueue.global().asyncAfter(deadline: .now() + 2) { signal(victims, SIGKILL) }
+        DispatchQueue.global().asyncAfter(deadline: .now() + grace) { signal(victims, SIGKILL) }
+        return true
     }
 
     /// "4:12", "1:02:09".

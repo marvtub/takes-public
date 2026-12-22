@@ -41,11 +41,13 @@ protocol ChatAdapter: AgentAdapter {
     var compacts: Bool { get }
     /// stderr says the conversation is gone (deleted, or made in another folder): start a new one.
     func lost(_ stderr: String) -> Bool
+    func occupied(_ stderr: String, conversation: String) -> Bool
     /// A turn that ends cleanly with no text is a failure. Claude Code: no (a /compact turn has none).
     var answersEveryTurn: Bool { get }
 }
 
 extension ChatAdapter {
+    func occupied(_ stderr: String, conversation: String) -> Bool { false }
     func resolveModel(_ model: String, folder: URL) throws -> String { model }
 }
 
@@ -67,6 +69,9 @@ extension ClaudeAdapter: ChatAdapter {
     }
 
     func lost(_ stderr: String) -> Bool { stderr.contains("No conversation found") }
+    func occupied(_ stderr: String, conversation: String) -> Bool {
+        stderr.trimmingCharacters(in: .whitespacesAndNewlines) == "Error: Session ID \(conversation) is already in use."
+    }
 
     func consume(_ type: String, _ o: [String: Any], into p: inout ChatParser) {
         switch type {
@@ -124,7 +129,10 @@ extension ClaudeAdapter: ChatAdapter {
                     }
                 case "tool_use":
                     let id = b["id"] as? String
-                    let line = ChatParser.describe(b["name"] as? String ?? "Tool", b["input"] as? [String: Any] ?? [:])
+                    let name = b["name"] as? String ?? "Tool"
+                    let args = b["input"] as? [String: Any] ?? [:]
+                    if name.hasPrefix("mcp__takes__") { p.nimo?.begin(id, String(name.dropFirst("mcp__takes__".count)), args) }
+                    let line = ChatParser.describe(name, args)
                     p.messages.append(ChatMessage(role: .tool, text: line, toolID: id, done: false))
                 default: break
                 }
@@ -135,6 +143,7 @@ extension ClaudeAdapter: ChatAdapter {
                 if let id = b["tool_use_id"] as? String, let i = p.messages.lastIndex(where: { $0.toolID == id }) {
                     p.messages[i].done = true
                     if b["is_error"] as? Bool == true { p.messages[i].failed = true }
+                    p.nimo?.end(id, result: b["content"], failed: p.messages[i].failed == true)
                 }
             }
         case "result":
@@ -277,6 +286,14 @@ extension CodexAdapter: ChatAdapter {
                 if done && !t.isEmpty { p.messages.append(ChatMessage(role: .claude, text: t)) }
                 return
             }
+            if p.nimo != nil, kind == "mcp_tool_call", item["server"] as? String == "takes", let id {
+                if let name = item["tool"] as? String {
+                    p.nimo?.begin(id, name, NimoSignals.dictionary(item["arguments"]) ?? [:])
+                }
+                if done {
+                    p.nimo?.end(id, result: item["result"], failed: item["status"] as? String != "completed" || item["error"] is [String: Any])
+                }
+            }
             guard let line = Self.describe(kind, item) else { return }
             if let i = p.messages.lastIndex(where: { $0.toolID == id && id != nil && $0.role == .tool }) {
                 if done { p.messages[i].done = true }
@@ -409,12 +426,19 @@ extension PiAdapter: ChatAdapter {
             }
         case "tool_execution_start":
             let id = o["toolCallId"] as? String
-            let line = Self.describe(o["toolName"] as? String ?? "tool", o["args"] as? [String: Any] ?? [:])
+            let name = o["toolName"] as? String ?? "tool"
+            let args = o["args"] as? [String: Any] ?? [:]
+            if p.nimo != nil, let tool = args["tool"] as? String,
+               name == "mcp__takes" || (name == "mcp" && tool.hasPrefix("takes_")) {
+                p.nimo?.begin(id, tool.hasPrefix("takes_") ? String(tool.dropFirst(6)) : tool, NimoSignals.dictionary(args["args"]) ?? [:])
+            }
+            let line = Self.describe(name, args)
             p.messages.append(ChatMessage(role: .tool, text: line, toolID: id, done: false))
         case "tool_execution_end":
             if let id = o["toolCallId"] as? String, let i = p.messages.lastIndex(where: { $0.toolID == id }) {
                 p.messages[i].done = true
                 if o["isError"] as? Bool == true { p.messages[i].failed = true }
+                p.nimo?.end(id, result: o["result"], failed: p.messages[i].failed == true)
             }
         case "compaction_end":
             let r = o["result"] as? [String: Any] ?? [:]

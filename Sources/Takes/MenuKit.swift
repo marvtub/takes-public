@@ -664,6 +664,25 @@ struct TakesMenuButton<Label: View>: View {
     }
 }
 
+// MARK: - File rows
+
+/// A file's own rows, the same words in the same order in every menu.
+enum FileRows {
+    @MenuBuilder @MainActor static func all(_ url: URL) -> [MenuItem] {
+        MenuButton("Open", icon: "arrow.up.forward.app") { NSWorkspace.shared.openSoon(url) }
+        find(url)
+    }
+
+    /// Without Open, for a file that has a better way to play.
+    @MenuBuilder @MainActor static func find(_ url: URL) -> [MenuItem] {
+        MenuButton("Reveal in Finder", icon: "folder") { NSWorkspace.shared.revealSoon([url]) }
+        MenuButton("Copy Path", icon: "doc.on.doc") {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(url.path, forType: .string)
+        }
+    }
+}
+
 // MARK: - Right-click
 
 /// Every view with a Takes right-click menu leaves one of these behind it. One event monitor
@@ -671,6 +690,10 @@ struct TakesMenuButton<Label: View>: View {
 final class MenuRegionView: NSView {
     var content: (() -> [MenuItem])?
     weak var app: AppModel?
+    /// How many floating layers hold this view (`menuLayer`).
+    var level = 0
+    /// The back of a floating layer: menus of a lower level end here.
+    var shield = false
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     override func viewDidMoveToWindow() {
@@ -698,17 +721,18 @@ final class ContextMenus {
         guard let w = e.window else { return nil }
         // Text keeps the system menu (spelling, Look Up, Services).
         if let hit = w.contentView?.hitTest(w.contentView!.convert(e.locationInWindow, from: nil)), hit is NSTextView { return nil }
-        var best: (MenuRegionView, CGFloat)?
-        for v in regions.allObjects where v.window === w && !v.isHiddenOrHasHiddenAncestor && v.content != nil {
+        var under: [MenuRegionView] = []
+        for v in regions.allObjects where v.window === w && !v.isHiddenOrHasHiddenAncestor && (v.content != nil || v.shield) {
             let pt = v.convert(e.locationInWindow, from: nil)
             // In a scroll view visibleRect is the whole clip view, not the view's own frame, so
             // every row of a list claimed every point and the shortest won: a right-click on a
             // session opened its project's menu, and the user trashed the project (2026-10-22).
             guard v.bounds.contains(pt), v.visibleRect.contains(pt) else { continue }
-            let area = v.bounds.width * v.bounds.height
-            if best == nil || area < best!.1 { best = (v, area) }
+            under.append(v)
         }
-        return best?.0
+        let floor = under.filter(\.shield).map(\.level).max() ?? 0
+        return under.filter { !$0.shield && $0.level >= floor }
+            .min { $0.bounds.width * $0.bounds.height < $1.bounds.width * $1.bounds.height }
     }
 
     private func open(_ e: NSEvent) -> Bool {
@@ -723,15 +747,18 @@ final class ContextMenus {
 private struct MenuRegion: NSViewRepresentable {
     let content: (() -> [MenuItem])?
     let app: AppModel?
+    let level: Int
+    var shield = false
     func makeNSView(context: Context) -> MenuRegionView {
         let v = MenuRegionView()
-        v.content = content
-        v.app = app
+        updateNSView(v, context: context)
         return v
     }
     func updateNSView(_ v: MenuRegionView, context: Context) {
         v.content = content
         v.app = app
+        v.level = level
+        v.shield = shield
     }
 }
 
@@ -739,10 +766,23 @@ private struct ContextHost: ViewModifier {
     let content: () -> [MenuItem]
     @Environment(AppModel.self) private var app: AppModel?
     @Environment(\.menusLive) private var live
+    @Environment(\.menuLevel) private var level
     func body(content body: Content) -> some View {
-        body.background(MenuRegion(content: live ? content : nil, app: app))
+        body.background(MenuRegion(content: live ? content : nil, app: app, level: level))
     }
 }
+
+private struct MenuLayerHost: ViewModifier {
+    let on: Bool
+    @Environment(\.menusLive) private var live
+    @Environment(\.menuLevel) private var level
+    func body(content body: Content) -> some View {
+        body.environment(\.menuLevel, level + 1)
+            .background(MenuRegion(content: nil, app: nil, level: level + 1, shield: live && on))
+    }
+}
+
+private struct MenuLevelKey: EnvironmentKey { static let defaultValue = 0 }
 
 private struct MenusLiveKey: EnvironmentKey { static let defaultValue = true }
 
@@ -751,6 +791,11 @@ extension EnvironmentValues {
     var menusLive: Bool {
         get { self[MenusLiveKey.self] }
         set { self[MenusLiveKey.self] = newValue }
+    }
+    /// How many floating layers hold this view.
+    var menuLevel: Int {
+        get { self[MenuLevelKey.self] }
+        set { self[MenuLevelKey.self] = newValue }
     }
 }
 
@@ -761,6 +806,11 @@ extension View {
     func liveLayer(_ on: Bool) -> some View {
         allowsHitTesting(on).transformEnvironment(\.menusLive) { $0 = $0 && on }
     }
+
+    /// A panel that floats over a live page: a right-click on it never opens the menu of what is
+    /// under it. 2026-12-22: the chat docked over the asset list had no menu of its own, so a
+    /// right-click on its video opened the menu of a sound under it, and Reveal showed the .wav.
+    func menuLayer(_ on: Bool = true) -> some View { modifier(MenuLayerHost(on: on)) }
 }
 
 // MARK: - Switch

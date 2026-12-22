@@ -119,18 +119,53 @@ enum Agents {
         }
     }
 
+    // A fake for one caller only, without changing agent discovery in parallel tests.
+    @TaskLocal static var runOverride: String?
+
+    private final class Run: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stopped = false
+        private var process: Process?
+
+        var cancelled: Bool { lock.withLock { stopped } }
+
+        func cancel() {
+            lock.withLock {
+                stopped = true
+                if let process, process.isRunning { process.terminate() }
+            }
+        }
+
+        // Cancellation can arrive while Foundation is starting the process.
+        func started(_ p: Process) {
+            lock.withLock {
+                process = p
+                if stopped && p.isRunning { p.terminate() }
+            }
+        }
+    }
+
     /// Runs the request on `kind`, or on the agent Takes uses. Off the main thread.
     static func run(_ r: AgentRequest, on kind: AgentKind? = nil) async -> AgentReply {
         // Finding the CLI may start a login shell: never on the main thread.
-        await Task.detached(priority: .userInitiated) {
-            guard let k = kind ?? pick(), let exe = path(k) else {
-                return .failed("No agent is set up. Click Finish setup in the sidebar.")
-            }
-            return execute(exe, k.adapter, r)
-        }.value
+        let run = Run(), override = runOverride
+        return await withTaskCancellationHandler {
+            let reply = await Task.detached(priority: .userInitiated) { () -> AgentReply in
+                guard !run.cancelled else { return .failed("Cancelled.") }
+                guard let k = kind ?? pick(), let exe = override ?? path(k) else {
+                    return .failed("No agent is set up. Click Finish setup in the sidebar.")
+                }
+                return execute(exe, k.adapter, r, run)
+            }.value
+            return run.cancelled ? .failed("Cancelled.") : reply
+        } onCancel: { run.cancel() }
     }
 
     nonisolated static func execute(_ exe: String, _ a: AgentAdapter, _ r: AgentRequest) -> AgentReply {
+        execute(exe, a, r, Run())
+    }
+
+    private nonisolated static func execute(_ exe: String, _ a: AgentAdapter, _ r: AgentRequest, _ run: Run) -> AgentReply {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: exe)
         p.arguments = a.arguments(r)
@@ -144,8 +179,11 @@ enum Agents {
         let o = OutputBuffer(), e = OutputBuffer()
         out.fileHandleForReading.readabilityHandler = { o.append($0.availableData) }
         err.fileHandleForReading.readabilityHandler = { e.append($0.availableData) }
+        guard !run.cancelled else { return .failed("Cancelled.") }
         do { try p.run() } catch { return .failed("\(a.kind.name) did not start: \(error.localizedDescription)") }
-        input.fileHandleForWriting.write(Data(r.stdin.utf8))
+        run.started(p)
+        // Cancellation may close the pipe mid-write. Warm.write suppresses SIGPIPE.
+        if !run.cancelled { _ = Warm.write(Data(r.stdin.utf8), to: input.fileHandleForWriting) }
         try? input.fileHandleForWriting.close()
         var late = false
         let killer = DispatchWorkItem { if p.isRunning { late = true; p.terminate() } }

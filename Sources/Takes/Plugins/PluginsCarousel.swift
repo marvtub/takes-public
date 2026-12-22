@@ -111,6 +111,7 @@ struct PluginsCarousel: View {
         switch id {
         case "skills": "Skills"
         case "higgsfield", "replicate": "AI video"
+        case "muse": "Images and video"
         case "cutout": "Cut-outs"
         case "voices": "Voice-overs"
         case "sfx": "Sound"
@@ -173,7 +174,7 @@ private struct PluginPreview: View {
             .padding(.horizontal, 12).padding(.vertical, 10)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .background(Self.night)
-        case "higgsfield", "replicate":
+        case "higgsfield", "replicate", "muse":
             HStack(spacing: 6) {
                 RoundedRectangle(cornerRadius: 5).fill(Self.shot)
                 RoundedRectangle(cornerRadius: 5).fill(Self.bright)
@@ -280,7 +281,7 @@ final class CardMotionView: NSView {
         switch kind {
         case "voices": wave()
         case "sfx": playing()
-        case "higgsfield", "replicate": rendering()
+        case "higgsfield", "replicate", "muse": rendering()
         case "skills": cursor()
         case "cutout": scan()
         default: ring()

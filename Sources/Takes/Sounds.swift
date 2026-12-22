@@ -706,11 +706,7 @@ struct SoundRow: View {
                        icon: effect ? "plus.circle" : "music.note") { onUse() }
             MenuButton(tags.isEmpty ? "Add Tags…" : "Edit Tags…", icon: "tag", enabled: canTag) { editing = true }
             MenuDivider()
-            MenuButton("Reveal in Finder", icon: "folder") { NSWorkspace.shared.revealSoon([sound.url]) }
-            MenuButton("Copy Path", icon: "doc.on.doc") {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(sound.url.path, forType: .string)
-            }
+            FileRows.find(sound.url)
         }
         .task(id: sound.url) { info = await SoundLib.info(sound.url) }
     }

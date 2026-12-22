@@ -105,11 +105,11 @@ import Testing
             for dark in [false, true] {
                 let image = NSImage(contentsOf: assets.appending(path: "brand/mascot-512.png"))
                 let clip = assets.appending(path: "onboarding/svalbard-edit.mp4")
-                let panel = StartPanel(last: last, video: last == nil ? nil : clip, time: last == nil ? nil : 3.4,
+                let panel = StartPanel(last: last, video: last == nil ? nil : clip,
                                        mascot: Mascot(size: 96, artwork: image))
                 let host = NSHostingView(rootView: panel.environment(\.colorScheme, dark ? .dark : .light))
                 host.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
-                host.frame = NSRect(x: 0, y: 0, width: 460, height: 720)
+                host.frame = NSRect(x: 0, y: 0, width: 900, height: 720)
                 let win = NSWindow(contentRect: NSRect(origin: NSPoint(x: -20000, y: -20000), size: host.frame.size),
                                    styleMask: .borderless, backing: .buffered, defer: false)
                 win.isReleasedWhenClosed = false

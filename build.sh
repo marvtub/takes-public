@@ -45,15 +45,17 @@ elif passed_has "$(tree_now)"; then echo "Tests passed on this tree already: not
 else ./test.sh --quiet
 fi
 took "tests"
-"${LOW[@]}" swift build -c release
+BIN=.build/release
+SWIFT_BUILD=(swift build -c release)
+"${LOW[@]}" "${SWIFT_BUILD[@]}"
 took "release build"
 # A .noindex folder: Spotlight skips it, so macOS never registers this copy and never opens it
 # in place of ~/Applications/Takes.app (old copies kept opening, 2026-10-01).
 APP=build.noindex/Takes.app
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp .build/release/Takes "$APP/Contents/MacOS/Takes"
-cp .build/release/takes-faces "$APP/Contents/MacOS/takes-faces"
+cp "$BIN/Takes" "$APP/Contents/MacOS/Takes"
+cp "$BIN/takes-faces" "$APP/Contents/MacOS/takes-faces"
 cp mcp/takes_mcp.py "$APP/Contents/Resources/takes_mcp.py"
 cp mcp/clean_voice.py "$APP/Contents/Resources/clean_voice.py"
 cp mcp/prepare_take.py "$APP/Contents/Resources/prepare_take.py"
@@ -71,6 +73,7 @@ mkdir -p "$APP/Contents/Resources/Agents" && cp assets/agents/*.svg assets/agent
 # Sound FX: six sounds the page plays before earshot is installed, and the real recordings (assets/sfx/README.md).
 mkdir -p "$APP/Contents/Resources/SFX" && cp assets/sfx/*.m4a assets/sfx/takes-bank.json assets/sfx/recordings.json "$APP/Contents/Resources/SFX/" && cp -R assets/sfx/rec "$APP/Contents/Resources/SFX/"
 mkdir -p "$APP/Contents/Resources/Brand" && cp assets/brand/mascot-512.png "$APP/Contents/Resources/Brand/mascot.png" && cp assets/brand/mascot-body-512.png "$APP/Contents/Resources/Brand/mascot-body.png"
+cp assets/brand/nimo.png "$APP/Contents/Resources/Brand/nimo.png"
 cp Info.plist "$APP/Contents/Info.plist"
 # The search helper (embed/, ⌘K by meaning). MLX needs Xcode and its Metal toolchain, which
 # `swift build` and the Command Line Tools lack. Without them Takes still builds, and ⌘K matches
@@ -166,7 +169,7 @@ if [[ -x scripts/public/release.sh ]]; then
 fi
 # Strip the symbols before signing (2026-10-12): Takes goes from 37.5 to 12.6 MB and the DMG gets
 # 2 MB smaller. The dSYM keeps the names for crash reports. After signing, a strip breaks the signature.
-dsymutil .build/release/Takes -o build.noindex/Takes.dSYM 2>/dev/null || true
+dsymutil "$BIN/Takes" -o build.noindex/Takes.dSYM 2>/dev/null || true
 strip -x "$APP/Contents/MacOS/Takes" "$APP/Contents/MacOS/takes-faces"
 # A stable certificate keeps camera, mic and screen permissions across installs (scripts/setup-signing.sh).
 # Without it, fall back to ad-hoc signing, and macOS asks for the permissions again after each install.

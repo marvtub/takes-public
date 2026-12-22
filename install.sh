@@ -2,8 +2,7 @@
 # Installs Takes and what it needs: the app, ffmpeg, Apple's developer tools and an agent (Claude Code,
 # Codex or pi; Claude Code is installed only when none is there). One line in Terminal:
 #   curl -fsSL https://gettakes.app/install | bash
-# Releases are moving to Apple notarization (2026-12-09); an older, unnotarized download still
-# installs here, because a download with curl gets no quarantine flag and so opens at once.
+# Apple has notarized the app and disk image since v2026.12.14.
 # Run it again to update. The export copies it to the root of the public repo; the gettakes.app
 # deploy serves this file from origin/main at /install (2026-10-05).
 set -euo pipefail
@@ -241,9 +240,9 @@ elif [ ${#here[@]} -gt 0 ]; then
     esac
 else
     say "[4/4] No agent found. Installing Claude Code (about 240 MB, 20-60 s)…"
-    # Pin Anthropic's reviewed installer instead of executing whatever its mutable URL returns.
-    # Update this digest only after reviewing a new installer (2026-11-12).
-    claude_installer_sha256=3a68d3406cf674e17bed1733a4dcf37805e2e47d87417700007d7e1aa766a944
+    # Reviewed 2026-12-14: both the compressed and plain downloads pass the same
+    # checksum and chmod step before exec. Review new versions before changing the pin.
+    claude_installer_sha256=2c5506d110560bf618bbe88f678f2c2a0047c86a9c6585fc84976120b1de0b44
     curl -fsSL -o "$tmp/claude-install.sh" https://claude.ai/install.sh
     [ "$(sha256 "$tmp/claude-install.sh")" = "$claude_installer_sha256" ] \
         || fail "The Claude Code installer changed unexpectedly. Nothing was run. Try again later."

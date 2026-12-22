@@ -26,7 +26,13 @@ export TAKES_AGY=off
 # The tree this run tests, to remember when it passes. Only the private repo: the public copy has no git.
 TREE=""
 if [[ -n "$FULL" ]]; then
-  if [[ -x scripts/public/test-release-media.sh ]]; then scripts/public/test-release-media.sh; fi
+  if [[ -x scripts/public/test-release-media.sh ]]; then
+    scripts/public/test-release-media.sh
+    python3 -m unittest discover -s scripts/public/tests -q
+    python3 -m unittest discover -s admin/installer-monitor/tests -q
+    python3 -m unittest discover -s admin/tests -q
+    python3 -m unittest discover -s scripts/agent-checkin -q
+  fi
   ios/check-outbox.sh
   ios/check-voice-polling.sh
   if [[ -f scripts/public/check-public-build.sh ]]; then TREE="$(tree_now)"; fi
@@ -75,13 +81,15 @@ run() {
 # alone. A full run leaves them out, then runs them by themselves, one at a time. The fake Codex and
 # pi chats and two chat-queue tests joined them (2026-10-18): they failed three releases in a row.
 TIMED='aSteerShowsNoErrorAndGoesOn|theNextArticleUsesALoadedPage|theHiddenDockedChatSkipsStreamedWords|resetWhileRunningKeepsTheNewAsk|watcherSeesAWrite|aCodexConversationStartsAThreadAndResumesIt|aPiConversationKeepsItsIDAndTellsTheTakesServer|compactQueuesAloneAndRunsFirst|boardActionsShowAndReachTheAgentOnce|stopEndsARunAndDropsTheQueue|queuedFreshRunStillStartsNew|stopDropsAFreshAsk|aSteerKeepsTheConversationOfAFreshAsk|aSaveRedrawsTheModFast|aClonedSidebarRedrawsFast|aLayoutSaveReloadsWithoutABuild|checkerRequestsRealDataWithNoSectionMods|typingArrowsAndReturnPickTheHighlightedModel'
+# This test deliberately stalls a fake chat start. Keep its process deadline out of the parallel run.
+TIMED="$TIMED|aStalledSetupNeverHoldsTheMainThread"
 # Connections' fake subprocess streams need the same isolation (2026-11-13): under the full
 # suite their completion watcher lost its main-actor turn past the test deadline, after exit 0.
 TIMED="$TIMED|aQuotaSwitchNeverRelaunchesTheOutreachPrompt|exhaustedAccountsFailOnceAndKeepRecoveryInstructions|newPiSessionsDoNotReplayLegacyHistory|aLiveLegacyRunCanStillBeAttachedAndStopped|cancellationWinsOverAnEarlierAnswer"
 # Native editor tests keep focus across async reloads. Other AppKit windows can interrupt that focus.
 TIMED="$TIMED|anOpenNameEditorSurvivesSaveHideAndDisable|realLayoutAndModSavesKeepTheNativeDraft"
 # Fake agent subprocesses time out beside the full suite too (2026-11-22).
-TIMED="$TIMED|aFakeAgentRunsEndToEnd|aSlowAgentStopsAtItsTime"
+TIMED="$TIMED|aFakeAgentRunsEndToEnd|aSlowAgentStopsAtItsTime|onlyTheTurnHandedOffFromHomeGetsACrown|occupiedSessionRetriesOnceBeforeInitAndNeverReplaysWork|stopKillsAChildHoldingThePipePromptly"
 # Every suite that starts a mod worker waits for its replies on the main actor. Around 1,550
 # parallel tests starve it (2026-11-22), so they all run after, one at a time. The camera and
 # screen recorder tests wait on their callback queues the same way.

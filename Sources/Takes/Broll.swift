@@ -491,7 +491,7 @@ struct BrollFolderTile: View {
         .help("Hover to see the clips; click to open")
         .takesContextMenu {
             MenuButton("Open", icon: "arrow.up.forward.app", action: open)
-            MenuButton("Show in Finder", icon: "folder") { NSWorkspace.shared.revealSoon([folder.url]) }
+            MenuButton("Reveal in Finder", icon: "folder") { NSWorkspace.shared.revealSoon([folder.url]) }
             MenuDivider()
             MenuButton("Move Folder to Trash", icon: "trash", danger: true, action: trash)
         }
@@ -558,11 +558,7 @@ struct BrollClipTile: View {
             } else {
                 MenuButton("Add to This Session", icon: "plus.circle", action: add)
             }
-            MenuButton("Show in Finder", icon: "folder") { NSWorkspace.shared.revealSoon([clip.url]) }
-            MenuButton("Copy Path", icon: "doc.on.doc") {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(clip.url.path, forType: .string)
-            }
+            FileRows.find(clip.url)
             MenuDivider()
             MenuButton("Move to Trash", icon: "trash", danger: true, action: trash)
         }

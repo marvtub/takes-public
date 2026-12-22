@@ -129,6 +129,9 @@ exit 1
 """#)
         try command("uvx", #"""
 #!/bin/bash
+mkdir -p scripts/public/dmg
+printf day > scripts/public/dmg/background.tiff
+printf night > scripts/public/dmg/background-night.tiff
 touch "${@: -1}"
 """#)
         // Satisfy signing preflight locally: this test exercises the later MCP bundle failure.
@@ -154,7 +157,14 @@ echo '  1) ABC "Developer ID Application: Test (6WKMXP8G64)"'
 """#)
         try command("xcrun", "#!/bin/bash\nexit 0\n")
         try command("spctl", "#!/bin/bash\nexit 0\n")
-        try command("hdiutil", "#!/bin/bash\nexit 0\n")
+        try command("hdiutil", #"""
+#!/bin/bash
+if [[ $1 == attach ]]; then
+  mnt=${@: -2:1}
+  mkdir -p "$mnt/Takes.app"
+  if [[ ${!#} == *Night.dmg ]]; then printf night; else printf day; fi > "$mnt/.background.tiff"
+fi
+"""#)
         try command("shasum", #"""
 #!/bin/bash
 printf '%s\n' '73626d901fb7862b9af4bd4ef373befc587321fc719ae06e3ee2c994ae66e04b'
@@ -202,6 +212,21 @@ printf '%s\n' '73626d901fb7862b9af4bd4ef373befc587321fc719ae06e3ee2c994ae66e04b'
         var r = ReleaseRun(media: media, started: Self.t0)
         for (i, l) in lines.enumerated() { r.read(l, at: Self.t0.addingTimeInterval(Double(i) * 10)) }
         return r
+    }
+
+    @Test func aLiveReleaseThatFailsVerificationIsNotRetriedAsAPublication() {
+        var r = feed(["▸ Publishing the GitHub release", "@tag v1", "@url https://x.test/release",
+                      "▸ Checking the live update and installer", "FAIL: Website latest tag does not match v1"])
+        r.end(ok: false, at: Self.t0)
+        #expect(r.failure.title == "Already public. Live check failed.")
+        #expect(r.failure.items.first?.contains("Website latest") == true)
+        #expect(!r.canRetryPublication)
+    }
+
+    @Test func aPreparedReleaseDoesNotCountTheBuildTwice() {
+        let prepared = feed(["▸ Getting the latest main", "▸ Checking the prepared download", "▸ Pushing the public repo"])
+        #expect(!prepared.steps.contains { $0.title == "Testing the copy" || $0.title == "Waiting for Apple's check" })
+        #expect(prepared.current?.title == "Pushing the public repo")
     }
 
     @Test func readsTheStepsTheTestCountAndTheRelease() {
@@ -254,6 +279,14 @@ printf '%s\n' '73626d901fb7862b9af4bd4ef373befc587321fc719ae06e3ee2c994ae66e04b'
         #expect(why.title == "2 tests failed in the public copy")
         #expect(why.items == ["A voice is found by the start of its name and becomes the default",
                               "Voiceover reads the script into a versioned wav with the voice noted"])
+    }
+
+    @Test func onlyAnExactLocalDraftCommitCanReachTheReviewCard() {
+        let sha = String(repeating: "bc", count: 20)
+        #expect(Releaser.draftRevision("@draft " + sha) == sha)
+        for invalid in ["@draft origin/main", "@draft --help", "@draft deadbeef", "@draft " + sha + "^"] {
+            #expect(Releaser.draftRevision(invalid) == nil)
+        }
     }
 
     @Test func unapprovedNotesStopTheReleaseBeforeTheTests() {
@@ -361,6 +394,16 @@ struct ReleaseNotesTests {
 /// TAKES_SNAPSHOT=dir draws the stopped release with its notes to approve, light and dark (2026-10-24).
 @MainActor
 struct ReleaseNotesShots {
+    @Test func onlyAReadyDownloadCanLeaveReviewAfterPreparationStarts() {
+        let r = Releaser()
+        for state in [Releaser.Preparation.working, .failed, .ready] {
+            r.preparation = state
+            #expect(r.canApprove == (state == .ready))
+        }
+        r.approving = true
+        #expect(!r.canApprove)
+    }
+
     @Test func notesToApprove() throws {
         guard let dir = ProcessInfo.processInfo.environment["TAKES_SNAPSHOT"] else { return }
         let r = Releaser()
@@ -374,6 +417,7 @@ struct ReleaseNotesShots {
         r.notes = "### Welcome\n- A new four-page welcome shows what Takes does and how it looks\n\n### Help\n- Help > Takes Help opens a short guide and the list of shortcuts"
         for (name, look) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
             for err in [nil, "Release notes not ready:\n- A personal value: The user"] {
+                r.preparation = err == nil ? (name == "light" ? .working : .ready) : .failed
                 r.approveError = err
                 let host = NSHostingView(rootView: ReleaseDetail(releaser: r).background(Theme.surface))
                 host.appearance = NSAppearance(named: look)

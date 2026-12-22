@@ -103,7 +103,20 @@ exit 0
             # The Apple signing check before the export: a Developer ID and a working notary profile.
             command("security", '#!/bin/bash\n[[ -z $TEST_IDENTITY ]] || echo \'  1) ABC "Developer ID Application: Test (6WKMXP8G64)"\'\n')
             command("xcrun", '#!/bin/bash\necho "xcrun $*" >> "$TEST_CALLS"\n')
-            command("hdiutil", '#!/bin/bash\nif [[ $1 == create ]]; then printf "new image" > "${!#}"; fi\n')
+            command("uvx", '''#!/bin/bash
+mkdir -p scripts/public/dmg
+printf day > scripts/public/dmg/background.tiff
+printf night > scripts/public/dmg/background-night.tiff
+printf 'new image' > "${!#}"
+''')
+            command("hdiutil", '''#!/bin/bash
+if [[ $1 == attach ]]; then
+  mnt=${@: -2:1}
+  mkdir -p "$mnt/Takes.app"
+  touch "$mnt/Takes.app/marker"
+  if [[ ${!#} == *Night.dmg ]]; then printf night; else printf day; fi > "$mnt/.background.tiff"
+fi
+''')
             command("spctl", '#!/bin/bash\nexit 0\n')
             command("caffeinate", '#!/bin/bash\nshift; exec "$@"\n')
             env = os.environ | {

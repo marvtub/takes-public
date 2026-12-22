@@ -303,7 +303,7 @@ struct AssetsPane: View {
     @State private var postMedia: [PostPlatform: URL] = [:]
     @State private var postPick: [PostPlatform: String] = [:]
     /// The thumbnail the post's video starts with (Cover.swift).
-    /// Thumbnails a post uses as its cover (Post tab > Cover).
+    /// Thumbnails a post uses as its cover (Post tab, Cover on the video).
     @State private var coverRels: Set<String> = []
     @State private var postReads = NewestRead()
     /// Sections that show every file; the others show the first four (2026-10-07).
@@ -321,7 +321,7 @@ struct AssetsPane: View {
 
     var body: some View {
         let _ = Perf.body("AssetsPane")
-        let ids = Self.sectionIDs(empty: store.assets.isEmpty)
+        let ids = Self.sectionIDs(empty: store.assets.isEmpty && onTheWay.isEmpty)
         VStack(spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: wide ? 30 : 22) {
@@ -429,6 +429,9 @@ struct AssetsPane: View {
 
     private var empty: some View { AssetsEmpty() }
 
+    /// The videos a running job makes for this session (RenderTile.swift).
+    private var onTheWay: [RenderPending] { RenderTiles.pending(app.jobs.visible(doc.url)) }
+
     /// The sections on screen (2026-11-11): in the scroll view, then the foot under it.
     nonisolated static func sectionIDs(empty: Bool) -> (list: [String], foot: [String]) {
         (["assets.style", empty ? "assets.empty" : "assets.files"], ["assets.footer"])
@@ -439,8 +442,12 @@ struct AssetsPane: View {
         case "assets.style": StyleChip(doc: doc, showLink: true)
         case "assets.empty": empty
         case "assets.files":
-            ForEach(store.groups, id: \.name) { g in
-                section(g.name, g.assets)
+            // A video on its way has a tile in its section, also when that section has no file yet (2026-12-19).
+            let coming = onTheWay
+            let groups = Dictionary(uniqueKeysWithValues: store.groups.map { ($0.name, $0.assets) })
+            let hidden = coming.reduce(into: Set<String>()) { $0.formUnion($1.writes) }
+            ForEach(RenderTiles.order(store.groups.map(\.name), known: AssetStore.known, adding: Set(coming.map(\.group))), id: \.self) { name in
+                section(name, (groups[name] ?? []).filter { !hidden.contains($0.rel) }, coming: coming.filter { $0.group == name })
             }
         case "assets.footer":
             footer  // its line is the board's (BoardChromeTable)
@@ -480,7 +487,7 @@ struct AssetsPane: View {
         return "\(n) \(noun)"
     }
 
-    private func section(_ name: String, _ items: [Asset]) -> some View {
+    private func section(_ name: String, _ items: [Asset], coming: [RenderPending] = []) -> some View {
         // Once per section, not once per tile.
         let open = Dictionary(grouping: comments.all.filter(\.open), by: \.file).mapValues(\.count)
         let isFolded = folded.contains(name)
@@ -504,7 +511,8 @@ struct AssetsPane: View {
                 .buttonStyle(.plain)
                 .help(isFolded ? "Open this section" : "Fold this section into a pile")
                 Spacer()
-                Text(count(items)).font(Theme.sans(12)).foregroundStyle(Theme.faint)
+                Text(RenderTiles.count(items.isEmpty ? nil : count(items), onTheWay: coming.count))
+                    .font(Theme.sans(12)).foregroundStyle(Theme.faint)
                 Button { reveal(name.isEmpty || name == "takes" ? doc.url : doc.url.appending(path: name)) } label: {
                     Image(systemName: "folder").font(.system(size: 11)).frame(width: 22, height: 22)
                 }
@@ -517,6 +525,7 @@ struct AssetsPane: View {
             } else {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: wide ? 160 : 130, maximum: 260), spacing: wide ? 18 : 12)],
                           alignment: .leading, spacing: wide ? 22 : 16) {
+                    ForEach(coming) { RenderTile(pending: $0, noteLine: name == "edits") }
                     ForEach(shown) { a in
                         AssetTile(asset: a, selected: app.preview == a.url, picked: picked.contains(a.url) && picked.count > 1,
                                   openComments: open[a.rel] ?? 0,
@@ -580,12 +589,11 @@ struct AssetsPane: View {
         }
         if a.kind == .video || a.kind == .image {
             // Puts the ask in the chat box; the user types what to change (2026-10-06).
-            // Images go to GPT Image directly, videos to Replicate or Higgsfield (VideoMaker).
             let maker = VideoMaker.current
             if a.kind == .image || maker != nil {
                 MenuButton(a.kind == .video ? "Change with \(maker?.name ?? "")…" : "Change Image…", icon: "wand.and.stars") {
                     let chat = app.chats.chat(doc.url)
-                    chat.draft = a.kind == .video ? (maker?.changeDraft(a.rel) ?? "") : Higgsfield.imageDraft(a.rel)
+                    chat.draft = a.kind == .video ? (maker?.changeDraft(a.rel) ?? "") : Higgsfield.imageDraft(a.rel, model: MadeWith.label(for: a.url))
                     app.chats.open = true
                 }
             }
@@ -605,12 +613,7 @@ struct AssetsPane: View {
         if a.kind == .video, EditRecipe.canExport(a.url, group: a.group) {
             EditRecipe.exportRow { exportEdit(a) }
         }
-        MenuButton("Open", icon: "arrow.up.forward.app") { NSWorkspace.shared.openSoon(a.url) }
-        MenuButton("Reveal in Finder", icon: "folder") { reveal(a.url) }
-        MenuButton("Copy Path", icon: "doc.on.doc") {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(a.url.path, forType: .string)
-        }
+        FileRows.all(a.url)
         if a.kind == .video { saveMenu([a.url]) }
         MenuDivider()
         if a.take, let t = doc.meta.takes.first(where: { $0.file == a.name }) {

@@ -202,7 +202,9 @@ struct InstallerTests {
         #expect(fixture.readyCount <= 1)
         #expect(installers.filter { $0.isRunning }.count <= 1)
         fixture.openGate()
-        installers.forEach { $0.waitUntilExit() }
+        // After an await, waitUntilExit can stall on a different thread even after both children exited.
+        await fixture.until { installers.allSatisfy { !$0.isRunning } }
+        try #require(installers.allSatisfy { !$0.isRunning })
 
         let successes = installers.filter { $0.terminationStatus == 0 }.count
         #expect(successes <= 1)
@@ -301,7 +303,7 @@ struct InstallerTests {
             binary_path="$TEST_CLAUDE_DOWNLOAD"
             printf '%s\n' '#!/bin/sh' 'echo "claude $*" >> "$TEST_CALLS"' 'touch "$TEST_CLAUDE_PROGRAM"' > "$binary_path"
             chmod +x "$binary_path"
-            "$binary_path" install
+            (cd "$HOME" && exec "$binary_path" install)
             version="$HOME/.local/share/claude/versions/test"
             mkdir -p "$HOME/.local/share/claude/versions" "$HOME/.local/bin"
             cp "$binary_path" "$version"
@@ -311,7 +313,7 @@ struct InstallerTests {
             var contents = try String(contentsOf: source, encoding: .utf8).replacingOccurrences(
                 of: "73626d901fb7862b9af4bd4ef373befc587321fc719ae06e3ee2c994ae66e04b",
                 with: "6589e39e41589eab0ccdce8a414ee908522efca191238a4b75900489ca6d2218").replacingOccurrences(
-                    of: "3a68d3406cf674e17bed1733a4dcf37805e2e47d87417700007d7e1aa766a944",
+                    of: "2c5506d110560bf618bbe88f678f2c2a0047c86a9c6585fc84976120b1de0b44",
                     with: "trusted-test-installer")
             let appsDefault = "apps=${TAKES_APPS:-/Applications}"
             try #require(contents.components(separatedBy: appsDefault).count == 2)

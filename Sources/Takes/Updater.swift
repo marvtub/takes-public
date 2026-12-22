@@ -349,7 +349,8 @@ final class Updater {
     /// What quitting now would cut off, if anything.
     static func busy(recording: () -> Bool, swapPID: pid_t? = nil, children: () -> [pid_t] = childPIDs,
                      searchHelperPID: @MainActor () -> pid_t? = { MediaSearch.shared.helperPID },
-                     pluginHelperPIDs: @MainActor () -> [pid_t] = { Plugins.updateHelperPIDs }) -> String? {
+                     pluginHelperPIDs: @MainActor () -> [pid_t] = { Plugins.updateHelperPIDs },
+                     workName: @MainActor (Set<pid_t>) -> String? = { Plugins.updateWait($0) }) -> String? {
         if recording() { return "the recording" }
         // Claude replies, exports and voice cleanup run as child processes. The ⌘K search helper
         // runs all the time and only holds an index it saves as it goes, so it does not count.
@@ -359,7 +360,9 @@ final class Updater {
         if let helper = searchHelperPID() { ignore.insert(helper) }
         if let swapPID { ignore.insert(swapPID) }
         ignore.formUnion(pluginHelperPIDs())
-        return kids.contains { !ignore.contains($0) } ? "a chat reply or an export" : nil
+        let work = Set(kids).subtracting(ignore)
+        guard !work.isEmpty else { return nil }
+        return workName(work) ?? "a chat reply or an export"
     }
 
     private nonisolated static func childPIDs() -> [pid_t] {
@@ -413,6 +416,21 @@ final class Updater {
     }
 }
 
+struct UpdateLabel: View {
+    let applying: Bool
+    let waitingFor: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(waitingFor != nil ? "Update queued" : applying ? "Updating…" : "Update Takes")
+                .font(Theme.sans(13, .semibold))
+            if let waitingFor {
+                Text("Waiting for \(waitingFor)").font(Theme.sans(11)).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+}
+
 /// "Update" beside the name at the top of the sidebar, only while a new build waits. Two click
 /// areas (2026-10-04): "Update Takes" updates now; "N changes ›" opens What's new.
 struct UpdateButton: View {
@@ -439,7 +457,7 @@ struct UpdateButton: View {
                             }
                         }
                         .frame(width: 16)
-                        Text(updater.applying ? "Updating…" : "Update Takes").font(Theme.sans(13, .semibold))
+                        UpdateLabel(applying: updater.applying, waitingFor: updater.waitingFor)
                         Spacer(minLength: 4)
                     }
                     .padding(.leading, 10).padding(.vertical, 7)
@@ -454,7 +472,7 @@ struct UpdateButton: View {
                 Rectangle().fill(Theme.accentInk.opacity(0.18)).frame(width: 0.5, height: 18)
                 Button { open.toggle() } label: {
                     HStack(spacing: 6) {
-                        if !staged.log.isEmpty {
+                        if !staged.log.isEmpty, updater.waitingFor == nil {
                             Text(staged.log.count == 1 ? "1 change" : "\(staged.log.count) changes")
                                 .font(Theme.sans(11, .medium)).opacity(0.8).lineLimit(1)
                         }

@@ -1,23 +1,67 @@
 import AppKit
 import ScreenCaptureKit
 
+extension NSScreen {
+    var displayNumber: CGDirectDisplayID? {
+        (deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
+    }
+}
+
 /// One display into its own .mov (HEVC, 60fps, mic included for waveform sync). The pointer is left
 /// out and drawn back from the cursor log (CursorLog.swift) when the arrow can be drawn, else kept in.
 /// The Takes window itself is excluded, so the script never shows up in the screen file.
 final class ScreenRecorder: NSObject, ObservableObject, SCStreamDelegate, SCRecordingOutputDelegate, SCStreamOutput {
-    struct Display: Identifiable, Hashable { let id: CGDirectDisplayID; let name: String }
-    /// One app window to record instead of a whole display (the screen pill, 2026-10-14).
-    struct Window: Identifiable, Hashable { let id: CGWindowID; let app: String; let title: String }
+    struct Display: Identifiable, Hashable {
+        let id: CGDirectDisplayID
+        let name: String
+        let key: String
 
-    @Published var displays: [Display] = []
-    @Published var displayID: CGDirectDisplayID? {
-        didSet { UserDefaults.standard.set(displayID.map { Int($0) }, forKey: "display") }
+        static func key(_ id: CGDirectDisplayID) -> String? {
+            guard let uuid = CGDisplayCreateUUIDFromDisplayID(id)?.takeRetainedValue() else { return nil }
+            return CFUUIDCreateString(nil, uuid) as String
+        }
+    }
+    struct Window: Identifiable, Hashable {
+        let id: CGWindowID
+        let app: String
+        let title: String
+        let pid: pid_t
+        var label: String { title.isEmpty ? app : "\(app) – \(title)" }
+    }
+    enum Target: Equatable {
+        case display(String), window(CGWindowID, pid_t)
     }
 
-    /// The windows you can pick, newest list from `refreshWindows`.
+    @Published var displays: [Display] = []
     @Published var windows: [Window] = []
-    /// Record this window alone; nil records the display. Not saved: windows come and go.
-    @Published var windowID: CGWindowID?
+    @Published private(set) var target: Target?
+    private let defaults: UserDefaults
+    var selectionLocked = false
+    var display: Display? { displays.first { .display($0.key) == target } }
+    var window: Window? { windows.first { .window($0.id, $0.pid) == target } }
+    var canRecord: Bool { display != nil || window != nil }
+    var sourceLabel: String {
+        if case .window = target { return window?.app ?? "Pick window" }
+        return display?.name ?? "Pick screen"
+    }
+
+    // The old numeric preference also held an unconfirmed first screen. Never migrate that guess.
+    func prepareSelection() {
+        guard !selectionLocked else { return }
+        let key = defaults.string(forKey: "recordDisplayUUID") ?? (displays.count == 1 ? displays.first?.key : nil)
+        target = key.map(Target.display)
+    }
+
+    func choose(_ display: Display) {
+        guard !selectionLocked else { return }
+        defaults.set(display.key, forKey: "recordDisplayUUID")
+        target = .display(display.key)
+    }
+
+    func choose(_ window: Window) {
+        guard !selectionLocked else { return }
+        target = .window(window.id, window.pid)
+    }
 
     struct StreamRecording {
         let start: (@escaping (Error?) -> Void) -> Void
@@ -61,22 +105,23 @@ final class ScreenRecorder: NSObject, ObservableObject, SCStreamDelegate, SCReco
 
     override convenience init() { self.init(deadline: scheduleRecorderDeadline) }
 
-    init(deadline: @escaping RecorderDeadline) {
+    init(deadline: @escaping RecorderDeadline = scheduleRecorderDeadline, defaults: UserDefaults = .standard) {
         self.deadline = deadline
+        self.defaults = defaults
         super.init()
-        let saved = UserDefaults.standard.integer(forKey: "display")
-        displayID = saved == 0 ? nil : CGDirectDisplayID(saved)
     }
 
     @MainActor
     func refreshDisplays() {
-        let found = NSScreen.screens.compactMap { s -> Display? in
-            guard let n = s.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return nil }
-            return Display(id: CGDirectDisplayID(n.uint32Value), name: s.localizedName)
+        let screens = NSScreen.screens.sorted { ($0.frame.minX, -$0.frame.maxY) < ($1.frame.minX, -$1.frame.maxY) }
+        let found = screens.enumerated().compactMap { i, s -> Display? in
+            guard let id = s.displayNumber, let key = Display.key(id) else { return nil }
+            let name = CGDisplayIsBuiltin(id) != 0 ? "Built-in" : s.localizedName
+            let duplicate = screens.filter { $0.localizedName == s.localizedName }.count > 1
+            return Display(id: id, name: duplicate ? "\(i + 1) · \(name)" : name, key: key)
         }
-        // Runs on every ⌘-Tab back: an equal list must not redraw the stage.
+        // A refresh can change what's available, never what the user picked.
         if found != displays { displays = found }
-        if !displays.contains(where: { $0.id == displayID }) { displayID = displays.first?.id }
     }
 
     /// The app windows on screen, for the pill's menu. Takes' own windows are left out.
@@ -84,10 +129,10 @@ final class ScreenRecorder: NSObject, ObservableObject, SCStreamDelegate, SCReco
     func refreshWindows() async {
         guard let content = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true) else { return }
         let found = Self.pickable(content.windows).map {
-            Window(id: $0.windowID, app: $0.owningApplication?.applicationName ?? "", title: $0.title ?? "")
+            Window(id: $0.windowID, app: $0.owningApplication?.applicationName ?? "", title: $0.title ?? "",
+                   pid: $0.owningApplication?.processID ?? 0)
         }
-        if found != windows { windows = found }
-        if let w = windowID, !found.contains(where: { $0.id == w }) { windowID = nil }
+        if !selectionLocked, found != windows { windows = found }
     }
 
     /// Normal windows of other apps, big enough to show, with a name to pick them by.
@@ -99,20 +144,26 @@ final class ScreenRecorder: NSObject, ObservableObject, SCStreamDelegate, SCReco
         }
     }
 
-    func startRecording(to url: URL, micID: String?) async throws -> Date {
+    func startRecording(to url: URL, micID: String?, target: Target?) async throws -> Date {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         try Task.checkCancellation()
         let filter: SCContentFilter
         let area: CGRect, picked: CGWindowID?
-        if let id = windowID, let window = content.windows.first(where: { $0.windowID == id }) {
+        // Validate against the fresh list after the countdown. A missing window must never
+        // turn into permission to record a whole display (or a different monitor).
+        switch target {
+        case .window(let id, let pid):
+            guard let window = content.windows.first(where: { $0.windowID == id && $0.owningApplication?.processID == pid })
+            else { throw RecorderError("That window is unavailable. Pick a window again.") }
             filter = SCContentFilter(desktopIndependentWindow: window)
             area = window.frame; picked = id
-        } else {
-            guard let display = content.displays.first(where: { $0.displayID == displayID }) ?? content.displays.first
-            else { throw RecorderError("No display found.") }
+        case .display(let key):
+            guard let display = content.displays.first(where: { Display.key($0.displayID) == key })
+            else { throw RecorderError("That screen is unavailable. Pick a screen again.") }
             let me = content.applications.filter { $0.bundleIdentifier == Bundle.main.bundleIdentifier }
             filter = SCContentFilter(display: display, excludingApplications: me, exceptingWindows: [])
             area = CGDisplayBounds(display.displayID); picked = nil
+        case nil: throw RecorderError("Pick a screen to record.")
         }
 
         let config = SCStreamConfiguration()

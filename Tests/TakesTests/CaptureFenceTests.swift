@@ -51,6 +51,8 @@ import Testing
                 if devices.holdStop { await withCheckedContinuation { devices.stop = $0 } }
                 return devices.cameraFinished
             }, stopScreen: { devices.screenFinished }), recordingDefaults: defaults)
+        app.screen.displays = [.init(id: 1, name: "Studio", key: "test-display")]
+        app.screen.prepareSelection()
     }
 
     func remove() {

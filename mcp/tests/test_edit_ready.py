@@ -757,6 +757,22 @@ class Cuts(Base):
         self.assertEqual(seen, [7, 3, 3, 1, 2], "sound in one pass, picture 3 inputs at a time, then the join")
         self.assertFalse(os.path.exists(os.path.join(self.s, "x.cut")))
 
+    def test_stop_as_cut_folder_appears_removes_it(self):
+        from unittest.mock import patch
+        tmp = os.path.join(self.s, "x.cut")
+        mkdir = os.makedirs
+
+        def stop_after_mkdir(path):
+            mkdir(path)
+            t.stop_now()
+
+        clock = {"fps": 30, "width": 320, "height": 180}
+        with patch.object(t.os, "makedirs", stop_after_mkdir), self.assertRaises(SystemExit) as stopped:
+            t.render_cut([{"in": 0, "out": 1}], ["a.mov"], [clock], [None],
+                         os.path.join(self.s, "x.part.mp4"), os.path.join(self.s, "x.part.wav"))
+        self.assertEqual(stopped.exception.code, 143)
+        self.assertFalse(os.path.exists(tmp))
+
     def test_stopped_cut_leaves_no_files(self):
         t.prepare_take(self.s, 1)
         jobs = []

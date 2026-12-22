@@ -16,12 +16,16 @@ struct UpdaterTests {
         let mods: pid_t = 101, search: pid_t = 102, work: pid_t = 103, swap: pid_t = 104
         func busy(_ children: [pid_t], recording: Bool = false, swapPID: pid_t? = nil) -> String? {
             Updater.busy(recording: { recording }, swapPID: swapPID, children: { children }, searchHelperPID: { search },
-                         pluginHelperPIDs: { [mods] })
+                         pluginHelperPIDs: { [mods] }, workName: { _ in nil })
         }
         #expect(busy([mods, search]) == nil)
         #expect(busy([mods, search, work]) == "a chat reply or an export")
         #expect(busy([mods, search], recording: true) == "the recording")
         #expect(busy([mods, search, swap], swapPID: swap) == nil)
+        let reason = Updater.busy(recording: { false }, swapPID: swap, children: { [mods, search, swap, work] },
+                                  searchHelperPID: { search }, pluginHelperPIDs: { [mods] },
+                                  workName: { $0 == [work] ? "a board check" : nil })
+        #expect(reason == "a board check")
     }
 
     @Test func onlyThePublicReleasesTakesDMGIsADownload() {

@@ -317,7 +317,7 @@ final class CursorLog: @unchecked Sendable {
         }
     }
 
-    private static func bounds(of id: CGWindowID) -> CGRect? {
+    static func bounds(of id: CGWindowID) -> CGRect? {
         guard let info = CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [[String: Any]],
               let b = info.first?[kCGWindowBounds as String] as? NSDictionary else { return nil }
         return CGRect(dictionaryRepresentation: b)

@@ -122,6 +122,8 @@ extension PostFile {
 struct PostDraftBar: View {
     @ObservedObject var post: PostStore
     @Binding var showHistory: Bool
+    /// The Post tab has its history button at the right of its bar, so it stays in one place with or without variants.
+    var history = true
     @State private var renaming: String?
     @State private var name = ""
     @FocusState private var renameFocused: Bool
@@ -141,11 +143,13 @@ struct PostDraftBar: View {
                     .help("This variant becomes the post that goes out. The old main stays in history.")
                     .transition(.opacity.combined(with: .offset(x: -6)))
             }
-            Button { showHistory = true } label: {
-                Image(systemName: "clock.arrow.circlepath").font(.system(size: 12)).frame(width: 28, height: 26)
+            if history {
+                Button { showHistory = true } label: {
+                    Image(systemName: "clock.arrow.circlepath").font(.system(size: 12)).frame(width: 28, height: 26)
+                }
+                .buttonStyle(IconButtonStyle())
+                .help("Post history: \(post.historyCount) versions")
             }
-            .buttonStyle(IconButtonStyle())
-            .help("Post history: \(post.historyCount) versions")
         }
         .animation(Theme.spring, value: post.draft)
     }

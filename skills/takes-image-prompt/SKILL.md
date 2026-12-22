@@ -6,7 +6,9 @@ description: Write strong prompts for GPT Image 2.5 (Flare, Sunburst) and make t
 # Takes image prompt
 
 Write the prompt like a short brief, look at what came out, then change one thing at a time.
-The image tool is `make_image` in the `takes` MCP (GPT Image 2.5 Flare for a new image, Sunburst
+**If the user asks for Muse**, check `muse action=status`. Use `muse action=image` instead of `make_image` throughout, with `session`, `prompt`, `format` and the user's chosen `billing`: `subscription` for Muse Code 1.5+ or `api` for the Meta key in Plugins › Muse ($0.01 per image, quote first). Ask if unclear. Use `images` for up to ten session references and name them `@Image1`, `@Image2`, etc. Check `get_job` with `id` and `session`. Do not switch providers or billing after an error.
+
+Otherwise the image tool is `make_image` in the `takes` MCP (GPT Image 2.5 Flare for a new image, Sunburst
 for a change, Nano Banana 2.1 as the cheap fallback). The image lands in
 `<session>/generated/<name>-vN.png` and shows on the Assets tab.
 

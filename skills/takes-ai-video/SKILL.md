@@ -12,6 +12,8 @@ money: a clip costs much more than a still or a voice line.
 
 All files go through the `takes` MCP and land in `<session>/generated/`.
 
+**If the user asks for Muse**, use `muse action=status` first. Use their chosen `billing` (`subscription` for Muse Code 1.5+ or `api` for a Meta key in Plugins › Muse). Ask if unclear. Never switch billing or providers after a failure. Quote the API cost first: $0.08 per second, $0.01 per still. Use `muse action=video` with `session`, `billing`, `prompt`, `duration` (4–30 whole seconds) and `format` (e.g. `9:16`). Put sound and dialogue in the prompt. Pass session `images` in order as `@Image1`, `@Image2`, etc. For stills use `muse action=image` instead of `make_image`. Check `get_job` with `id` and `session`, then inspect the file in Assets. If it offers recovery, use `muse action=recover billing=api job=<Takes job id>` with the same `session`. This downloads the existing API clip. For a plan, use the reported video ID in Muse Code instead. Never resubmit without approval. Skip the other providers below.
+
 ## What the model guesses, and what to give it
 
 | It guesses | Give it |

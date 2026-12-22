@@ -157,8 +157,12 @@ final class Higgsfield {
 
     /// The draft "Change with Higgsfield…" puts in the chat box: The user types what to change.
     nonisolated static func changeDraft(_ rel: String) -> String { "Change \(rel) with Higgsfield: " }
-    /// Images go to GPT Image directly, not Higgsfield: much cheaper.
-    nonisolated static func imageDraft(_ rel: String) -> String { "Change \(rel) with make_image: " }
+    nonisolated static func imageDraft(_ rel: String, model: String? = nil) -> String {
+        if model == "Muse Image 2" {
+            return "Change \(rel) with muse action=image. Ask me to confirm billing (subscription or API) first: "
+        }
+        return "Change \(rel) with make_image: "
+    }
 
     /// Images are GPT Image drafts until the user likes one (2026-10-09); then Make Final redraws it with
     /// Nano Banana 2.1 at 4K. A GPT label in .models.json marks a draft.
