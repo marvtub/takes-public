@@ -20,7 +20,7 @@ import WebKit
         for n in ArticleView.Coordinator.messages { config.userContentController.add(inbox, name: n) }
         let web = WKWebView(frame: NSRect(x: 0, y: 0, width: 800, height: 1200), configuration: config)
         web.loadHTMLString(ArticlePage.html, baseURL: URL(string: "takes://session/"))
-        for _ in 0..<40 where !inbox.got.contains(where: { $0.0 == "ready" }) { try await Task.sleep(for: .milliseconds(100)) }
+        await waitFor { inbox.got.contains { $0.0 == "ready" } }
         _ = try await web.evaluateJavaScript("takes.render(\(ArticleView.Coordinator.blocks(md)), {}); 1")
         return (web, inbox)
     }

@@ -5,9 +5,9 @@ import XCTest
 final class OfflineTests: XCTestCase {
     var server: String { ProcessInfo.processInfo.environment["TAKES_SERVER"] ?? "http://127.0.0.1:8797" }
 
-    override func setUp() {
-        super.setUp()
-        freshStandin()
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        try freshStandin()
     }
 
     func get(_ path: String) throws -> Data {
@@ -72,7 +72,10 @@ final class OfflineTests: XCTestCase {
         XCTAssertEqual(log.count, 2, "\(log)")
         XCTAssertTrue((log.first?["script"] as? String)?.hasSuffix("Written offline.") == true, "\(log)")
         XCTAssertEqual(log.last?["comment"] as? String, "Offline comment.")
-        _ = text(app, "wait for the Mac").waitForNonExistence(timeout: 10)
+        XCTAssertTrue(
+            text(app, "wait for the Mac").waitForNonExistence(timeout: 10),
+            "the waiting bar did not clear after the changes reached the Mac"
+        )
         app.settle(timeout: 2)
         shot(app, "offline-4-back")
     }
@@ -109,7 +112,10 @@ final class OfflineTests: XCTestCase {
         XCTAssertEqual(log.last?["say"] as? String, "A video about offline mode.", "\(log)")
         // The message goes to the video the Mac made, not to the phone's own id.
         XCTAssertEqual(log.last?["id"] as? String, log.first?["new"] as? String, "\(log)")
-        _ = text(app, "Waits for the Mac").waitForNonExistence(timeout: 10)
+        XCTAssertTrue(
+            text(app, "Waits for the Mac").waitForNonExistence(timeout: 10),
+            "the waiting message did not clear after the video and message reached the Mac"
+        )
         app.settle(timeout: 2)
         shot(app, "offline-6-new-video-back")
     }

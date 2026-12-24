@@ -208,6 +208,8 @@ def detail():
          "openComments": len(state["comments"]), "profile": None, "storyboard": None,
          # The Mac always sends the script's draft bar, empty or not: it holds the Edit button.
          "scriptVariants": [], "scriptFavorite": "main", "scriptHistory": 0}
+    if state.get("jobs"):
+        d["jobs"] = state["jobs"]
     if state.get("sides"):
         d["sides"] = state["sides"]
     if state.get("parity"):
@@ -223,6 +225,71 @@ def detail():
     if state.get("screens"):
         d["post"] = POST
     return d
+
+
+# Home (2026-12-22): what GET /api/home says, and a reply that comes in steps as the Mac streams it.
+HOME = "board:start"
+HOME_ANSWER = """**Claude ran a shop** did best: people stayed for the numbers.
+
+Card: /tmp/Tests/claude-ran-a-shop | 1,056 views
+Card: /tmp/Tests/make-videos | 612 views
+Next: Script a follow-up | Post it on X"""
+
+
+def home_info():
+    return {"videos": [{"session": SHOP["id"], "title": SHOP["title"], "status": "Edit ready"},
+                       {"session": BOARD["id"], "title": BOARD["title"], "status": "6 shots to film"}],
+            "examples": [{"label": "What did best lately?", "words": "Which of my last posts did best, and why?"},
+                         {"label": "Plan the next video", "words": "What should I film next?"},
+                         {"label": "Post the shop video", "words": "Write the post for @Claude ran a shop", "session": SHOP["id"]}],
+            "asked": state.get("home_asked"), "camp": state.get("camp")}
+
+
+def home_chat(messages, running):
+    state["home_chat"] = {"running": running, "messages": messages}
+    state["home_revision"] = state.get("home_revision", 0) + 1
+
+
+def home_say(text, number):
+    """The user's words, a step that runs, then the answer. A newer message or a reset ends it."""
+    old = (state.get("home_chat") or {}).get("messages", [])
+    said = old + [dict(message(9000 + len(old), text, role="user"), done=True)]
+    step = message(9001 + len(old), "get_performance", role="tool")
+    state["home_asked"] = state.get("home_asked") or text
+
+    def go():
+        for wait, messages, running in [(0, said, True), (0.8, said + [step], True),
+                                        (5.0, said + [dict(step, done=True), dict(message(9002 + len(old), HOME_ANSWER), done=True)], False)]:
+            time.sleep(wait)
+            if state.get("home_number") != number:
+                return
+            home_chat(messages, running)
+    threading.Thread(target=go, daemon=True).start()
+
+
+# GET /test/chat/rich: a reply with every block, a file that was sent, steps, and jobs that run.
+RICH = """## What I changed
+
+The intro is **shorter** and starts on your best line.
+
+1. Cut the pause after "so"
+2. Moved the logo to the end
+   - it hid your face before
+
+| Version | Length | Hook |
+|---|---|---|
+| v1 | 42 s | Question |
+| v2 | 31 s | The number first |
+
+> Four days and 75 updates.
+
+```
+ffmpeg -i take-01.mov -ss 2.4 -t 31 edits/offline-v2.mp4
+```"""
+JOBS = [{"id": "j1", "icon": "film", "label": "Rendering offline-v3", "line": "62% · about 1 min left", "progress": 0.62,
+         "running": True, "failed": False, "stoppable": True, "folder": "edits", "title": "offline-v3.mp4"},
+        {"id": "j2", "icon": "film", "label": "Drawing the cover", "line": "The cover was not drawn: the key has no credit left.",
+         "running": False, "failed": True, "stoppable": False}]
 
 
 VERSIONS = [
@@ -389,6 +456,87 @@ class H(BaseHTTPRequestHandler):
             state["chat"] = chat
             state["chat_revision"] += 1
             return self.send({"ok": True})
+        if p == "/test/chat/rich":
+            state["jobs"] = json.loads(json.dumps(JOBS))
+            done = lambda i, t, role="claude", **more: dict(message(i, t, role=role), done=True, **more)
+            state["chat"] = {"running": False, "messages": [
+                done(1, "Make the intro shorter\n\nFrom my phone:\n%s/uploads/idea.png" % FOLDER, "user"),
+                done(2, "Read · script.md", "tool"), done(3, "Bash · Cut the silences", "tool"),
+                done(4, "get_comments", "tool", failed=True), done(5, RICH),
+                done(6, "offline-v2.mp4 is ready", "tool", toolID="takes-job")]}
+            if q.get("cut"):
+                state["chat"]["cutOff"] = True
+            state["chat_revision"] += 1
+            return self.send({"ok": True})
+        if p == "/api/home":
+            if method == "GET":
+                return self.send(home_info())
+            j = json.loads(self.body() or b"{}")
+            state["log"].append({p: j})
+            if j.get("action") == "over":
+                state["home_number"] = None
+                state["home_asked"] = None
+                state["home_chat"] = None
+                return self.send({"stage": "idle"})
+            if j.get("action") == "pick":
+                return self.send({"stage": "opened", "session": SHOP, "tab": "post"})
+            text = j.get("text", "")
+            if "nothing" in text:
+                return self.send({"stage": "failed", "error": "Sign in to Claude on your Mac first."})
+            if "the shop" in text:
+                return self.send({"stage": "asking", "question": "Which video do you mean?",
+                                  "options": [{"session": SHOP["id"], "label": SHOP["title"]},
+                                              {"session": BOARD["id"], "label": BOARD["title"]}]})
+            state["home_number"] = uuid.uuid4().hex
+            home_say(text, state["home_number"])
+            return self.send({"stage": "answering"})
+        if p == "/test/camp":
+            state["camp"] = {"goal": 5, "count": 2, "progress": "2 of 5 posts", "dates": "Dec 21 – 27",
+                             "won": False, "ended": False, "undo": False}
+            return self.send({"ok": True})
+        if p == "/api/camp" and method == "POST":
+            j = json.loads(self.body() or b"{}")
+            state["log"].append({p: j})
+            up = 1 if j.get("action") == "add" else -1
+            c = state["camp"]
+            c.update(count=c["count"] + up, undo=up > 0, progress="%d of 5 posts" % (c["count"] + up))
+            return self.send({"ok": True})
+        if p in ("/api/unpair", "/api/chat/continue") and method == "POST":
+            state["log"].append({p: q.get("id")})
+            if p == "/api/chat/continue":
+                chat = json.loads(json.dumps(state["chat"]))
+                chat.update(running=True, cutOff=False)
+                state["chat"] = chat
+                state["chat_revision"] += 1
+            return self.send({"ok": True})
+        if p == "/api/chat/agent":
+            a = state.setdefault("agent", {"agent": "claude", "model": "opus"})
+            if method == "POST":
+                j = json.loads(self.body())
+                state["log"].append({p: j})
+                a.update(j)
+            return self.send({"line": "", "agents": [{"id": i, "name": n, "here": i != "pi", "on": i == a["agent"]}
+                                                     for i, n in (("claude", "Claude Code"), ("codex", "Codex"), ("pi", "pi"))],
+                              "models": [{"id": i, "name": i.capitalize(), "hint": "", "on": i == a["model"]} for i in ("opus", "sonnet", "haiku")]})
+        if p == "/api/job" and method == "POST":
+            j = json.loads(self.body())
+            state["log"].append({p: j})
+            state["jobs"] = [x for x in state.get("jobs") or [] if x["id"] != j["job"]]
+            state["jobs_revision"] = state.get("jobs_revision", 0) + 1
+            return self.send({"ok": True})
+        if p == "/api/chat/stop" and method == "POST":
+            state["log"].append({p: q.get("id")})
+            key = "home_chat" if q.get("id") == HOME else "chat"
+            chat = json.loads(json.dumps(state.get(key) or {"messages": []}))
+            back = chat.pop("queued", None) or []
+            chat.update(running=False, queued=[])
+            state[key] = chat
+            if key == "chat":
+                state["chat_revision"] += 1
+            else:
+                state["home_number"] = None
+                state["home_revision"] = state.get("home_revision", 0) + 1
+            return self.send({"ok": True, "queued": back})
         if p == "/test/climb-calm":
             # The Climb page with the quick asks done and no step results yet (ClimbPhoneTests.writeStandIn "calm").
             state["climbCalm"] = True
@@ -600,7 +748,9 @@ class H(BaseHTTPRequestHandler):
             # STANDIN_SOCIAL: a social.json to draw the Performance charts from (none in the repo).
             f = os.environ.get("STANDIN_SOCIAL")
             social = json.load(open(f)) if f and os.path.exists(f) else None
-            return self.send({"posts": [], "social": social, "profile": None})
+            posts = [{"session": SHOP["id"], "title": SHOP["title"], "project": "Tests", "platform": "LinkedIn", "at": NOW, "url": "",
+                      "reach": 1056, "likes": 12, "comments": 3}] if state.get("screens") else []
+            return self.send({"posts": posts, "social": social, "profile": None})
         if p == "/api/ping":
             return self.send({"ok": "takes"})
         if p == "/api/pair":
@@ -612,17 +762,29 @@ class H(BaseHTTPRequestHandler):
             self.end_headers()
             try:
                 revision = -1
+                home = jobs = 0
+                def say(event):
+                    self.wfile.write(("data: " + json.dumps(event) + "\n\n").encode())
                 while state["up"]:
+                    if state.get("home_revision", 0) != home:
+                        home = state.get("home_revision", 0)
+                        c = state.get("home_chat")
+                        if c:
+                            say({"type": "chat", "id": HOME, "running": c["running"], "count": len(c["messages"]), "tail": c["messages"][-3:]})
+                    if state.get("jobs_revision", 0) != jobs:
+                        jobs = state.get("jobs_revision", 0)
+                        say({"type": "jobs", "id": SID, "jobs": state.get("jobs") or []})
                     if state["chat_revision"] and revision != state["chat_revision"]:
                         revision = state["chat_revision"]
                         chat = state["chat"]
                         event = {"type": "chat", "id": SID, "running": chat["running"],
-                                 "count": len(chat["messages"]), "tail": chat["messages"][-1:]}
+                                 "count": len(chat["messages"]), "tail": chat["messages"][-1:],
+                                 "queued": chat.get("queued") or [], "cutOff": chat.get("cutOff") is True}
                         self.wfile.write(("data: " + json.dumps(event) + "\n\n").encode())
                     else:
                         self.wfile.write(b": ping\n\n")
                     self.wfile.flush()
-                    time.sleep(1)
+                    time.sleep(0.5)
             except OSError:
                 pass
             self.close_connection = True
@@ -664,6 +826,8 @@ class H(BaseHTTPRequestHandler):
                     state["chat"] = chat
                     state["chat_revision"] += 1
                 return self.send({})
+            if q.get("id") == HOME:
+                return self.send(state.get("home_chat") or {"running": False, "messages": []})
             return self.send(detail()["chat"])
         if p == "/api/chat/new" and method == "POST":
             state["log"].append({p: True})

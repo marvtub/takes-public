@@ -3,7 +3,7 @@ import SwiftUI
 
 // Which agent runs the Takes chat, and on which model (2026-10-11). Before this the chat always ran
 // `claude` on the model Claude Code picks by itself. Now the line under "Takes" in the chat header
-// says "Claude Code · Opus" and opens a small card: the agent, its model, and a link to
+// says "Claude Code · Opus 5.6" and opens a small card: the agent, its model, and a link to
 // Settings › Agents, which also lists the other agents that can open the library.
 //
 // A conversation keeps the agent it started on: a Claude Code conversation cannot go on in Codex.
@@ -81,11 +81,17 @@ struct ChatModel: Hashable, Identifiable, Codable {
     let hint: String
 
     /// Claude Code's own names: each one is always its newest model.
-    static let claude = [
+    static let claudeNames = [
         ChatModel(id: "opus", name: "Opus", hint: "Best for edits and storyboards. Uses more of your plan."),
         ChatModel(id: "sonnet", name: "Sonnet", hint: "Fast and good for most asks."),
         ChatModel(id: "haiku", name: "Haiku", hint: "Quick small jobs: names, short posts."),
     ]
+
+    /// The same, called by the exact model each name runs now: "Opus 5.6" (ClaudeModels).
+    static var claude: [ChatModel] { claude(ClaudeModels.names) }
+    static func claude(_ exact: [String: String]) -> [ChatModel] {
+        claudeNames.map { ChatModel(id: $0.id, name: exact[$0.id] ?? $0.name, hint: $0.hint) }
+    }
 }
 
 /// Codex's models come from `codex debug models` (the ones it lists, best first), read once in the
@@ -133,8 +139,8 @@ enum CodexModels {
 
 /// Runs a small CLI check with the login shell's PATH. Off the main thread only.
 enum AgentCheck {
-    /// `errors`: read stderr too (`codex login status` prints there).
-    nonisolated static func run(_ exe: String, _ args: [String], seconds: Double = 30, errors: Bool = false) -> String? {
+    /// `errors`: read stderr too (`codex login status` prints there). `input`: a short text for stdin.
+    nonisolated static func run(_ exe: String, _ args: [String], seconds: Double = 30, errors: Bool = false, input: String? = nil) -> String? {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: exe)
         p.arguments = args
@@ -143,8 +149,13 @@ enum AgentCheck {
         let out = Pipe()
         p.standardOutput = out
         p.standardError = errors ? out : FileHandle.nullDevice
-        p.standardInput = FileHandle.nullDevice
+        let asked = input.map { _ in Pipe() }
+        if let asked { p.standardInput = asked } else { p.standardInput = FileHandle.nullDevice }
         guard (try? p.run()) != nil else { return nil }
+        if let asked, let input {
+            _ = Warm.write(Data(input.utf8), to: asked.fileHandleForWriting)
+            try? asked.fileHandleForWriting.close()
+        }
         let killer = DispatchWorkItem { if p.isRunning { p.terminate() } }
         DispatchQueue.global().asyncAfter(deadline: .now() + seconds, execute: killer)
         let data = out.fileHandleForReading.readDataToEndOfFile()
@@ -191,6 +202,7 @@ final class AgentsStatus {
         guard !checking else { return }
         checking = true
         CodexModels.refresh()
+        ClaudeModels.refresh()
         let server = server
         Task.detached(priority: .userInitiated) {
             // Finding the CLIs may start a login shell: off the main thread.
@@ -259,7 +271,7 @@ final class AgentsStatus {
 
 // MARK: - The line under "Takes" and its card
 
-/// "Claude Code · Opus ⌄" under "Takes" in the chat header. A click opens the card.
+/// "Claude Code · Opus 5.6 ⌄" under "Takes" in the chat header. A click opens the card.
 struct AgentLine: View {
     var chat: ClaudeChat
     @State private var open = false
@@ -268,9 +280,10 @@ struct AgentLine: View {
     @AppStorage("chatModel.codex") private var codexModel = ""
     @AppStorage("chatModel.pi") private var piModel = ""
     @AppStorage("piModels") private var piModels = Data()
+    @AppStorage(ClaudeModels.key) private var claudeNames = Data()
 
     var body: some View {
-        let _ = (agentRaw, claudeModel, codexModel, piModel, piModels)  // redraw when a setting changes
+        let _ = (agentRaw, claudeModel, codexModel, piModel, piModels, claudeNames)  // redraw when a setting changes
         let agent = chat.agent
         Button { open.toggle() } label: {
             HStack(spacing: 4) {
@@ -302,12 +315,13 @@ struct AgentCard: View {
     @AppStorage("chatModel.codex") private var codexModel = ""
     @AppStorage("chatModel.pi") private var piModel = ""
     @AppStorage("piModels") private var piModels = Data()
+    @AppStorage(ClaudeModels.key) private var claudeNames = Data()
     /// The agent this card just switched to: the card says a new conversation started.
     @State private var switched: ChatAgent?
     private var status: AgentsStatus { AgentsStatus.shared }
 
     var body: some View {
-        let _ = (agentRaw, claudeModel, codexModel, piModel, piModels)
+        let _ = (agentRaw, claudeModel, codexModel, piModel, piModels, claudeNames)
         let agent = chat.agent
         VStack(alignment: .leading, spacing: 12) {
             Text("Choose your agent").font(Theme.sans(11.5, .semibold)).foregroundStyle(Theme.muted)
@@ -454,9 +468,10 @@ struct ModelSegments: View {
     let agent: ChatAgent
     @AppStorage("chatModel.claude") private var claudeModel = ""
     @AppStorage("chatModel.codex") private var codexModel = ""
+    @AppStorage(ClaudeModels.key) private var claudeNames = Data()
 
     var body: some View {
-        let _ = (claudeModel, codexModel)
+        let _ = (claudeModel, codexModel, claudeNames)
         TakesSwitch(selection: Binding(get: { agent.model.id }, set: { UserDefaults.standard.set($0, forKey: agent.modelKey) }),
                     options: agent.models.map { ($0.id, $0.name) }, fill: true)
     }
@@ -530,11 +545,12 @@ struct AgentsPage: View {
     @AppStorage("chatModel.codex") private var codexModel = ""
     @AppStorage("chatModel.pi") private var piModel = ""
     @AppStorage("piModels") private var piModels = Data()
+    @AppStorage(ClaudeModels.key) private var claudeNames = Data()
     @AppStorage(ChatMCP.allKey) private var allMCP = false
     private var status: AgentsStatus { AgentsStatus.shared }
 
     var body: some View {
-        let _ = (claudeModel, codexModel, piModel, piModels)
+        let _ = (claudeModel, codexModel, piModel, piModels, claudeNames)
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
                 BoardSections(board: "settings.agents", available: Self.sectionIDs, snapshots: { snapshots }) { section($0) }

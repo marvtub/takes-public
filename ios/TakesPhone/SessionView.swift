@@ -24,6 +24,8 @@ struct SessionView: View {
     @State private var chatTools = false
     @State private var pastChats = false
     @State private var refreshes = LatestRefresh()
+    /// The Mac's last answer, as the phone's copy has it.
+    @State private var saved: SessionDetail?
     @Environment(\.dismiss) private var dismiss
 
     enum Tab: String, CaseIterable { case chat = "Chat", files = "Files", script = "Script", board = "Board", post = "Post" }
@@ -164,8 +166,13 @@ struct SessionView: View {
         }
         .safeAreaInset(edge: .bottom) { UploadsBar(uploads: model.uploads, outbox: model.outbox, sessionID: model.resolve(session.id)) }
         // A change reached the Mac, or a new one waits: show the session as it is now.
-        .onReceive(model.outbox.$delivered.dropFirst()) { _ in Task { await reload() } }
-        .onReceive(model.outbox.$ops.map(\.count).removeDuplicates().dropFirst()) { _ in Task { await reload() } }
+        // One load for a change that comes and goes: it was added, taken and delivered in a moment, and
+        // each of the three loaded the whole session (2026-12-22).
+        .onReceive(Publishers.Merge(model.outbox.$delivered.dropFirst().map { _ in () },
+                                    model.outbox.$ops.map(\.count).removeDuplicates().dropFirst().map { _ in () })
+            .debounce(for: .milliseconds(300), scheduler: RunLoop.main)) { _ in Task { await reload() } }
+        // A render ended: its video is in Files now.
+        .onReceive(model.jobEnded) { if $0 == model.resolve(session.id) { Task { await reload() } } }
     }
 
     /// Nothing said, written or recorded yet.
@@ -188,7 +195,11 @@ struct SessionView: View {
             let d = model.patch(raw)
             model.open(session.id, chat: d.chat, read: read)
             if d != detail { detail = d }
-            await CacheWrites.shared.save(raw, key, generation: request)
+            // The Board asks every few seconds: write the phone's copy only when it is another one (2026-12-22).
+            if raw != saved {
+                await CacheWrites.shared.save(raw, key, generation: request)
+                saved = raw
+            }
         } catch {
             guard refreshes.accepts(request) else { return }
             // Offline: the phone's copy, with the changes that wait on top.
@@ -331,7 +342,9 @@ struct ChatView: View {
     static let commentsToken = "@comments"
     private static let commentsPattern = #"(?<!\S)@comments(?!\w)"#
     static func withoutToken(_ text: String) -> String {
-        text.replacingOccurrences(of: commentsPattern + #"[ \t]?"#, with: "", options: .regularExpression)
+        // Asked several times for each key: the pattern only when there is something to find.
+        guard text.contains(commentsToken) else { return text.trimmingCharacters(in: .whitespacesAndNewlines) }
+        return text.replacingOccurrences(of: commentsPattern + #"[ \t]?"#, with: "", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
     /// Unsent text stays when you leave the chat or the app, as on the Mac.
@@ -346,15 +359,14 @@ struct ChatView: View {
     var body: some View {
         VStack(spacing: 0) {
             ChatTranscript(latestRequest: latestRequest) {
-                ChatItems(messages: chat.messages, running: chat.running) { m in
-                    Bubble(message: m, files: detail.files, show: show, waiting: m.role == .user && model.outbox.ops.contains { $0.id == m.id })
+                let waits = Set(model.outbox.ops.map(\.id))
+                ChatItems(messages: chat.messages, running: chat.running, files: detail.files, waiting: waits) { m in
+                    Bubble(message: m, files: detail.files, show: show, waiting: m.role == .user && waits.contains(m.id))
                 }
-                if chat.running {
-                    HStack(spacing: 8) { WorkingDots(); Text(chat.workingLine) }
-                        .font(.inter(.footnote, .medium)).foregroundStyle(Palette.accent)
-                }
+                .equatable()
+                if chat.running { WorkingLine(chat: chat) }
             }
-            .overlay { if empty { start } }
+            .overlay { if empty { start } else if quiet { next } }
             composer
         }
         .onChange(of: picks) { _, items in
@@ -382,6 +394,23 @@ struct ChatView: View {
     private var empty: Bool {
         chat.messages.isEmpty && !chat.running && detail.files.isEmpty
             && detail.script.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// A script or files, and nothing said yet.
+    private var quiet: Bool { !empty && chat.messages.isEmpty && !chat.running }
+
+    /// What to ask next. It was a blank page (2026-12-22). A tap writes the words in the box; you send them.
+    private var next: some View {
+        let asks = detail.files.isEmpty
+            ? ["Make the script shorter", "Give me three hooks", "Plan the shots"]
+            : ["Make a rough cut", "Write the post", "Give me three hooks"]
+        return MascotEmpty(title: "What comes next?", message: "Ask for anything, or start with one of these.") {
+            VStack(spacing: 8) {
+                ForEach(asks, id: \.self) { ask in
+                    Button(ask) { Brand.select(); draft = ask; typing = true }.buttonStyle(.pill(.soft, small: true))
+                }
+            }
+        }
     }
 
     /// What a new video shows: talk to Claude, or just record.
@@ -541,12 +570,16 @@ struct ChatView: View {
 
     private var composer: some View {
         VStack(alignment: .leading, spacing: 8) {
+            let jobs = live.jobs[model.resolve(session.id)] ?? detail.jobs ?? []
+            if !jobs.isEmpty { JobsRow(sessionID: session.id, jobs: jobs) }
+            RunNote(id: session.id, chat: chat)
+            VoiceWords(voice: voice)
             // What waits on the Mac for the run to end, as the Mac's QueuedChip: the x takes it back
             // (2026-10-10: "iOS chat can't queue messages", the queued message showed nowhere).
             ForEach(Array((chat.queued ?? []).enumerated()), id: \.offset) { i, text in
                 QueuedChip(text: text) {
                     Task {
-                        try? await model.api.unqueue(session.id, index: i)
+                        try? await model.api.unqueue(session.id, index: i, text: text)
                         await model.loadChat(session.id)
                     }
                 }
@@ -624,7 +657,7 @@ struct ChatView: View {
                 .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(typing ? Palette.accent.opacity(0.5) : Palette.border, lineWidth: typing ? 1.5 : 1))
                 .animation(Brand.quick, value: typing)
                 if chat.running && !canSend {
-                    Button { Task { try? await model.api.stop(session.id) } } label: {
+                    Button { stop() } label: {
                         Image(systemName: "stop.fill").font(.system(size: 14, weight: .bold)).frame(width: 38, height: 38)
                             .background(Palette.ink, in: Circle()).foregroundStyle(Palette.paper)
                     }
@@ -659,6 +692,14 @@ struct ChatView: View {
             if kept.isEmpty { UserDefaults.standard.removeObject(forKey: draftKey) } else { UserDefaults.standard.set(draft, forKey: draftKey) }
         }
         .onChange(of: detail.openComments) { _, _ in offerComments() }
+    }
+
+    /// Stop also stops the queue: its messages come back into the box, as on the Mac.
+    private func stop() {
+        Task {
+            guard let back = try? await model.api.stop(session.id), !back.isEmpty else { return }
+            draft = (back + [draft]).filter { !$0.isEmpty }.joined(separator: "\n\n")
+        }
     }
 
     /// While recording: discard on the left, the level bars and the time in place of the text.
@@ -777,72 +818,40 @@ struct Bubble: View, Equatable {
     var body: some View {
         switch message.role {
         case .user:
-            VStack(alignment: .trailing, spacing: 3) {
-                HStack {
-                    Spacer(minLength: 48)
-                    Text(CopilotFocus.shown(message.text)).padding(.horizontal, 14).padding(.vertical, 10)
-                        .background(Palette.ink.opacity(waiting ? 0.55 : 1), in: RoundedRectangle(cornerRadius: 20, style: .continuous)).foregroundStyle(Palette.paper)
-                        .textSelection(.enabled)
+            // The files you sent show as pictures, not as their paths (2026-12-22).
+            let said = ReplyBlocks.sent(CopilotFocus.shown(message.text))
+            VStack(alignment: .trailing, spacing: 6) {
+                if !said.words.isEmpty {
+                    HStack {
+                        Spacer(minLength: 48)
+                        // The Mac's bubble: soft accent with ink on it.
+                        Text(said.words).foregroundStyle(Palette.ink)
+                            .padding(.horizontal, 14).padding(.vertical, 10)
+                            .background(Palette.accentSoft.opacity(waiting ? 0.55 : 1), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                            .textSelection(.enabled)
+                    }
+                }
+                ForEach(said.files, id: \.self) { path in
+                    SentFile(file: files.first { $0.path == path } ?? Self.guess(path), show: show)
                 }
                 if waiting {
-                    Label("Waits for the Mac", systemImage: "clock").font(.inter(.caption2)).foregroundStyle(Palette.muted)
+                    Label("Waits for the Mac", systemImage: "clock").font(.inter(.caption)).foregroundStyle(Palette.muted)
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .trailing)
         case .tool:
-            ToolLine(text: message.text, done: message.done)
+            ToolLine(message: message)
         case .error:
             Label(message.text, systemImage: "exclamationmark.triangle").font(.inter(.footnote, .medium)).foregroundStyle(Palette.danger)
         case .claude:
-            VStack(alignment: .leading, spacing: 8) {
-                ForEach(Array(Self.pieces(message.text).enumerated()), id: \.offset) { _, p in
-                    switch p {
-                    case .text(let t):
-                        Text(Self.markdown(t)).textSelection(.enabled)
-                    case .file(let path):
-                        FileCard(file: files.first { $0.path == path } ?? Self.guess(path), show: show)
-                    }
-                }
-            }
+            ReplyView(text: message.text, files: files, show: show)
         }
     }
 
-    enum Piece { case text(String), file(String) }
-
-    /// Parsed once per text: a chat that opens again, or redraws, does not split and parse every
-    /// message again. Only a reply still streaming misses (2026-10-08).
-    private final class Parsed { let pieces: [Piece]; init(_ p: [Piece]) { pieces = p } }
+    /// Parsed once per text: a chat that opens again, or redraws, does not parse every message
+    /// again. Only a reply still streaming misses (2026-10-08).
     private final class Marked { let text: AttributedString; init(_ t: AttributedString) { text = t } }
-    nonisolated(unsafe) private static let parsed: NSCache<NSString, Parsed> = { let c = NSCache<NSString, Parsed>(); c.countLimit = 600; return c }()
     nonisolated(unsafe) private static let marked: NSCache<NSString, Marked> = { let c = NSCache<NSString, Marked>(); c.countLimit = 1200; return c }()
-
-    static func pieces(_ text: String) -> [Piece] {
-        if let hit = parsed.object(forKey: text as NSString) { return hit.pieces }
-        let out = split(text)
-        parsed.setObject(Parsed(out), forKey: text as NSString)
-        return out
-    }
-
-    private static func split(_ text: String) -> [Piece] {
-        var out: [Piece] = []
-        var buf: [String] = []
-        func flush() {
-            let t = buf.joined(separator: "\n").trimmingCharacters(in: .newlines)
-            if !t.trimmingCharacters(in: .whitespaces).isEmpty { out.append(.text(t)) }
-            buf = []
-        }
-        for line in text.components(separatedBy: "\n") {
-            let t = line.trimmingCharacters(in: .whitespaces).trimmingCharacters(in: CharacterSet(charactersIn: "`"))
-            if t.hasPrefix("/"), !t.contains(" ") || t.contains("/Movies/"), ["mp4", "mov", "png", "jpg", "jpeg", "m4a", "wav", "mp3", "aac", "md", "gif", "webp", "heic"]
-                .contains((t as NSString).pathExtension.lowercased()) {
-                flush()
-                out.append(.file(t))
-            } else {
-                buf.append(line)
-            }
-        }
-        flush()
-        return out
-    }
 
     static func markdown(_ s: String) -> AttributedString {
         if let hit = marked.object(forKey: s as NSString) { return hit.text }
@@ -914,6 +923,7 @@ struct FileCard: View {
 
 struct FilesView: View {
     @EnvironmentObject var model: Model
+    @EnvironmentObject var live: LiveChat
     let detail: SessionDetail
     let show: (RemoteFile) -> Void
     let reload: () async -> Void
@@ -929,6 +939,8 @@ struct FilesView: View {
     @AppStorage("filesPage") private var page = "files"
     static let firstFew = 4
     private let columns = [GridItem(.adaptive(minimum: 150), spacing: 10)]
+
+    private var jobs: [Job] { live.jobs[model.resolve(detail.session.id)] ?? detail.jobs ?? [] }
 
     /// The known folders first, then any other the Mac sends, A–Z.
     private var folders: [String] {
@@ -963,11 +975,13 @@ struct FilesView: View {
                 if let style = detail.style, !style.names.isEmpty {
                     StylePicker(sessionID: detail.session.id, project: detail.session.project, style: style).id(style)
                 }
+                let coming = jobs.filter { $0.running && $0.folder != nil }
+                if !coming.isEmpty { OnTheWay(jobs: coming) }
                 ForEach(folders, id: \.self) { folder in
                     let list = detail.files.filter { $0.folder == folder }
                     if !list.isEmpty { section(folder, list) }
                 }
-                if detail.files.isEmpty {
+                if detail.files.isEmpty && coming.isEmpty {
                     MascotEmpty(title: "No files yet", message: "Record a take, or ask Takes for an edit.")
                         .padding(.top, 40)
                 }
@@ -1230,7 +1244,7 @@ struct ScriptView: View {
     private var hookList: some View {
         let current = PostHook.opening(text)
         return VStack(alignment: .leading, spacing: 8) {
-            Text("HOOKS").font(.inter(.caption, .semibold)).tracking(0.8).foregroundStyle(Palette.muted).padding(.top, 6)
+            Text("Hooks").font(.inter(.footnote, .semibold)).foregroundStyle(Palette.muted).padding(.top, 6)
             ForEach(hooks) { h in
                 let on = h.text.trimmingCharacters(in: .whitespacesAndNewlines) == current
                 Button { if !on { act(["action": "hook", "hook": h.id, "draft": draft]) } } label: {
@@ -1478,6 +1492,8 @@ struct PostView: View {
     /// A + was tapped: the new variant shows once it arrives.
     @State private var made = false
     @State private var failed: String?
+    /// The post was just copied.
+    @State private var copied = false
     /// The slide on show when the post shows slides.
     @State private var slide = 0
     /// Comments on the slides (2026-10-31), as on the Mac: marking a slide, and the one being written.
@@ -1521,8 +1537,17 @@ struct PostView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                if !others.isEmpty || !sides.isEmpty { platforms }
-                if let failed { Label(failed, systemImage: "exclamationmark.triangle").font(.inter(.footnote)).foregroundStyle(.orange) }
+                if !others.isEmpty || !sides.isEmpty || length != nil {
+                    HStack(spacing: 10) {
+                        platforms
+                        if let length {
+                            Text("\(length.count) / \(length.limit)").font(.inter(.caption, .medium)).monospacedDigit()
+                                .foregroundStyle(length.count > length.limit ? Palette.warn : Palette.muted).fixedSize()
+                                .accessibilityLabel("\(length.count) of \(length.limit) characters")
+                        }
+                    }
+                }
+                if let failed { Label(failed, systemImage: "exclamationmark.triangle").font(.inter(.footnote, .medium)).foregroundStyle(Palette.warn) }
                 if !sideOn.isEmpty {
                     LaunchPhone.pane(sessionID: sessionID, posts: sideOn, reload: reload)
                 } else {
@@ -1551,6 +1576,7 @@ struct PostView: View {
             if made, let new = slugs.first(where: { !old.contains($0) }) { draft = new; made = false }
             if draft != "main" && !slugs.contains(draft) { draft = "main" }
         }
+        .task(id: copied) { if copied { try? await Task.sleep(for: .seconds(1.6)); copied = false } }
         .onChange(of: platform) { draft = "main"; made = false; slide = 0; markingSlide = false }
         .asks(confirm: $confirm, name: $ask)
         .sheet(isPresented: $scheduling) {
@@ -1582,6 +1608,13 @@ struct PostView: View {
         }
     }
 
+    /// The length beside the platforms: next to the buttons it cut Schedule to "Sche…" (2026-12-22).
+    private var length: (count: Int, limit: Int)? {
+        guard sideOn.isEmpty, !text.isEmpty else { return nil }
+        if let other { return other.platform == "article" ? nil : (text.count, other.limit) }
+        return post == nil ? nil : (text.count, 3000)
+    }
+
     /// LinkedIn, X, YouTube, Vertical: the Mac's post tab switch.
     private var platforms: some View {
         ScrollView(.horizontal, showsIndicators: false) {
@@ -1606,23 +1639,42 @@ struct PostView: View {
         .accessibilityAddTraits(on ? .isSelected : [])
     }
 
-    /// The Mac header's Schedule (StatusControl), the length, and Edit.
-    private func statusRow(_ status: String?, count: Int?, limit: Int, write: Bool) -> some View {
-        HStack {
-            if let planned, status != nil {
-                SchedulePill(post: planned, auto: auto.label(planned)) { scheduling = true }
-            } else {
-                let posted = status == "posted"
-                Text((status ?? "No post").capitalized).font(.inter(.caption, .semibold))
-                    .foregroundStyle(posted ? Palette.live : Palette.ink)
-                    .padding(.horizontal, 10).padding(.vertical, 5)
-                    .background(posted ? Palette.liveSoft : Palette.well, in: Capsule())
-            }
-            if let count { Text("\(count) / \(limit)").font(.inter(.caption, .medium)).monospacedDigit().foregroundStyle(Palette.faint) }
-            Spacer()
-            Button { editing = true } label: { Label(write ? "Write" : "Edit", systemImage: "pencil") }
-                .buttonStyle(.pill(.soft, small: true))
+    /// The Mac header's Schedule (StatusControl), Copy, Share and Edit.
+    /// A set time is long: the buttons then get a line of their own, so it is never cut.
+    private func statusRow(_ status: String?, write: Bool) -> some View {
+        ViewThatFits(in: .horizontal) {
+            HStack { statusPill(status); Spacer(minLength: 4); postButtons(write: write) }
+            VStack(alignment: .leading, spacing: 10) { statusPill(status); HStack { postButtons(write: write) } }
         }
+    }
+
+    @ViewBuilder private func statusPill(_ status: String?) -> some View {
+        if let planned, status != nil {
+            SchedulePill(post: planned, auto: auto.label(planned)) { scheduling = true }
+        } else {
+            let posted = status == "posted"
+            Text((status ?? "No post").capitalized).font(.inter(.caption, .semibold))
+                .foregroundStyle(posted ? Palette.live : Palette.ink)
+                .padding(.horizontal, 10).padding(.vertical, 5)
+                .background(posted ? Palette.liveSoft : Palette.well, in: Capsule())
+        }
+    }
+
+    @ViewBuilder private func postButtons(write: Bool) -> some View {
+        if !text.isEmpty {
+            // The Mac's Copy, and the share sheet to go straight to LinkedIn or X (2026-12-22).
+            Button { UIPasteboard.general.string = text; Brand.tap(.medium); copied = true } label: {
+                Image(systemName: copied ? "checkmark" : "doc.on.doc").contentTransition(.symbolEffect(.replace))
+                    .frame(width: 22, height: 22)
+            }
+            .buttonStyle(.pill(.quiet, small: true))
+            .accessibilityLabel(copied ? "Copied" : "Copy the post")
+            ShareLink(item: text) { Image(systemName: "square.and.arrow.up").frame(width: 22, height: 22) }
+                .buttonStyle(.pill(.quiet, small: true))
+                .accessibilityLabel("Share the post")
+        }
+        Button { editing = true } label: { Label(write ? "Write" : "Edit", systemImage: "pencil") }
+            .buttonStyle(.pill(.soft, small: true))
     }
 
     private var historyCount: Int { other?.history ?? posts.first { $0.platform == "linkedin" }?.history ?? post?.history ?? 0 }
@@ -1652,7 +1704,7 @@ struct PostView: View {
         let picture = p.cover ?? p.media
         let photos = vertical && slidesOn("vertical")
         return VStack(alignment: .leading, spacing: 14) {
-            statusRow(p.status, count: text.count, limit: p.limit, write: false)
+            statusRow(p.status, write: false)
             drafts
             if vertical { CarouselSwitch(sessionID: sessionID, platform: "vertical", on: photos, reload: reload) }
             VStack(alignment: .leading, spacing: 10) {
@@ -1708,7 +1760,7 @@ struct PostView: View {
     private var covers: some View {
         let thumbs = files.filter(\.canBeCover).sorted { $0.modified > $1.modified }
         return VStack(alignment: .leading, spacing: 8) {
-            Text("COVER").font(.caption.weight(.semibold)).tracking(0.8).foregroundStyle(Palette.muted)
+            Text("Cover").font(.inter(.footnote, .semibold)).foregroundStyle(Palette.muted)
             if thumbs.isEmpty {
                 Text("No thumbnails yet. Ask Takes to make one.").font(.inter(.footnote)).foregroundStyle(Palette.muted)
             } else {
@@ -1763,7 +1815,7 @@ struct PostView: View {
     }
 
     @ViewBuilder private var linkedIn: some View {
-                statusRow(post?.status, count: post == nil ? nil : text.count, limit: 3000, write: post == nil)
+                statusRow(post?.status, write: post == nil)
                 if post != nil { drafts }
                 if post != nil { CarouselSwitch(sessionID: sessionID, platform: "linkedin", on: slidesOn("linkedin"), reload: reload) }
                 if let post {
@@ -1810,7 +1862,7 @@ struct PostView: View {
     private var hookList: some View {
         let current = PostHook.opening(text)
         return VStack(alignment: .leading, spacing: 8) {
-            Text("HOOKS").font(.caption.weight(.semibold)).tracking(0.8).foregroundStyle(Palette.muted)
+            Text("Hooks").font(.inter(.footnote, .semibold)).foregroundStyle(Palette.muted)
                 .padding(.top, 6)
             ForEach(hooks) { h in
                 let on = picked.map { $0 == h.id } ?? (h.text.trimmingCharacters(in: .whitespacesAndNewlines) == current)

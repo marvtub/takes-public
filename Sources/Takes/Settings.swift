@@ -11,12 +11,13 @@ struct SettingsView: View {
     @AppStorage("settingsPage") private var page = SettingsPage.appearance.rawValue
 
     enum SettingsPage: String, CaseIterable, Identifiable {
-        case appearance, agents, search, gemini, usage, archived, privacy
+        case appearance, agents, iphone, search, gemini, usage, archived, privacy
         var id: String { rawValue }
         var name: String {
             switch self {
             case .appearance: return "Appearance"
             case .agents: return "Agents"
+            case .iphone: return "iPhone"
             case .search: return "Search"
             case .gemini: return "Gemini"
             case .usage: return "Usage"
@@ -29,6 +30,7 @@ struct SettingsView: View {
             switch self {
             case .appearance: return "paintpalette"
             case .agents: return "cpu"
+            case .iphone: return "iphone"
             case .search: return "magnifyingglass"
             case .gemini: return "key"
             case .usage: return "chart.bar"
@@ -98,6 +100,7 @@ struct SettingsView: View {
                 switch current {
                 case .appearance: AppearancePage()
                 case .agents: AgentsPage()
+                case .iphone: PhonePage()
                 case .search: SearchPage()
                 case .gemini: GeminiPage()
                 case .usage: UsagePage()

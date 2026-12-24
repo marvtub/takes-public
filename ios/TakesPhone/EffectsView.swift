@@ -236,7 +236,7 @@ struct EffectView: View {
     }
 
     private func label(_ s: String) -> some View {
-        Text(s.uppercased()).font(.inter(.caption, .semibold)).tracking(0.5).foregroundStyle(Palette.faint)
+        Text(s).font(.inter(.footnote, .semibold)).foregroundStyle(Palette.muted)
     }
 
     /// Which video: Takes's own panel, in place under the button.

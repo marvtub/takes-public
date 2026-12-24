@@ -169,12 +169,50 @@ struct PhoneChat: Codable {
     var context: ChatContext?
     /// Messages waiting for the run to end, as the user wrote them (2026-10-09).
     var queued: [String] = []
+    /// Takes quit in the middle of the last reply: the phone offers to go on, as the Mac does (2026-12-22).
+    var cutOff = false
+    /// The Mac lost its connection and goes on by itself.
+    var reconnecting = false
 
     @MainActor init(_ c: ClaudeChat?) {
         running = c?.running ?? false
         messages = c?.messages ?? []
         context = c?.context
         queued = (c?.queued ?? []).map(CopilotAsk.shown)
+        cutOff = c?.wasCutOff ?? false
+        reconnecting = c?.reconnecting ?? false
+    }
+}
+
+/// A render or another long job of a session (Jobs.swift), as the Mac's row above the chat box says it (2026-12-22).
+struct PhoneJob: Codable, Hashable {
+    var id: String
+    var icon: String
+    var label: String
+    /// "Mixing the sound · 40% · about 2 min left".
+    var line: String
+    /// 0 to 1, or nil while it is not known.
+    var progress: Double?
+    var running: Bool
+    /// It ended badly: the phone offers to ask Takes.
+    var failed: Bool
+    var stoppable: Bool
+    /// The section of Files its video or picture will show in ("edits"), and its name there.
+    var folder: String?
+    var title: String?
+
+    @MainActor static func list(_ jobs: JobBoard?, _ session: URL) -> [PhoneJob] {
+        guard let jobs else { return [] }
+        let shown = jobs.row(session)
+        let tiles = Dictionary(RenderTiles.pending(shown).map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        return shown.map { j in
+            let bad = j.status == .failed || j.status == .lost
+            return PhoneJob(id: j.key, icon: j.icon, label: j.label,
+                            line: JobBoard.line(j, woken: jobs.woken.contains(j.key), again: jobs.capped.contains(j.key)),
+                            progress: j.status.live ? j.progress.flatMap { $0 > 0 ? min(1, $0) : nil } : nil,
+                            running: j.status.live, failed: bad, stoppable: j.stoppable && j.status.live,
+                            folder: tiles[j.key]?.group, title: tiles[j.key]?.title)
+        }
     }
 }
 
@@ -204,6 +242,8 @@ struct PhoneSessionDetail: Codable {
     var publishedOn: [String]? = nil
     /// The session's slides (2026-10-26): the LinkedIn and vertical posts can show them in place of the video.
     var carousel: CarouselFile? = nil
+    /// Renders and other long jobs that run, or ended without the chat knowing (2026-12-22).
+    var jobs: [PhoneJob]? = nil
 }
 
 /// One published post on the phone's performance tab: its latest numbers.
@@ -236,13 +276,26 @@ struct PairedPhone: Codable, Hashable {
     var seen: Date?
 }
 
+/// What Stop gives back: the messages that waited, for the phone's box. Stop dropped them (2026-12-22).
+struct PhoneStopped: Codable { var ok = true; var queued: [String] = [] }
+
+extension Notification.Name {
+    /// A phone was paired or left: Settings › iPhone shows its list again.
+    static let takesPhonesChanged = Notification.Name("de.marvinaziz.takes.phonesChanged")
+}
+
 final class PhoneServer: PhoneHandler, @unchecked Sendable {
     static let port: UInt16 = 8796
     static let httpsPort = 8444
+    /// Settings › iPhone (2026-12-22). Off until someone wants a phone: before, every Mac with
+    /// Tailscale put this server on its tailnet at launch.
+    static let accessKey = "phoneAccess"
     /// Uploads from the phone go here in the session.
     static let uploads = "uploads"
 
     private weak var app: AppModel?
+    /// The phone's Home (PhoneHome.swift), made on first use.
+    @MainActor var home: PhoneHome?
     private var listener: PhoneListener?
     private let lock = NSLock()
     private var phones: [PairedPhone] = []
@@ -253,6 +306,10 @@ final class PhoneServer: PhoneHandler, @unchecked Sendable {
     private var loginTried: Date?
     /// How the login is found. Tests set their own.
     var lookupLogin: @Sendable () -> String? = { Tailscale.login() }
+    /// Where the paired phones are kept. Nil in tests: they must not write the user's list.
+    private let file: URL?
+    /// The code in the QR on the Mac: one phone, five minutes, then it is worth nothing.
+    private var invite: (key: String, until: Date)?
     private var root: URL
     private var waiting: [UUID: CheckedContinuation<Bool, Never>] = [:]
 
@@ -269,6 +326,7 @@ final class PhoneServer: PhoneHandler, @unchecked Sendable {
     init(app: AppModel) {
         self.app = app
         root = app.library.root.standardizedFileURL
+        file = Self.phonesFile
         phones = (try? JSONDecoder.iso.decode([PairedPhone].self, from: Data(contentsOf: Self.phonesFile))) ?? []
     }
 
@@ -278,6 +336,7 @@ final class PhoneServer: PhoneHandler, @unchecked Sendable {
     init(root: URL, demo: Bool = false, login: String? = nil, tokens: [String] = [], app: AppModel? = nil) {
         self.app = app
         self.root = root.standardizedFileURL
+        file = nil
         self.demo = demo
         self.login = login
         phones = tokens.map { PairedPhone(name: "iPhone", hash: Self.hash($0), paired: Date()) }
@@ -301,8 +360,33 @@ final class PhoneServer: PhoneHandler, @unchecked Sendable {
         demoCreator["avatar"].map { URL(fileURLWithPath: $0) }.flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0 : nil }
     }
 
+    /// A Mac that has a phone keeps working; a new one waits for the switch in Settings.
+    @MainActor var access: Bool {
+        UserDefaults.standard.object(forKey: Self.accessKey) as? Bool ?? !paired.isEmpty
+    }
+
+    @MainActor func setAccess(_ on: Bool) {
+        UserDefaults.standard.set(on, forKey: Self.accessKey)
+        if on { start() } else { stop() }
+    }
+
+    /// At launch: only when phones are wanted.
+    @MainActor func startIfWanted() { if access { start() } }
+
+    @MainActor private func stop() {
+        listener?.stop()
+        listener = nil
+        awake?.invalidate()
+        awake = nil
+        lock.withLock { invite = nil }
+        close { _ in true }
+        keepAwake()
+        Task.detached(priority: .utility) { Tailscale.unserve(https: Self.httpsPort, to: Self.port) }
+    }
+
     @MainActor
     func start() {
+        guard listener == nil else { return }
         let l = PhoneListener(handler: self)
         do { try l.start(port: Self.port) } catch {
             NSLog("Takes phone server: \(error)")
@@ -347,15 +431,55 @@ final class PhoneServer: PhoneHandler, @unchecked Sendable {
 
     private func savePhones() {
         let list = paired
-        try? FileManager.default.createDirectory(at: ClaudeChat.boardFolder, withIntermediateDirectories: true)
-        try? JSONEncoder.iso.encode(list).write(to: Self.phonesFile, options: .atomic)
+        guard let file else { return }
+        try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? JSONEncoder.iso.encode(list).write(to: file, options: .atomic)
     }
 
+    /// Removes one phone. Its live connection ends too: before, a removed phone kept hearing every
+    /// chat until it closed the app (2026-12-22).
     @MainActor
-    func forgetAll() {
-        lock.withLock { phones = [] }
+    func remove(_ hash: String) {
+        lock.withLock { phones.removeAll { $0.hash == hash } }
         savePhones()
+        close { $0 == hash }
         keepAwake()
+    }
+
+    /// Ends the live connections whose phone (the hash of its token) matches.
+    private func close(_ match: (String) -> Bool) {
+        let open = lock.withLock { Array(events.values) }
+        for c in open where match(c.request.map(Self.phone) ?? "") { c.end() }
+    }
+
+    /// Which phone asks: the hash of the token it sent.
+    static func phone(_ req: PhoneRequest) -> String {
+        hash(req.header("authorization").map { $0.replacingOccurrences(of: "Bearer ", with: "") } ?? req.query["token"] ?? "")
+    }
+
+    /// A new code for the QR. The old one stops working.
+    func newInvite(now: Date = Date()) -> String {
+        let key = Self.newToken()
+        lock.withLock { invite = (key, now.addingTimeInterval(300)) }
+        return key
+    }
+
+    /// Uses the code up. False: wrong, used or too old.
+    func redeem(_ key: String, now: Date = Date()) -> Bool {
+        lock.withLock {
+            guard let i = invite, i.until > now, Self.hash(i.key) == Self.hash(key) else { return false }
+            invite = nil
+            return true
+        }
+    }
+
+    /// What the QR holds. The iPhone's own Camera opens the app from it as well.
+    static func link(address: String, key: String) -> String {
+        var c = URLComponents()
+        c.scheme = "takes-phone"
+        c.host = "pair"
+        c.queryItems = [URLQueryItem(name: "to", value: address), URLQueryItem(name: "key", value: key)]
+        return c.string ?? address
     }
 
     /// The user clicked Allow or Don't Allow on the Mac.
@@ -385,14 +509,12 @@ final class PhoneServer: PhoneHandler, @unchecked Sendable {
             return PhoneError(403, "Only through Tailscale")
         }
         let me = currentLogin()
-        if let me, me.lowercased() != who.lowercased() { return PhoneError(403, "This Tailscale login is not the user's") }
+        if let me, me.lowercased() != who.lowercased() { return PhoneError(403, "This iPhone uses a different Tailscale login than your Mac.") }
         // With the Mac's login unknown, anyone on this Mac could write the header: only a paired
         // phone's token gets in then. Pairing waits until the login is known.
         guard needsToken || me != nil else { return PhoneError(503, "Takes cannot see your Tailscale login yet. Try again in a minute.") }
         guard needsToken else { return nil }
-        let token = req.header("authorization").map { $0.replacingOccurrences(of: "Bearer ", with: "") }
-            ?? req.query["token"] ?? ""
-        let h = Self.hash(token)
+        let h = Self.phone(req)
         let ok: Bool = lock.withLock {
             guard let i = phones.firstIndex(where: { $0.hash == h }) else { return false }
             if (phones[i].seen.map { -$0.timeIntervalSinceNow > 60 } ?? true) { phones[i].seen = Date() }
@@ -466,6 +588,15 @@ final class PhoneServer: PhoneHandler, @unchecked Sendable {
             if let f = req.file { try? FileManager.default.removeItem(at: f) }
             return .error(e.status, e.message)
         }
+        // "Forget this Mac" on the phone: its key stops working here too (2026-12-22).
+        if req.path == "/api/unpair" && req.method == "POST" {
+            let hash = Self.phone(req)
+            await MainActor.run {
+                self.remove(hash)
+                NotificationCenter.default.post(name: .takesPhonesChanged, object: nil)
+            }
+            return .encode(["ok": true])
+        }
         // A change the phone sent again (its answer was lost): the first answer, done once.
         if req.method != "GET", let op = req.header("x-takes-op"), !op.isEmpty {
             let (r, again) = await once.run(op) { [self] in await self.route(req) }
@@ -528,14 +659,42 @@ final class PhoneServer: PhoneHandler, @unchecked Sendable {
             return await send(b["text"] ?? "", to: s, origin: Self.origin(b), tokens: b["tokens"] == "1", mentions: b["mentions"])
         case ("POST", "/api/chat/stop"):
             guard let s = session(req.query["id"]) else { return .error(404, "No such session") }
-            await MainActor.run { self.app?.chats.existing(s)?.stop() }
-            return .encode(["ok": true])
+            return .encode(PhoneStopped(queued: await MainActor.run { self.app?.chats.existing(s)?.stopKeepingQueue() ?? [] }))
+        case ("POST", "/api/chat/continue"):
+            // The Mac's "Continue where Takes stopped" (2026-12-22).
+            guard let s = session(req.query["id"]) else { return .error(404, "No such session") }
+            let went = await MainActor.run { () -> Bool in
+                guard let c = self.app?.chats.chat(s), c.wasCutOff, !c.running else { return false }
+                c.send(ClaudeChat.goOn, title: Store.readMeta(s)?.title ?? s.lastPathComponent, onStage: nil)
+                return true
+            }
+            return went ? .encode(["ok": true]) : .error(409, "Takes is already going on.")
+        case ("POST", "/api/job"):
+            // The Mac's job row: stop a render, ask Takes about one that failed, or close its row.
+            guard let s = session(req.query["id"]) else { return .error(404, "No such session") }
+            let b = (try? JSONDecoder().decode([String: String].self, from: req.body)) ?? [:]
+            return await MainActor.run {
+                guard let jobs = self.app?.jobs, let j = jobs.row(s).first(where: { $0.key == b["job"] }) else { return .error(404, "That job is over.") }
+                switch b["action"] {
+                case "stop": jobs.stop(j)
+                case "ask": jobs.ask(j)
+                case "dismiss": jobs.dismiss(j)
+                default: return .error(400, "No such action")
+                }
+                return .encode(["ok": true])
+            }
         case ("POST", "/api/chat/unqueue"):
             // The x on a queued message, as the Mac's QueuedChip (2026-10-10).
             guard let s = session(req.query["id"]) else { return .error(404, "No such session") }
             let i = Int(req.query["index"] ?? "") ?? -1
+            let text = (try? JSONDecoder().decode([String: String].self, from: req.body))?["text"]
             await MainActor.run {
-                self.app?.chats.existing(s)?.unqueue(at: i)
+                guard let c = self.app?.chats.existing(s) else { return }
+                // By its words: the queue may have moved on, and the place alone took back another message (2026-12-22).
+                let waiting = c.queued.map(CopilotAsk.shown)
+                if let text, !(waiting.indices.contains(i) && waiting[i] == text) {
+                    if let at = waiting.firstIndex(of: text) { c.unqueue(at: at) }
+                } else { c.unqueue(at: i) }
             }
             return .encode(["ok": true])
         case ("POST", "/api/chat/read"):
@@ -719,6 +878,7 @@ final class PhoneServer: PhoneHandler, @unchecked Sendable {
             guard let jpg = await Self.thumb(f, width: Int(req.query["w"] ?? "") ?? 480) else { return .error(404, "No picture") }
             return .file(jpg, type: "image/jpeg")
         default:
+            if let r = await homeRoutes(req) { return r }
             return await actions(req) ?? .error(404, "No such call")
         }
     }
@@ -749,7 +909,17 @@ final class PhoneServer: PhoneHandler, @unchecked Sendable {
     }
 
     /// Width over height of a clip's picture, turned the way it plays. Nil if it has no video.
+    /// Read once for each version of a file: an open Board asks again and again (2026-12-22).
     static func clipRatio(_ url: URL) async -> Double? {
+        let key = "\(url.path)|\(attributes(url).modified?.timeIntervalSince1970 ?? 0)" as NSString
+        if let hit = clipRatios.object(forKey: key) { return hit.doubleValue }
+        guard let r = await readClipRatio(url) else { return nil }
+        clipRatios.setObject(r as NSNumber, forKey: key)
+        return r
+    }
+    nonisolated(unsafe) private static let clipRatios = NSCache<NSString, NSNumber>()
+
+    private static func readClipRatio(_ url: URL) async -> Double? {
         guard let track = try? await AVURLAsset(url: url).loadTracks(withMediaType: .video).first,
               let (size, turn) = try? await track.load(.naturalSize, .preferredTransform) else { return nil }
         let r = CGRect(origin: .zero, size: size).applying(turn)
@@ -847,9 +1017,15 @@ final class PhoneServer: PhoneHandler, @unchecked Sendable {
 
     private func pair(_ req: PhoneRequest) async -> PhoneResponse {
         if demo { return .encode(["token": "demo"]) }
+        let b = (try? JSONDecoder().decode([String: String].self, from: req.body)) ?? [:]
+        let name = b["name"] ?? "iPhone"
+        // The QR's code: someone at the Mac asked for it a moment ago, so no second click.
+        if let key = b["key"], !key.isEmpty {
+            guard redeem(key) else { return .error(403, "That code is used or too old. Scan the new one on your Mac.") }
+            return await welcome(String(name.prefix(60)))
+        }
         // One question on the Mac at a time: a flood of requests cannot stack up Allow prompts.
-        guard lock.withLock({ waiting.isEmpty }) else { return .error(429, "The Mac is already asking about a phone") }
-        let name = (try? JSONDecoder().decode([String: String].self, from: req.body))?["name"] ?? "iPhone"
+        guard lock.withLock({ waiting.isEmpty }) else { return .error(429, "Your Mac is already asking about a phone.") }
         let r = PhonePairRequest(name: String(name.prefix(60)), login: req.header("tailscale-user-login") ?? "")
         let allowed: Bool = await withCheckedContinuation { c in
             lock.withLock { waiting[r.id] = c }
@@ -862,11 +1038,16 @@ final class PhoneServer: PhoneHandler, @unchecked Sendable {
             }
         }
         guard allowed else { return .error(403, "Not allowed on the Mac") }
+        return await welcome(r.name)
+    }
+
+    private func welcome(_ name: String) async -> PhoneResponse {
         let token = Self.newToken()
-        lock.withLock { phones.append(PairedPhone(name: r.name, hash: Self.hash(token), paired: Date())) }
+        lock.withLock { phones.append(PairedPhone(name: name, hash: Self.hash(token), paired: Date())) }
         savePhones()
         await MainActor.run {
-            self.app?.show(toast: "\(r.name) can now use Takes")
+            NotificationCenter.default.post(name: .takesPhonesChanged, object: nil)
+            self.app?.show(toast: "\(name) can now use Takes")
             self.keepAwake()
         }
         return .encode(["token": token])
@@ -961,12 +1142,13 @@ final class PhoneServer: PhoneHandler, @unchecked Sendable {
     private func detail(_ s: URL) async -> PhoneSessionDetail {
         let root = lock.withLock { self.root }
         let meta = Store.readMeta(s) ?? SessionMeta(title: s.lastPathComponent, createdAt: Date())
-        let (state, chat) = await MainActor.run { () -> ((Bool, Bool, Bool), PhoneChat) in
+        let (state, chat, jobs, writing) = await MainActor.run { () -> ((Bool, Bool, Bool), PhoneChat, [PhoneJob], Set<String>) in
             let c = self.app?.chats.chat(s)
             c?.heal(force: true)
             let notice = self.app?.notices.contains { $0.session == s } ?? false
             return ((c?.running ?? false, c?.unread ?? false, notice),
-                    PhoneChat(c))
+                    PhoneChat(c), PhoneJob.list(self.app?.jobs, s),
+                    RenderTiles.pending(self.app?.jobs.visible(s) ?? []).reduce(into: Set()) { $0.formUnion($1.writes) })
         }
         var files: [PhoneFile] = []
         let cuts = Self.cuts(s)
@@ -986,6 +1168,8 @@ final class PhoneServer: PhoneHandler, @unchecked Sendable {
                 let a = Self.attributes(u)
                 let kind = Self.kind(u)
                 let rel = "\(folder)/\(u.lastPathComponent)"
+                // Half written: it shows when its job ends, as in the Mac's Assets.
+                if writing.contains(rel) || (folder == "generated" && a.size == 0) { continue }
                 let model = folder == "generated" ? MadeWith.label(for: u) : nil
                 files.append(PhoneFile(path: u.standardizedFileURL.path, name: u.lastPathComponent, folder: folder,
                                        kind: kind, size: a.size, modified: a.modified ?? Date(), model: model,
@@ -1035,13 +1219,14 @@ final class PhoneServer: PhoneHandler, @unchecked Sendable {
             var shots: [PhoneShot] = []
             for (i, (x, start)) in zip(b.shots, b.starts).enumerated() {
                 let ratio = ratios[i] ?? Double(b.ratio)
+                let versions = Self.shotVariants(x, in: s)
                 shots.append(PhoneShot(id: x.id, section: x.section.rawValue, kind: x.kind, say: x.say, how: x.how, seconds: x.length,
                           start: start, image: x.video.map { s.appending(path: $0).path } ?? x.image.map { Storyboard.folder(s).appending(path: $0).path },
                           error: x.error,
                           comments: allComments.filter { $0.shot == x.id }, ratio: ratio,
-                          variants: x.variants.isEmpty ? nil : Self.shotVariants(x, in: s).all,
+                          variants: x.variants.isEmpty ? nil : versions.all,
                           video: x.video.map { s.appending(path: $0).path },
-                          finals: Self.shotVariants(x, in: s).finals.nilIfEmpty,
+                          finals: versions.finals.nilIfEmpty,
                           generating: x.generating == nil ? nil : true))
             }
             board = shots
@@ -1055,7 +1240,7 @@ final class PhoneServer: PhoneHandler, @unchecked Sendable {
                                   scriptVariants: script.0, scriptFavorite: script.1, scriptHistory: script.2,
                                   scriptHooks: script.3.isEmpty ? nil : script.3,
                                   publishedOn: (meta.published ?? []).map { $0.platform ?? "" },
-                                  carousel: CarouselFile.read(s))
+                                  carousel: CarouselFile.read(s), jobs: jobs.isEmpty ? nil : jobs)
     }
 
     private func chat(_ s: URL) async -> PhoneChat {
@@ -1140,20 +1325,34 @@ final class PhoneServer: PhoneHandler, @unchecked Sendable {
 
     /// A new session from the phone. The Mac stays on the session it shows.
     @MainActor private func create(project: String?, title: String?, idea: String?) -> PhoneResponse {
-        guard let app else { return .error(503, "Takes is not ready") }
-        let root = app.library.root.standardizedFileURL
-        let name = Self.projectName(project)
         let title = (title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let p = root.appending(path: name)
-        try? FileManager.default.createDirectory(at: p, withIntermediateDirectories: true)
+        guard let app, let url = makeSession(project: project, title: title, named: !title.isEmpty) else { return .error(503, "Takes is not ready") }
+        let idea = (idea ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let meta = Store.readMeta(url) ?? SessionMeta(title: title, createdAt: Date())
+        if !idea.isEmpty {
+            app.chats.chat(url).send(Self.firstAsk(idea, titled: !title.isEmpty), title: meta.title, onStage: nil)
+        }
+        let s = url.standardizedFileURL
+        var out = summary(s, meta: meta, root: app.library.root.standardizedFileURL, state: nil)
+        out.running = !idea.isEmpty
+        return .encode(out)
+    }
+
+    /// The folder of a new session, in the library and on the Mac's screen as a notice. `named`: the
+    /// title is good, not only the first words (the chat may give a better one).
+    @MainActor func makeSession(project: String?, title: String, named: Bool) -> URL? {
+        guard let app else { return nil }
+        let p = app.library.root.standardizedFileURL.appending(path: Self.projectName(project))
+        let fm = FileManager.default
+        try? fm.createDirectory(at: p, withIntermediateDirectories: true)
         let now = Date()
         let base = "\(SessionDoc.dayFormatter.string(from: now))-\(title.isEmpty ? "untitled" : Library.slug(title))"
         var url = p.appending(path: base)
         var n = 2
-        while FileManager.default.fileExists(atPath: url.path) { url = p.appending(path: "\(base)-\(n)"); n += 1 }
-        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        while fm.fileExists(atPath: url.path) { url = p.appending(path: "\(base)-\(n)"); n += 1 }
+        guard (try? fm.createDirectory(at: url, withIntermediateDirectories: true)) != nil else { return nil }
         let doc = SessionDoc(url: url)
-        doc.meta = SessionMeta(title: title.isEmpty ? "Untitled" : title, createdAt: now, named: !title.isEmpty)
+        doc.meta = SessionMeta(title: title.isEmpty ? "Untitled" : title, createdAt: now, named: named)
         doc.save()
         app.library.reload()
         // Show it on the Mac too (2026-10-02): a session in another project was easy to miss.
@@ -1165,14 +1364,7 @@ final class PhoneServer: PhoneHandler, @unchecked Sendable {
             app.notices.removeAll { $0.path == s }
             app.notices.append(AgentNotice(path: s, session: s))
         }
-        let idea = (idea ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        if !idea.isEmpty {
-            app.chats.chat(url).send(Self.firstAsk(idea, titled: !title.isEmpty), title: doc.meta.title, onStage: nil)
-        }
-        let s = url.standardizedFileURL
-        var out = summary(s, meta: doc.meta, root: root, state: nil)
-        out.running = !idea.isEmpty
-        return .encode(out)
+        return url.standardizedFileURL
     }
 
     /// "Inbox" when none is given. No folders, no hidden or "_" names.
@@ -1207,6 +1399,7 @@ final class PhoneServer: PhoneHandler, @unchecked Sendable {
         case "board:comments-post": "post"
         case "board:performance": "performance"
         case "board:styles": "styles"
+        case PhoneHome.chatID: PhoneHome.board
         // A plugin's board chat (2026-10-10, Ideas): board:<plugin id>.
         case let id? where id.hasPrefix("board:") && Plugins.chatPlugin(String(id.dropFirst(6))) != nil:
             "plugin:" + id.dropFirst(6)
@@ -1216,7 +1409,7 @@ final class PhoneServer: PhoneHandler, @unchecked Sendable {
 
     static func laneTitle(_ lane: String) -> String {
         if lane.hasPrefix("plugin:") { return Plugins.named(String(lane.dropFirst(7)))?.title ?? "Takes" }
-        return lane == "performance" ? "Performance" : lane == "styles" ? "Styles" : "Comments"
+        return lane == "performance" ? "Performance" : lane == "styles" ? "Styles" : lane == PhoneHome.board ? "Home" : "Comments"
     }
 
     @MainActor private func boardChat(_ lane: String) -> ClaudeChat? {
@@ -1226,6 +1419,7 @@ final class PhoneServer: PhoneHandler, @unchecked Sendable {
         case "post": return hub.commentsPost
         case "performance": return hub.board
         case "styles": return hub.styles
+        case PhoneHome.board: return hub.boardChat(lane)
         default: return hub.comments
         }
     }
@@ -1247,8 +1441,7 @@ final class PhoneServer: PhoneHandler, @unchecked Sendable {
             await MainActor.run { self.boardChat(lane)?.send(text, title: Self.laneTitle(lane), onStage: nil, now: true, origin: Self.origin(b)) }
             return .encode(["ok": true])
         case ("POST", "/api/chat/stop"):
-            await MainActor.run { self.boardChat(lane)?.stop() }
-            return .encode(["ok": true])
+            return .encode(PhoneStopped(queued: await MainActor.run { self.boardChat(lane)?.stopKeepingQueue() ?? [] }))
         case ("POST", "/api/chat/read"):
             await MainActor.run { self.boardChat(lane)?.unread = false }
             return .encode(["ok": true])
@@ -1387,6 +1580,8 @@ final class PhoneServer: PhoneHandler, @unchecked Sendable {
 
     /// What the phone needs to hear about: each chat's state, and the notices.
     private var said: [String: String] = [:]
+    /// Sessions whose jobs the phone shows now: it must hear when the last one goes.
+    private var jobbed: Set<URL> = []
     private var lastBeat = Date()
 
     func eventsOpened(_ c: PhoneConnection) {
@@ -1411,24 +1606,39 @@ final class PhoneServer: PhoneHandler, @unchecked Sendable {
         var chats: [(String, ClaudeChat)] = [("board:comments", app.chats.comments), ("board:comments-post", app.chats.commentsPost),
                                               ("board:performance", app.chats.board), ("board:styles", app.chats.styles)]
         if PublicView.on { chats = [("board:styles", app.chats.styles)] }  // Public view (2026-10-22)
+        if let c = app.chats.existingBoardChat(PhoneHome.board) { chats.append((PhoneHome.chatID, c)) }
+        // The plugins' own chats (Plan, Ideas): the phone could write in them and saw no reply come in (2026-12-22).
+        for id in Plugins.chatPluginIDs { if let c = app.chats.existingBoardChat(id) { chats.append(("board:" + id, c)) } }
         for c in app.chats.all {
             guard let s = c.session?.standardizedFileURL, s.path.hasPrefix(root.path + "/") else { continue }
             chats.append((String(s.path.dropFirst(root.path.count + 1)), c))
         }
         for (id, c) in chats {
             let last = c.messages.last
-            let sig = "\(c.running)|\(c.unread)|\(c.messages.count)|\(last?.id.uuidString ?? "")|\(last?.text.count ?? 0)|\(last?.done ?? true)|\(c.context?.used ?? 0)|\(c.context?.window ?? 0)"
+            let sig = "\(c.running)|\(c.unread)|\(c.messages.count)|\(last?.id.uuidString ?? "")|\(last?.text.count ?? 0)|\(last?.done ?? true)|\(c.context?.used ?? 0)|\(c.context?.window ?? 0)|\(c.queued.hashValue)|\(c.wasCutOff)|\(c.reconnecting)"
             guard said["chat:" + id] != sig else { continue }
             said["chat:" + id] = sig
             let tail = c.messages.suffix(3).compactMap { m -> Any? in
                 (try? JSONEncoder().encode(m)).flatMap { try? JSONSerialization.jsonObject(with: $0) }
             }
             var ev: [String: Any] = ["type": "chat", "id": id, "running": c.running, "unread": c.unread,
-                                     "count": c.messages.count, "tail": tail]
+                                     "count": c.messages.count, "tail": tail, "queued": c.queued.map(CopilotAsk.shown),
+                                     "cutOff": c.wasCutOff, "reconnecting": c.reconnecting]
             // The ring on the phone follows each reply and a /compact (2026-10-03: it only
             // changed when the chat was opened again).
             if let ctx = c.context { ev["context"] = ["used": ctx.used, "window": ctx.window] }
             broadcast(ev)
+        }
+        // Renders and other long jobs: what the phone shows above the box and in Files.
+        for s in Set(app.jobs.bySession.keys).union(jobbed) where s.path.hasPrefix(root.path + "/") {
+            let id = String(s.path.dropFirst(root.path.count + 1))
+            guard let data = try? JSONEncoder().encode(PhoneJob.list(app.jobs, s)) else { continue }
+            let sig = String(decoding: data, as: UTF8.self)
+            if sig == "[]" { jobbed.remove(s) } else { jobbed.insert(s) }
+            // No news for a session that never had a job on this connection.
+            guard said["jobs:" + id] ?? "[]" != sig else { continue }
+            said["jobs:" + id] = sig
+            broadcast(["type": "jobs", "id": id, "jobs": (try? JSONSerialization.jsonObject(with: data)) ?? []])
         }
         // A suggestion added, changed or redrafted, or a chat that finds or posts starts or ends:
         // the phone's Comments tab reloads.
@@ -1472,7 +1682,7 @@ final class PhoneServer: PhoneHandler, @unchecked Sendable {
     @MainActor
     private func keepAwake() {
         let charging = (IOPSCopyExternalPowerAdapterDetails()?.takeRetainedValue()) != nil
-        let want = charging && !paired.isEmpty
+        let want = charging && !paired.isEmpty && listener != nil
         if want && assertion == 0 {
             IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleSystemSleep as CFString,
                                         IOPMAssertionLevel(kIOPMAssertionLevelOn),
@@ -1544,7 +1754,8 @@ final class PhoneServer: PhoneHandler, @unchecked Sendable {
     }
 
     static func thumb(_ u: URL, width: Int) async -> URL? {
-        let w = max(64, min(width, 1600))
+        // 2400: a picture opened on the whole screen, with room to zoom (2026-12-22).
+        let w = max(64, min(width, 2400))
         let a = attributes(u)
         let key = hash("\(u.path)|\(a.modified?.timeIntervalSince1970 ?? 0)|\(w)")
         let out = thumbFolder.appending(path: key + ".jpg")
@@ -1618,19 +1829,46 @@ enum Tailscale {
         return u["LoginName"] as? String
     }
 
-    /// The phone's address: https://<this Mac>.<tailnet>.ts.net:<https>.
-    static func address(https: Int) -> String? {
-        guard let data = run(["status", "--json"]),
-              let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let me = j["Self"] as? [String: Any], let dns = me["DNSName"] as? String else { return nil }
-        let host = dns.hasSuffix(".") ? String(dns.dropLast()) : dns
-        return "https://\(host):\(https)"
+    /// What Settings › iPhone says about Tailscale on this Mac.
+    enum State: Equatable {
+        case missing, signedOut
+        /// HTTPS certificates are off for the tailnet: `serve` cannot answer the phone.
+        case noHTTPS
+        case ready(address: String, login: String?)
+
+        /// From `tailscale status --json`. Nil data: the command gave no answer.
+        static func read(_ data: Data?, https: Int, installed: Bool) -> State {
+            guard installed else { return .missing }
+            guard let data, let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  j["BackendState"] as? String == "Running", let me = j["Self"] as? [String: Any],
+                  let dns = me["DNSName"] as? String, !dns.isEmpty else { return .signedOut }
+            if (j["CertDomains"] as? [String])?.isEmpty ?? true { return .noHTTPS }
+            let user = (me["UserID"] as? NSNumber).flatMap { (j["User"] as? [String: Any])?[$0.stringValue] as? [String: Any] }
+            return .ready(address: "https://\(dns.hasSuffix(".") ? String(dns.dropLast()) : dns):\(https)", login: user?["LoginName"] as? String)
+        }
+    }
+
+    static func state(https: Int) -> State { .read(run(["status", "--json"]), https: https, installed: binary != nil) }
+
+    /// Is `https` → this server what `tailscale serve` has now? Pure, for tests.
+    static func serves(_ status: Data?, https: Int, to port: UInt16) -> Bool {
+        guard let status, let j = try? JSONSerialization.jsonObject(with: status) as? [String: Any],
+              let web = j["Web"] as? [String: Any] else { return false }
+        return web.contains { host, site in
+            host.hasSuffix(":\(https)") && String(describing: site).contains("127.0.0.1:\(port)")
+        }
+    }
+
+    /// Takes our entry away again. Another tool's entries stay.
+    static func unserve(https: Int, to port: UInt16) {
+        guard serves(run(["serve", "status", "--json"]), https: https, to: port) else { return }
+        _ = run(["serve", "--https=\(https)", "off"])
     }
 
     /// `tailscale serve` for the tailnet only. It stays set up across restarts; this only adds it
     /// when it is missing.
     static func serve(https: Int, to port: UInt16) {
-        if let data = run(["serve", "status", "--json"]), String(decoding: data, as: UTF8.self).contains("127.0.0.1:\(port)") { return }
+        if serves(run(["serve", "status", "--json"]), https: https, to: port) { return }
         _ = run(["serve", "--bg", "--https=\(https)", "http://127.0.0.1:\(port)"])
     }
 }
@@ -1645,7 +1883,8 @@ struct PhonePairBanner: View {
                 Image(systemName: "iphone").font(.system(size: 18))
                 VStack(alignment: .leading, spacing: 2) {
                     Text("\(r.name) wants to use Takes").font(Theme.sans(13, .semibold))
-                    Text("It can chat with Takes, see your sessions and send files. \(r.login)")
+                    Text("It sees your videos and chats. Its messages reach your agent, which can change files and run commands on this Mac. \(r.login)")
+                        .fixedSize(horizontal: false, vertical: true)
                         .font(Theme.sans(11)).foregroundStyle(Theme.muted)
                 }
                 Spacer(minLength: 8)

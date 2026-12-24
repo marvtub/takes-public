@@ -318,8 +318,7 @@ struct ChatRefTests {
         var got: [URL] = []
         #expect(ChatAttach.take([NSItemProvider(contentsOf: file)!]) { got.append($0) })
         #expect(!ChatAttach.take([NSItemProvider(object: "text" as NSString)]) { got.append($0) })
-        let end = Date().addingTimeInterval(3)
-        while got.isEmpty && Date() < end { try await Task.sleep(for: .milliseconds(20)) }
+        await waitFor { !got.isEmpty }
         #expect(got.map(\.standardizedFileURL) == [file.standardizedFileURL])
     }
 
@@ -611,6 +610,25 @@ struct ChatParagraphTests {
         }
     }
 
+    @Test func aRunShowsOnlyItsNewestSteps() {
+        func tool(_ text: String, done: Bool = true, failed: Bool = false) -> ChatMessage {
+            var m = ChatMessage(role: .tool, text: text, toolID: UUID().uuidString, done: done)
+            if failed { m.failed = true }
+            return m
+        }
+        func brief(_ tools: [ChatMessage], working: Bool = true) -> [String] {
+            StepWords.brief(StepWords.steps(tools), working: working, activity: false).map { $0.details.first ?? $0.tool }
+        }
+        let past = [tool("Bash · one"), tool("Bash · two", failed: true), tool("Bash · three")]
+        #expect(brief(past) == ["two", "three"], "Between two steps: the last two")
+        #expect(brief(past + [tool("Bash · four", done: false)]) == ["three", "four"], "The last one and the one that runs")
+        let helper = tool("Bash · helper", done: false)
+        #expect(brief([helper] + past) == ["helper", "two", "three"], "An older step that still runs stays")
+        let many = (1...6).map { tool("Bash · \($0)", done: false) }
+        #expect(brief(many) == ["4", "5", "6"], "Never more than three")
+        #expect(brief(past, working: false).isEmpty, "A finished run is one line, dead ends too")
+    }
+
     @Test func boardUpdatesAndStepsShareOneQuietGroup() {
         let action = { ChatMessage(role: .tool, text: $0, toolID: ChatMessage.actionNote) }
         let tool = ChatMessage(role: .tool, text: "Read · notes.md", toolID: "read-1")
@@ -618,9 +636,10 @@ struct ChatParagraphTests {
         let grouped = ChatItem.group(messages)
         #expect(StepWords.steps(messages).map(\.finished) == ["Showing Numbers", "Read notes.md", "Showing GitHub", "Opened T-29"])
         #expect(grouped.count == 1)
-        #expect(!StepTimeline.defaultOpen(messages, active: false, latest: true))
+        #expect(StepWords.brief(StepWords.steps(messages), working: false, activity: true).isEmpty)
         var brokenTool = tool; brokenTool.failed = true
-        #expect(StepTimeline.defaultOpen(messages + [brokenTool], active: false, latest: false), "Failed tools must not be hidden by mixed activity folding")
+        #expect(StepWords.brief(StepWords.steps(messages + [brokenTool]), working: false, activity: true).map(\.failed) == [true],
+                "Failed tools must not be hidden by mixed activity folding")
         if case .tools(let rows) = grouped.first { #expect(rows == messages) } else { Issue.record("activity did not fold") }
         var failed = action("Could not close T-29"); failed.failed = true
         let running = ChatMessage(role: .tool, text: "Refreshing", toolID: ChatMessage.actionNote, done: false)
@@ -907,7 +926,7 @@ struct PoliteOpenTests {
         app.chats.open = false
         app.handle(url: URL(string: "takes://open?path=" + file.path)!)
         app.show(try #require(app.notices.first))
-        for _ in 0..<20 where app.preview == nil { try await Task.sleep(for: .milliseconds(50)) }
+        await waitFor { app.preview != nil }
         #expect(app.library.current?.url.standardizedFileURL == s.standardizedFileURL)
         #expect(app.preview == file.standardizedFileURL)
         #expect(d.string(forKey: "rightTab") == "assets")
@@ -936,7 +955,7 @@ struct PoliteOpenTests {
         app.handle(url: URL(string: "takes://open?path=" + file.path)!)
         app.follow(file)
         #expect(app.notices.isEmpty)
-        for _ in 0..<20 where app.preview == nil { try await Task.sleep(for: .milliseconds(50)) }
+        await waitFor { app.preview != nil }
         #expect(app.preview == file.standardizedFileURL)
         #expect(d.string(forKey: "rightTab") == "assets")
         // A file outside the library does nothing.
@@ -1395,6 +1414,10 @@ struct ChatTimelineSnapshots {
     /// The timeline in four moments of one run, to look at. `TAKES_SNAPSHOT=/some/dir`.
     @Test func snapshots() throws {
         guard let dir = ProcessInfo.processInfo.environment["TAKES_SNAPSHOT"] else { return }
+        let assets = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appending(path: "assets")
+        MascotView.bodyImage = NSImage(contentsOf: assets.appending(path: "brand/mascot-body-512.png"))?
+            .cgImage(forProposedRect: nil, context: nil, hints: nil)
         let t0 = Date().addingTimeInterval(-12)
         func m(_ role: ChatMessage.Role, _ text: String, _ s: Double, done: Bool = true, failed: Bool = false) -> ChatMessage {
             var x = ChatMessage(role: role, text: text, toolID: role == .tool ? UUID().uuidString : nil, done: done)
@@ -1429,6 +1452,8 @@ struct ChatTimelineSnapshots {
             ("3-done", Array(done), false, false), ("4-folded", folded, false, false), ("5-done-dark", Array(done), false, true),
             ("6-narrow-long", long, false, false),
             ("7-activity", activity, false, false), ("8-activity-dark", activity, false, true),
+            ("11-two-at-once", mid.dropLast() + [m(.tool, "Agent · Verify two essay sources", 6.8, done: false),
+                                                 m(.tool, "Bash · cd ~/Documents/notes && rg -il essay", 7, done: false)], true, false),
             ("9-activity-error", activity + [failed], false, false),
             ("10-activity-tool-error", activity + [failedTool], false, false),
         ]

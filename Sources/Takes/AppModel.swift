@@ -530,7 +530,7 @@ final class AppModel {
         if !Self.testing {
             Store.markRecording(library.root, false)  // a marker a crash left behind
             phone = PhoneServer(app: self)
-            phone?.start()
+            phone?.startIfWanted()
             Transcripts.shared.start(root: { [weak self] in self?.library.root },
                                      paused: { [weak self] in self?.isRecording ?? false })
         }

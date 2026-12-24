@@ -27,9 +27,17 @@ struct ScreenshotArtifactsTests {
         } catch {}
 
         do {
-            _ = try ScreenshotArtifacts.write(Data(), named: "screen", directory: nil, required: true)
-            preconditionFailure("a required run must reject a missing output directory")
-        } catch {}
+            _ = try ScreenshotArtifacts.write(Data(), named: "screen", directory: nil)
+            preconditionFailure("a screenshot run must reject a missing output directory")
+        } catch ScreenshotArtifacts.WriteError.outputDirectoryMissing {}
+
+        let skipped = try ScreenshotArtifacts.write(
+            Data(),
+            named: "optional-screen",
+            directory: nil,
+            required: false
+        )
+        precondition(skipped == nil)
 
         print("Screenshot artifacts: all checks passed")
     }

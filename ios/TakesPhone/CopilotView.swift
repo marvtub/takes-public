@@ -158,15 +158,14 @@ struct CopilotView: View {
     // MARK: Calls
 
     private func load() async {
-        let load = loadOrder.start()
+        let load = loadOrder.start(), order = CacheWrites.begin()
         do {
             guard model.connected else { throw URLError(.notConnectedToInternet) }
             let raw = try await model.api.copilotData()
             guard loadOrder.accepts(load) else { return }
             data = model.patch(try API.decoder.decode(Copilot.self, from: raw))
-            // Save before another load can start, so an older detached write cannot land last.
-            Cache.saveData(raw, "copilot")
             failed = nil
+            await CacheWrites.shared.saveData(raw, "copilot", generation: order)
         } catch {
             guard loadOrder.accepts(load) else { return }
             // Offline: the last copy, with the decisions that wait on top.
@@ -947,10 +946,7 @@ struct BoardChatView: View {
                 ChatItems(messages: chat?.messages ?? [], running: chat?.running ?? false) { m in
                     Bubble(message: m, files: [], show: { _ in })
                 }
-                if let chat, chat.running {
-                    HStack(spacing: 8) { WorkingDots(); Text(chat.workingLine) }
-                        .font(.inter(.footnote, .medium)).foregroundStyle(Palette.accent)
-                }
+                if let chat, chat.running { WorkingLine(chat: chat) }
             }
             if let queued = chat?.queued, !queued.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
@@ -967,6 +963,11 @@ struct BoardChatView: View {
                 .padding(.horizontal, 12).padding(.top, 6)
                 .background(Palette.canvas)
                 .accessibilityLabel("Queued: sent when Takes is done")
+            }
+            if let chat, chat.reconnecting == true || (voice.recording && !voice.transcript.isEmpty) {
+                VStack(alignment: .leading, spacing: 8) { RunNote(id: id, chat: chat); VoiceWords(voice: voice) }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12).padding(.top, 8).background(Palette.canvas)
             }
             HStack(alignment: .bottom, spacing: 8) {
                 Group {
@@ -1003,7 +1004,12 @@ struct BoardChatView: View {
                 .background(Palette.paper, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(Palette.border))
                 if chat?.running == true && !hasText && !voice.recording {
-                    Button { Task { try? await model.api.stop(id) } } label: {
+                    Button {
+                        Task {
+                            guard let back = try? await model.api.stop(id), !back.isEmpty else { return }
+                            draft = (back + [draft]).filter { !$0.isEmpty }.joined(separator: "\n\n")
+                        }
+                    } label: {
                         Image(systemName: "stop.fill").font(.system(size: 14, weight: .bold)).frame(width: 38, height: 38)
                             .background(Palette.ink, in: Circle()).foregroundStyle(Palette.paper)
                     }

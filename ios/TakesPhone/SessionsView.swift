@@ -11,7 +11,12 @@ struct SessionsView: View {
     @EnvironmentObject var model: Model
     @Environment(\.tabBar) private var tab
     @State private var search = ""
-    @State private var path: [Session] = []
+    @State private var path = NavigationPath()
+    /// Home (2026-12-22): the question, the videos you were in and the field under the list.
+    @StateObject private var home = HomeFlow()
+    /// Admin: the idea bar in the field's place.
+    @State private var jotting = false
+    @ObservedObject private var quick = QuickAction.shared
     @State private var creating = false
     @State private var note: String?
     @State private var appearance = false
@@ -32,16 +37,18 @@ struct SessionsView: View {
     }
 
     /// Projects in the order of their newest video.
-    private var sections: [(String, [Session])] {
+    private static func sections(_ shown: [Session]) -> [(String, [Session])] {
         let live = shown.filter { $0.archived != true }
         let groups = Dictionary(grouping: live, by: \.project)
         return groups.map { ($0.key, $0.value.sorted { $0.updated > $1.updated }) }
             .sorted { ($0.1.first?.updated ?? .distantPast) > ($1.1.first?.updated ?? .distantPast) }
     }
 
-    private var archived: [Session] { shown.filter { $0.archived == true }.sorted { $0.updated > $1.updated } }
-
     var body: some View {
+        // Once per redraw: each section header asked for the whole grouping again (2026-12-22).
+        let shown = shown
+        let sections = Self.sections(shown)
+        let archived = shown.filter { $0.archived == true }.sorted { $0.updated > $1.updated }
         NavigationStack(path: $path) {
             VStack(spacing: 0) {
                 header
@@ -56,11 +63,11 @@ struct SessionsView: View {
                 }
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 1) {
-                        if !search.isEmpty { clipRow }
-                        ForEach(sections, id: \.0) { name, items in section(name, items) }
-                        if !archived.isEmpty { archivedGroup }
+                        if search.isEmpty { top } else { clipRow }
+                        ForEach(sections, id: \.0) { name, items in section(name, items, first: name == sections.first?.0) }
+                        if !archived.isEmpty { archivedGroup(archived) }
                         if model.sessions.isEmpty && model.connected {
-                            Text("No sessions yet. Tap the pencil for a new one.")
+                            Text("No videos yet. Say below what you want to make.")
                                 .font(.inter(.footnote)).foregroundStyle(Palette.faint)
                                 .padding(.horizontal, 12).padding(.top, 14)
                         } else if SessionSearchState.showsNoMatch(
@@ -90,9 +97,68 @@ struct SessionsView: View {
             }
             .asks(confirm: $confirm, name: $ask)
             .navigationDestination(for: Session.self) { SessionView(session: $0) }
+            .navigationDestination(for: HomeOpen.self) { SessionView(session: $0.session, start: $0.tab) }
+            .navigationDestination(for: HomeAsk.self) { _ in
+                HomeThread(flow: home, say: { say($0) }, pick: { o in Task { settled(await home.pick(o, model)) } }, open: { open($0) })
+            }
             .sheet(isPresented: $appearance) { AppearanceSheet(forget: { appearance = false; model.unpair() }) { appearance = false } }
             .task(id: model.connected) { if model.connected { await model.loadPlugins() } }
+            // Back on the list too: what you last worked on and the goal may have changed.
+            .task(id: model.connected && path.isEmpty) { if model.connected && path.isEmpty { await home.load(model) } }
+            .onChange(of: quick.jot, initial: true) { _, on in if on { path = NavigationPath(); jotting = true } }
         }
+    }
+
+    // MARK: Home
+
+    /// Above the list while nothing is searched: the question, the open thread, the goal and the videos you were in.
+    @ViewBuilder private var top: some View {
+        HomeHero(camp: home.info?.camp) { action in Task { await home.camp(action, model) } }
+            .padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 14)
+        if let asked = home.info?.asked, !asked.isEmpty {
+            Button { Brand.select(); resume(asked) } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "bubble.left.and.text.bubble.right").font(.system(size: 14, weight: .medium)).foregroundStyle(Palette.accentInk)
+                    Text(asked).font(.inter(.subheadline, .medium)).foregroundStyle(Palette.ink).lineLimit(1)
+                    Spacer(minLength: 8)
+                    Text("Open").font(.inter(.footnote, .semibold)).foregroundStyle(Palette.accentInk)
+                }
+                .padding(.horizontal, 14).frame(height: 44)
+                .background(Palette.accentSoft, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.press)
+            .padding(.horizontal, 12).padding(.bottom, 14)
+            .accessibilityLabel("Go back to your question: \(asked)")
+        }
+        if let videos = home.info?.videos.filter({ v in !model.sessions.isEmpty && model.sessions.contains { $0.id == v.session } }), !videos.isEmpty {
+            HomeContinue(videos: videos) { open($0.session) }.padding(.horizontal, -10).padding(.bottom, 10)
+        }
+    }
+
+    private func open(_ id: String) {
+        guard let s = model.sessions.first(where: { $0.id == id }) else { return }
+        path.append(s)
+    }
+
+    private func resume(_ asked: String) {
+        home.stage = .answering
+        home.asked = asked
+        path.append(HomeAsk())
+    }
+
+    /// Words from Home or its thread. The thread shows at once; a message that is work opens its video instead.
+    private func say(_ text: String) {
+        if path.isEmpty { path.append(HomeAsk()) }
+        Task { settled(await home.send(text, model)) }
+    }
+
+    /// The Mac gave the message to a video (work on one, or a new one): that video takes the thread's place.
+    private func settled(_ r: HomeReplyInfo?) {
+        guard let s = r?.session else { return }
+        if let i = model.sessions.firstIndex(where: { $0.id == s.id }) { model.sessions[i] = s } else { model.sessions.insert(s, at: 0) }
+        Brand.tap(.medium)
+        path = NavigationPath([HomeOpen(session: s, tab: SessionView.Tab.allCases.first { $0.rawValue.lowercased() == r?.tab?.lowercased() } ?? .chat)])
     }
 
     // MARK: Top
@@ -171,7 +237,7 @@ struct SessionsView: View {
 
     /// A project: its name (a tap folds it), the videos in work, then Published, folded.
     @ViewBuilder
-    private func section(_ name: String, _ items: [Session]) -> some View {
+    private func section(_ name: String, _ items: [Session], first: Bool) -> some View {
         let shut = search.isEmpty && names(folded).contains(name)
         // As the Mac's sidebar: in work first, then scheduled, the next to go out first (2026-10-09).
         let live = items.filter { !$0.published && $0.booked.isEmpty } + items.filter { !$0.published && !$0.booked.isEmpty }.sorted { $0.next < $1.next }
@@ -198,7 +264,7 @@ struct SessionsView: View {
             .accessibilityLabel("\(name) actions")
         }
         .padding(.trailing, 12).frame(height: 34)
-        .padding(.top, name == sections.first?.0 ? 2 : 16)
+        .padding(.top, first ? 2 : 16)
         if !shut {
             ForEach(live) { row($0) }
             if !done.isEmpty {
@@ -211,7 +277,7 @@ struct SessionsView: View {
 
     /// Swiped away videos, folded at the very bottom.
     @ViewBuilder
-    private var archivedGroup: some View {
+    private func archivedGroup(_ archived: [Session]) -> some View {
         let open = showArchived || !search.isEmpty
         foldRow(title: "Archived", count: archived.count, open: open) { showArchived.toggle() }
             .padding(.top, 16)
@@ -305,15 +371,31 @@ struct SessionsView: View {
     /// Update and the waiting changes. Both draw nothing when there is none.
     private var foot: some View {
         VStack(spacing: 1) {
-            // Admin only: Ideas' bar, so an idea is one tap away (2026-10-11). Nothing in the public copy.
-            // Not in the Mac's Public view (2026-10-22).
-            if !model.publicView { PrivatePhone.homeBar { tab?.wrappedValue = $0 } }
-            UpdatePill()
-            OutboxBar(outbox: model.outbox)
+            UpdatePill().padding(.horizontal, 10)
+            OutboxBar(outbox: model.outbox).padding(.horizontal, 10)
+            // One bar, never two: the bulb puts Ideas' bar in the field's place (admin only, 2026-10-11).
+            // Nothing of it in the public copy, nor in the Mac's Public view (2026-10-22).
+            if jotting && ideas {
+                HStack(spacing: 4) {
+                    Button { Brand.select(); jotting = false } label: {
+                        Image(systemName: "chevron.left").font(.system(size: 15, weight: .semibold)).foregroundStyle(Palette.muted)
+                            .frame(width: 34, height: 44).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.press).accessibilityLabel("Back to asking Takes")
+                    PrivatePhone.homeBar { tab?.wrappedValue = $0 }
+                }
+                .padding(.leading, 6).padding(.trailing, 10)
+                .transition(.opacity)
+            } else {
+                HomeField(flow: home, examples: true, idea: ideas ? { jotting = true } : nil) { say($0) }
+                    .transition(.opacity)
+            }
         }
-        .padding(.horizontal, 10)
+        .animation(Brand.quick, value: jotting)
         .background(Palette.surface)
     }
+
+    private var ideas: Bool { !model.publicView && model.plugins.contains { $0.id == "ideas" } }
 
     private func footRow(_ title: String, icon: String, hint: String? = nil, _ action: @escaping () -> Void) -> some View {
         Button { Brand.select(); brandOpen = false; action() } label: {
@@ -340,12 +422,16 @@ struct SessionsView: View {
             let s = try await model.newVideo(project: lastProject)
             model.sessions.removeAll { $0.id == s.id }
             model.sessions.insert(s, at: 0)
-            path = [s]
+            path = NavigationPath([s])
         } catch {
             note = error.localizedDescription
         }
     }
 }
+
+/// Home's pages: a question's thread, and a video that opens on the tab the Mac named.
+struct HomeAsk: Hashable {}
+struct HomeOpen: Hashable { var session: Session; var tab: SessionView.Tab }
 
 /// A sidebar row when pressed: the soft well the Mac shows on hover.
 struct RowPress: ButtonStyle {
@@ -441,8 +527,7 @@ struct UpdateChanges: View {
                         Circle().fill(Palette.accent).frame(width: 5, height: 5)
                         VStack(alignment: .leading, spacing: 1) {
                             if !p.area.isEmpty {
-                                Text(p.area.uppercased()).font(.inter(size: 10, .semibold, relativeTo: .caption2))
-                                    .tracking(0.5).foregroundStyle(Palette.faint)
+                                Text(p.area).font(.inter(.caption, .semibold)).foregroundStyle(Palette.muted)
                             }
                             Text(p.headline).font(.inter(.footnote)).foregroundStyle(Palette.ink)
                                 .fixedSize(horizontal: false, vertical: true)

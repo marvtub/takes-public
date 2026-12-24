@@ -1,10 +1,11 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <Scheme
-   LastUpgradeVersion = "1430"
+   LastUpgradeVersion = "1600"
    version = "1.7">
    <BuildAction
       parallelizeBuildables = "YES"
       buildImplicitDependencies = "YES"
+      buildArchitectures = "Automatic"
       runPostActionsOnFailure = "NO">
       <BuildActionEntries>
          <BuildActionEntry
@@ -18,6 +19,20 @@
                BlueprintIdentifier = "E92A33789B26D7DD371B0FD0"
                BuildableName = "TakesPhone.app"
                BlueprintName = "TakesPhone"
+               ReferencedContainer = "container:TakesPhone.xcodeproj">
+            </BuildableReference>
+         </BuildActionEntry>
+         <BuildActionEntry
+            buildForTesting = "YES"
+            buildForRunning = "NO"
+            buildForProfiling = "NO"
+            buildForArchiving = "NO"
+            buildForAnalyzing = "NO">
+            <BuildableReference
+               BuildableIdentifier = "primary"
+               BlueprintIdentifier = "4E73C7D562E8BF6902CF72D9"
+               BuildableName = "TakesPhoneTests.xctest"
+               BlueprintName = "TakesPhoneTests"
                ReferencedContainer = "container:TakesPhone.xcodeproj">
             </BuildableReference>
          </BuildActionEntry>
@@ -53,6 +68,17 @@
          </BuildableReference>
       </MacroExpansion>
       <Testables>
+         <TestableReference
+            skipped = "NO"
+            parallelizable = "NO">
+            <BuildableReference
+               BuildableIdentifier = "primary"
+               BlueprintIdentifier = "4E73C7D562E8BF6902CF72D9"
+               BuildableName = "TakesPhoneTests.xctest"
+               BlueprintName = "TakesPhoneTests"
+               ReferencedContainer = "container:TakesPhone.xcodeproj">
+            </BuildableReference>
+         </TestableReference>
          <TestableReference
             skipped = "NO"
             parallelizable = "NO">

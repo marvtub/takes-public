@@ -200,7 +200,7 @@ struct StylesView: View {
 
     private func projects(_ names: [String]) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("LOOKS ONLY ONE PROJECT HAS").font(.inter(.caption, .semibold)).tracking(0.8).foregroundStyle(Palette.muted)
+            Text("Looks only one project has").font(.inter(.footnote, .semibold)).foregroundStyle(Palette.muted)
                 .padding(.bottom, 4)
             ForEach(names, id: \.self) { p in
                 Button { Brand.select(); opened = .project(p) } label: {

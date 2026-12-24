@@ -61,7 +61,7 @@ struct BoardView: View {
         // Only while the app is on screen, and fast only while sketches are still drawing.
         .task(id: sessionID) {
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(shots.contains { $0.image == nil && $0.error == nil } ? 3 : 10))
+                try? await Task.sleep(for: .seconds(shots.contains { $0.image == nil && $0.error == nil } ? 3 : 20))
                 if scene == .active { await reload() }
             }
         }
@@ -102,7 +102,7 @@ struct BoardView: View {
         let done = shots.filter { takes[$0.id] != nil }.count
         let drawing = shots.filter { $0.image == nil && $0.error == nil }.count
         return HStack(spacing: 6) {
-            Text("\(shots.count) shots").font(.inter(.footnote, .semibold)).foregroundStyle(Palette.ink)
+            Text("\(shots.count) shot\(shots.count == 1 ? "" : "s")").font(.inter(.footnote, .semibold)).foregroundStyle(Palette.ink)
             Text("·").foregroundStyle(Palette.faint)
             Text("about \(Self.clock(shots.reduce(0) { $0 + $1.seconds }))").font(.inter(.footnote)).foregroundStyle(Palette.muted)
             if done > 0 {
@@ -127,8 +127,7 @@ struct BoardView: View {
                         let row = shots.filter { $0.section == key }
                         if !row.isEmpty {
                             VStack(alignment: .leading, spacing: 6) {
-                                Text(title.uppercased()).font(.inter(size: 10, .semibold, relativeTo: .caption2))
-                                    .tracking(0.4).foregroundStyle(Palette.faint)
+                                Text(title.prefix(1).uppercased() + title.dropFirst()).font(.inter(size: 11, .semibold, relativeTo: .caption2)).foregroundStyle(Palette.muted)
                                 HStack(spacing: 6) {
                                     ForEach(row) { shot in
                                         Button { withAnimation(Brand.spring) { picked = shot.id } } label: {
@@ -629,6 +628,12 @@ struct ClipLoop: UIViewRepresentable {
         var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
         let player = AVQueuePlayer()
         var looper: AVPlayerLooper?
+        /// A tab or a page over it takes the view out of the window. It kept playing there, and each
+        /// tile of Effects went on streaming and decoding behind every other screen (2026-12-22).
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window == nil { player.pause() } else { player.play() }
+        }
         private var counted = false
         /// Counts the loops that play with sound, so dictation keeps the audio session for them (2026-11-06).
         func sounding(_ on: Bool) {
@@ -649,7 +654,6 @@ struct ClipLoop: UIViewRepresentable {
         v.sounding(sound)
         AVAudioSession.sharedInstance().use(sound ? .playback : .ambient, sound ? [] : .mixWithOthers)
         v.looper = AVPlayerLooper(player: v.player, templateItem: AVPlayerItem(url: url))
-        v.player.play()
         return v
     }
 

@@ -74,7 +74,29 @@ struct Message: Codable, Identifiable, Hashable {
     var text: String
     var toolID: String?
     var done: Bool
+    /// The step did not work.
+    var failed: Bool? = nil
+
+    /// A line of its own, not a step of the run: a job that ended, or something done on a board (ChatMessage on the Mac).
+    var isNote: Bool { role == .tool && (toolID == "takes-job" || toolID == "takes-action") }
 }
+
+/// A render or another long job of a session, as the Mac's row above the chat box says it (PhoneJob there).
+struct Job: Codable, Hashable, Identifiable {
+    var id: String
+    var icon: String
+    var label: String
+    var line: String
+    var progress: Double?
+    var running: Bool
+    var failed: Bool
+    var stoppable: Bool
+    /// The section of Files its video will show in, and its name there.
+    var folder: String?
+    var title: String?
+}
+
+struct Stopped: Decodable { var queued: [String]? }
 
 struct ContextUse: Codable, Hashable {
     var used: Int
@@ -88,12 +110,23 @@ struct Chat: Codable, Hashable {
     /// Messages waiting on the Mac for the run to end. From a Mac before 2026-10-09: nil.
     var queued: [String]?
 
+    /// Takes quit in the middle of the last reply. Nil from a Mac before 2026-12-22.
+    var cutOff: Bool?
+    /// The Mac lost its connection; the chat goes on by itself.
+    var reconnecting: Bool?
+
     /// Claude runs a /compact: the chat says so instead of "Claude is working" (2026-10-03).
     var compacting: Bool {
         guard running, let last = messages.last(where: { $0.role == .user }) else { return false }
         return last.text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("/compact")
     }
-    var workingLine: String { compacting ? "Compacting the conversation" : "Takes is working" }
+    /// Nil: the running step above says it already.
+    var workingLine: String? {
+        if compacting { return "Compacting the conversation" }
+        guard let last = messages.last else { return "Thinking" }
+        if last.role == .tool && !last.done && !last.isNote { return nil }
+        return last.role == .claude ? "Writing" : "Thinking"
+    }
 }
 
 struct Post: Codable, Hashable {
@@ -210,6 +243,8 @@ struct SessionDetail: Codable, Hashable {
     var publishedOn: [String]? = nil
     /// The session's slides (2026-10-26). Nil from an older Mac or when the session has none.
     var carousel: Carousel? = nil
+    /// Renders and other long jobs. Nil from a Mac before 2026-12-22, or when there is none.
+    var jobs: [Job]? = nil
 }
 
 /// A saved version of the script or a post (the Mac's history sheet).
@@ -514,6 +549,12 @@ struct LiveEvent: Decodable {
     var context: ContextUse?
     /// "view": the Mac's Public view is on (2026-10-22).
     var public_view: Bool?
+    /// "chat": the messages that wait, and how the run stands. Nil from a Mac before 2026-12-22.
+    var queued: [String]?
+    var cutOff: Bool?
+    var reconnecting: Bool?
+    /// "jobs": all of a session's.
+    var jobs: [Job]?
 }
 
 /// What GET /api/update says: empty when nothing waits.
@@ -601,8 +642,10 @@ struct API {
 
     func ping() async throws { _ = try await send(request("/api/ping"), as: [String: String].self) }
 
-    func pair(name: String) async throws -> String {
-        var r = request("/api/pair", method: "POST", json: ["name": name])
+    func pair(name: String, key: String? = nil) async throws -> String {
+        var body = ["name": name]
+        if let key { body["key"] = key }
+        var r = request("/api/pair", method: "POST", json: body)
         r.timeoutInterval = 150
         let c = URLSessionConfiguration.default
         c.timeoutIntervalForRequest = 150
@@ -622,9 +665,19 @@ struct API {
         _ = try await send(request("/api/chat", ["id": id], method: "POST", json: ["text": text]), as: OK.self)
     }
 
-    func stop(_ id: String) async throws { _ = try await send(request("/api/chat/stop", ["id": id], method: "POST"), as: OK.self) }
-    func unqueue(_ id: String, index: Int) async throws {
-        _ = try await send(request("/api/chat/unqueue", ["id": id, "index": String(index)], method: "POST"), as: OK.self)
+    /// Stops the reply. The messages that waited come back, for the box.
+    func stop(_ id: String) async throws -> [String] {
+        try await send(request("/api/chat/stop", ["id": id], method: "POST"), as: Stopped.self).queued ?? []
+    }
+    /// "Continue where Takes stopped".
+    func goOn(_ id: String) async throws { _ = try await send(request("/api/chat/continue", ["id": id], method: "POST"), as: OK.self) }
+    /// action: stop, ask or dismiss.
+    func job(_ id: String, _ job: String, _ action: String) async throws {
+        _ = try await send(request("/api/job", ["id": id], method: "POST", json: ["job": job, "action": action]), as: OK.self)
+    }
+    /// `text`: which message it is. The queue may have moved on since the phone last heard of it.
+    func unqueue(_ id: String, index: Int, text: String) async throws {
+        _ = try await send(request("/api/chat/unqueue", ["id": id, "index": String(index)], method: "POST", json: ["text": text]), as: OK.self)
     }
     func read(_ id: String) async throws { _ = try await send(request("/api/chat/read", ["id": id], method: "POST"), as: OK.self) }
     func cover(_ path: String) async throws { _ = try await send(request("/api/cover", ["path": path], method: "POST"), as: OK.self) }

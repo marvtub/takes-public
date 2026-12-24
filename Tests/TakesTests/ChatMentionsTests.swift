@@ -157,17 +157,12 @@ private struct MentionHost: View {
             host.cacheDisplay(in: host.bounds, to: rep)
             try rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: dir).appending(path: "mention-" + name + ".png"))
         }
-        func until(_ ready: () -> Bool) async {
-            let deadline = Date().addingTimeInterval(10)
-            while !ready() && Date() < deadline {
-                ChatBench.frame(host)
-                await Task.yield()
-            }
-        }
+        func until(_ ready: () -> Bool) async { await waitFor(each: { ChatBench.frame(host) }, ready) }
         await until { win.firstResponder is ChatEditor.Input }
         let ed = try #require(win.firstResponder as? ChatEditor.Input, "no editor")
         ed.insertText("Make the hook card in @", replacementRange: ed.selectedRange())
         await until { !picker.loading(ed.string) }
+        try #require(!picker.loading(ed.string), "the list never loaded")
         try shot("1-open")
         #expect(!picker.rows(ed.string).isEmpty)
         ed.insertText("gre", replacementRange: ed.selectedRange())

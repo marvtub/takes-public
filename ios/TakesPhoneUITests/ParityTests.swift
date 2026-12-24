@@ -5,9 +5,9 @@ import XCTest
 final class ParityTests: XCTestCase {
     var server: String { ProcessInfo.processInfo.environment["TAKES_SERVER"] ?? "http://127.0.0.1:8798" }
 
-    override func setUp() {
-        super.setUp()
-        freshStandin()
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        try freshStandin()
     }
 
     func get(_ path: String) throws -> Data {

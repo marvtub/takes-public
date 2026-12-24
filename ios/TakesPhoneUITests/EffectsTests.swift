@@ -5,9 +5,9 @@ import XCTest
 final class EffectsTests: XCTestCase {
     private var server: String { ProcessInfo.processInfo.environment["TAKES_SERVER"] ?? "http://127.0.0.1:8797" }
 
-    override func setUp() {
-        super.setUp()
-        freshStandin()
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        try freshStandin()
     }
 
     private func get(_ path: String) -> String {
@@ -42,7 +42,7 @@ final class EffectsTests: XCTestCase {
             app.settle()
             shot(app, "effects-1-grid-\(mode)")
             checklist.tap()
-            XCTAssertTrue(app.staticTexts["FITS WHEN"].waitForExistence(timeout: 5))
+            XCTAssertTrue(app.staticTexts["Fits when"].waitForExistence(timeout: 5))
             XCTAssertTrue(app.staticTexts["6 s · Any format · Overlay"].exists)
             app.settle()
             shot(app, "effects-2-details-\(mode)")

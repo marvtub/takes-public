@@ -54,18 +54,38 @@ final class ImageCache: @unchecked Sendable {
         return URLSession(configuration: c)
     }()
 
+    /// Everything seen from a Mac, when it is forgotten.
+    func clear() {
+        cache.removeAllObjects()
+        session.configuration.urlCache?.removeAllCachedResponses()
+    }
+
+    /// The Mac's key goes in the header, never in the address: the disk cache keeps addresses, and
+    /// each picture there had the key in plain text (2026-12-22). A new pairing also keeps the pictures.
+    static func request(_ url: URL) -> URLRequest {
+        guard var c = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let token = c.queryItems?.first(where: { $0.name == "token" })?.value else { return URLRequest(url: url) }
+        c.queryItems = c.queryItems?.filter { $0.name != "token" }
+        var r = URLRequest(url: c.url ?? url)
+        r.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        return r
+    }
+
     func memory(_ url: URL) -> UIImage? { cache.object(forKey: url as NSURL) }
 
     /// The copy on disk first, however old, handed to `early` at once; then the Mac's copy, decoded
     /// only when its bytes differ. Offline, the disk copy stays (2026-10-03, 2026-10-08).
     func load(_ url: URL, maxPixels: CGFloat, early: (@MainActor (UIImage) -> Void)? = nil) async -> UIImage? {
-        let old = try? await session.data(for: URLRequest(url: url, cachePolicy: .returnCacheDataDontLoad))
+        let ask = Self.request(url)
+        var kept = ask
+        kept.cachePolicy = .returnCacheDataDontLoad
+        let old = try? await session.data(for: kept)
         var shown: UIImage?
         if let old, Self.ok(old.1), let img = await decoded(old.0, url, maxPixels) {
             shown = img
             if !Task.isCancelled { await early?(img) }
         }
-        guard let fresh = try? await session.data(from: url), Self.ok(fresh.1) else { return shown }
+        guard let fresh = try? await session.data(for: ask), Self.ok(fresh.1) else { return shown }
         if let old, shown != nil, old.0 == fresh.0 { return shown }
         return await decoded(fresh.0, url, maxPixels) ?? shown
     }

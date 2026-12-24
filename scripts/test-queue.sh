@@ -4,7 +4,21 @@
 #   tree_now      the work tree as a git tree hash (uncommitted and new files too)
 #   passed_mark   remember that a full run passed on a tree
 #   passed_has    did a full run pass on this tree? build.sh install then skips its own run
+#   use_xcode     build with Xcode, not the Command Line Tools, when the Mac has both
 TAKES_CACHE="$HOME/Library/Caches"
+
+# use_xcode: build with Xcode when the Mac is set to the Command Line Tools. In the macOS 27 SDK
+# @State is a macro, and the Command Line Tools do not have its plugin: every view failed to build
+# (2026-12-23). A DEVELOPER_DIR that is set, another Xcode, or a Mac without Xcode stays as it is.
+use_xcode() {
+  local xcode="${1:-/Applications/Xcode.app/Contents/Developer}"
+  [[ -z "${DEVELOPER_DIR:-}" && -d "$xcode" ]] || return 0
+  [[ "$(xcode-select -p 2>/dev/null || true)" == */CommandLineTools* ]] || return 0
+  # Xcode that never opened (no license yet) cannot build: keep the Command Line Tools.
+  DEVELOPER_DIR="$xcode" xcrun swift --version >/dev/null 2>&1 || return 0
+  export DEVELOPER_DIR="$xcode"
+}
+use_xcode
 
 # What a run removes when it ends, however it ends: its queue ticket and its temp folder.
 TAKES_EXIT_PATHS=()

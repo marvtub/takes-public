@@ -4,9 +4,9 @@ import XCTest
 final class StylesTests: XCTestCase {
     private var server: String { ProcessInfo.processInfo.environment["TAKES_SERVER"] ?? "http://127.0.0.1:8797" }
 
-    override func setUp() {
-        super.setUp()
-        freshStandin()
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        try freshStandin()
     }
 
     private func get(_ path: String) -> String {
@@ -75,7 +75,7 @@ final class StylesTests: XCTestCase {
         XCTAssertTrue(get("/test/log").contains("\"Bold\""))
 
         app.buttons["Post"].tap()
-        XCTAssertTrue(app.staticTexts["HOOKS"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Hooks"].waitForExistence(timeout: 5))
         shot(app, "post-dark")
     }
 
@@ -86,7 +86,7 @@ final class StylesTests: XCTestCase {
         XCTAssertTrue(row.waitForExistence(timeout: 15))
         row.tap()
         app.buttons["Post"].tap()
-        XCTAssertTrue(app.staticTexts["HOOKS"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Hooks"].waitForExistence(timeout: 5))
         shot(app, "post-light")
     }
 

@@ -12,6 +12,8 @@ Mac over HTTPS on Tailscale (`API.swift`). The Mac side is `Sources/Takes/Phone.
   (`Panel.swift` for menus and confirms), never stock iOS menus, alerts or cards.
 - **Changes wait when the Mac is away.** `Outbox.swift` keeps them and sends them later.
 - **Face ID guards the token** (`Vault.swift`).
+- **The words for a step are the Mac's own file**: `project.yml` compiles `Sources/Takes/StepWords.swift`
+  into the phone app. Keep that file Foundation only.
 
 ## Build and project
 

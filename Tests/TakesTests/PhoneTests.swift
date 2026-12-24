@@ -87,7 +87,7 @@ struct PhoneHTTPTests {
         try l.start(port: 0)
         defer { l.stop() }
         var port: UInt16 = 0
-        for _ in 0..<100 where port == 0 { try await Task.sleep(for: .milliseconds(20)); port = l.port ?? 0 }
+        await waitFor { port = l.port ?? 0; return port != 0 }
         let base = "http://127.0.0.1:\(port)"
 
         let (json, r1) = try await URLSession.shared.data(from: URL(string: base + "/hello?x=1")!)
@@ -210,7 +210,7 @@ struct PhoneCommentTests {
                                       rect: CGRect(x: 0.1, y: 0.2, width: 0.3, height: 0.4), text: "Logo too small")
         #expect(c.id == "c1" && c.rect == [0.1, 0.2, 0.3, 0.4] && c.frame == "comments/c1.png")
         let frame = s.appending(path: "comments/c1.png")
-        for _ in 0..<100 where !FileManager.default.fileExists(atPath: frame.path) { try await Task.sleep(for: .milliseconds(20)) }
+        await waitFor { FileManager.default.fileExists(atPath: frame.path) }
         #expect(FileManager.default.fileExists(atPath: frame.path))
     }
 

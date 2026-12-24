@@ -13,10 +13,39 @@ extension XCUIElement {
 
     /// Taps the element once it is there and can take the tap.
     func tapWhenReady(timeout: TimeInterval = 10, file: StaticString = #filePath, line: UInt = #line) {
-        XCTAssertTrue(waitForExistence(timeout: timeout), "\(self) never showed", file: file, line: line)
-        _ = wait(for: \.isHittable, toEqual: true, timeout: timeout)
-        tap()
+        switch readyTap(
+            timeout: timeout,
+            waitForExistence: { self.waitForExistence(timeout: $0) },
+            waitForHittable: { self.wait(for: \.isHittable, toEqual: true, timeout: $0) },
+            tap: { self.tap() }
+        ) {
+        case .missing:
+            XCTFail("\(self) never showed", file: file, line: line)
+        case .notHittable:
+            XCTFail("\(self) never became tappable", file: file, line: line)
+        case .tapped:
+            break
+        }
     }
+}
+
+enum ReadyTapResult: Equatable {
+    case missing
+    case notHittable
+    case tapped
+}
+
+/// Keeps a failed wait from falling through to the tap.
+func readyTap(
+    timeout: TimeInterval,
+    waitForExistence: (TimeInterval) -> Bool,
+    waitForHittable: (TimeInterval) -> Bool,
+    tap: () -> Void
+) -> ReadyTapResult {
+    guard waitForExistence(timeout) else { return .missing }
+    guard waitForHittable(timeout) else { return .notHittable }
+    tap()
+    return .tapped
 }
 
 /// Polls a check that lives outside the app (the stand-in's log, the server coming back) until it

@@ -138,6 +138,8 @@ struct JobsTests {
             #expect(JobBoard.line(j, now: now) == "42% · less than a minute left")
             var g = j; g.isGenerate = true; g.progress = nil
             #expect(JobBoard.line(g, now: now) == "Making the clip · 3 min")
+            g.tool = "make_image"
+            #expect(JobBoard.line(g, now: now) == "Making the image · 3 min")
             j.status = .done
             #expect(JobBoard.line(j, now: now) == "Ready")
             j.status = .failed

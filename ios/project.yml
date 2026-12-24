@@ -12,7 +12,8 @@ targets:
   TakesPhone:
     type: application
     platform: iOS
-    sources: [TakesPhone]
+    # The words for each step of a run are the Mac's own file.
+    sources: [TakesPhone, ../Sources/Takes/StepWords.swift]
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: de.marvinaziz.takes.phone

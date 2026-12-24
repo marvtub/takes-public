@@ -82,8 +82,7 @@ import Testing
         #expect(store.assets.isEmpty)
         store.open(docs[1])
         #expect(store.assets.isEmpty)
-        let deadline = ContinuousClock.now + .seconds(15)
-        while store.assets.isEmpty && ContinuousClock.now < deadline { await Task.yield() }
+        await waitFor { !store.assets.isEmpty }
         #expect(store.assets.map(\.name) == ["clip-1.mp4"])
         store.open(docs[0])
         #expect(!store.assets.contains { $0.name == "clip-1.mp4" })
@@ -119,8 +118,7 @@ import Testing
         PostFile.write(.init(text: "Changed", media: nil), to: b)
         queue.scanInBackground(root, changed: [b.path])
         let expected = PostQueue.read(root)
-        let deadline = ContinuousClock.now + .seconds(15)
-        while queue.posts != expected && ContinuousClock.now < deadline { await Task.yield() }
+        await waitFor { queue.posts == expected }
         #expect(queue.posts == expected)
         #expect(queue.posts.count == 2)
     }

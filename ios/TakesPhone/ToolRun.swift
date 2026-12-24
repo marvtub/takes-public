@@ -1,7 +1,7 @@
 import SwiftUI
 
-/// What the chat draws: a message, or a run of tool calls in a row. Runs of three or more fold up,
-/// as on the Mac (ChatItem in Chat.swift). Before, the phone listed every step (2026-10-06).
+/// What the chat draws: a message, or a run of tool calls in a row. A run folds to one line from its
+/// first step, as on the Mac (ChatItem in Chat.swift). A job that ended is a line of its own.
 enum ChatItem: Identifiable, Hashable {
     case message(Message)
     case tools([Message])
@@ -13,7 +13,7 @@ enum ChatItem: Identifiable, Hashable {
         }
     }
 
-    static let foldAt = 3
+    static let foldAt = 1
 
     static func group(_ messages: [Message]) -> [ChatItem] {
         var items: [ChatItem] = []
@@ -23,24 +23,25 @@ enum ChatItem: Identifiable, Hashable {
             run = []
         }
         for m in messages {
-            if m.role == .tool { run.append(m) } else { flush(); items.append(.message(m)) }
+            if m.role == .tool && !m.isNote { run.append(m) } else { flush(); items.append(.message(m)) }
         }
         flush()
         return items
     }
 
-    /// One line for a finished run: "6 steps · Bash, Read".
+    /// One step in plain words (StepWords, the Mac's own): "Reading hook.md", then "Read hook.md".
+    static func words(_ m: Message) -> String {
+        if m.isNote { return m.text }
+        let (tool, detail) = StepWords.split(m.text)
+        let w = StepWords.words(tool, details: detail.map { [$0] } ?? [], count: 1)
+        return m.failed == true ? "\(w.run) did not work" : m.done ? w.done : w.run
+    }
+
+    /// One line for a finished run: the step itself, or "6 steps".
     static func summary(_ tools: [Message]) -> String {
-        var counts: [String: Int] = [:]
-        var order: [String] = []
-        for t in tools {
-            let name = t.text.components(separatedBy: " · ").first ?? t.text
-            if counts[name] == nil { order.append(name) }
-            counts[name, default: 0] += 1
-        }
-        let names = order.enumerated().sorted { (counts[$0.1]!, -$0.0) > (counts[$1.1]!, -$1.0) }.map(\.1)
-        let shown = names.prefix(3).joined(separator: ", ") + (names.count > 3 ? ", …" : "")
-        return "\(tools.count) steps · \(shown)"
+        // The newest that worked: one dead end on the way is not what the run did.
+        guard tools.count > 1, let last = tools.last(where: { $0.failed != true }) ?? tools.last else { return tools.first.map(words) ?? "" }
+        return "\(tools.count) steps · \(words(last))"
     }
 }
 
@@ -48,12 +49,22 @@ enum ChatItem: Identifiable, Hashable {
 /// Only the newest `page` items are drawn: the chat is a plain stack (2026-10-06), so a long
 /// history cost layout on every open and every streamed word. Older ones come a page at a time,
 /// and the chat stays on the message you read (2026-10-08).
-struct ChatItems: View {
+struct ChatItems: View, Equatable {
     let messages: [Message]
     let running: Bool
+    /// What else the bubbles draw from: the session's files, and the messages that wait on the phone.
+    var files: [RemoteFile] = []
+    var waiting: Set<UUID> = []
     let bubble: (Message) -> Bubble
+    /// The first page fills the screen a few times over; laying out 80 made a long chat slow to open (2026-12-22).
+    static let first = 30
     static let page = 80
-    @State private var shown = Self.page
+    @State private var shown = Self.first
+
+    /// Nothing new to draw: typing in the box, or an upload's progress, must not go through the whole chat.
+    nonisolated static func == (a: ChatItems, b: ChatItems) -> Bool {
+        a.running == b.running && a.messages == b.messages && a.files == b.files && a.waiting == b.waiting
+    }
 
     var body: some View {
         let all = ChatItem.group(messages)
@@ -84,31 +95,35 @@ struct ChatItems: View {
     }
 }
 
-/// One tool call: a turning ring while it runs, a tick when done.
+/// One step: a turning ring while it runs, then a tick, or a cross when it did not work.
 struct ToolLine: View {
-    let text: String
-    let done: Bool
+    let message: Message
 
     var body: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 8) {
             ZStack {
-                if done {
-                    Image(systemName: "checkmark").font(.system(size: 9, weight: .bold))
-                        .transition(.scale.combined(with: .opacity))
-                } else {
+                if !message.done {
                     ToolSpinner().transition(.opacity)
+                } else {
+                    Image(systemName: message.failed == true ? "xmark" : "checkmark").font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(message.failed == true ? Palette.warn : Palette.faint)
+                        .transition(.scale.combined(with: .opacity))
                 }
             }
-            .frame(width: 14, height: 14)
-            Text(text).lineLimit(1).truncationMode(.tail)
+            .frame(width: 16, height: 16)
+            Text(ChatItem.words(message)).lineLimit(message.isNote ? 3 : 1).truncationMode(.tail)
+                .foregroundStyle(message.done ? Palette.muted : Palette.ink)
+                .contentTransition(.opacity)
         }
-        .font(.caption.monospaced()).foregroundStyle(Palette.faint)
-        .animation(Brand.quick, value: done)
+        .font(.inter(.footnote, message.done ? .regular : .medium))
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .animation(Brand.quick, value: message.done)
+        .accessibilityElement(children: .combine)
     }
 }
 
-/// Three or more tool calls in a row. While they run, only the newest shows under a count of the
-/// earlier ones; once done, one line. A tap opens the full list.
+/// The steps between two messages. While they run, the newest shows under a count of the earlier
+/// ones; once done, one line. A tap opens the full list.
 struct ToolRun: View {
     let tools: [Message]
     /// The run Takes is still adding to.
@@ -116,26 +131,27 @@ struct ToolRun: View {
     @State private var open = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Button { withAnimation(Brand.quick) { open.toggle() } } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "chevron.right").font(.system(size: 9, weight: .bold))
-                        .rotationEffect(.degrees(open ? 90 : 0))
-                        .frame(width: 14, height: 14)
-                    Text(label).lineLimit(1).truncationMode(.tail)
+        VStack(alignment: .leading, spacing: 8) {
+            if !(running && tools.count == 1) {
+                Button { withAnimation(Brand.quick) { open.toggle() } } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "chevron.right").font(.system(size: 9, weight: .bold)).foregroundStyle(Palette.faint)
+                            .rotationEffect(.degrees(open ? 90 : 0))
+                            .frame(width: 16, height: 16)
+                        Text(label).lineLimit(1).truncationMode(.tail)
+                    }
+                    .font(.inter(.footnote)).foregroundStyle(Palette.muted)
+                    .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
+                    .contentShape(Rectangle())
                 }
-                .font(.caption.monospaced()).foregroundStyle(Palette.faint)
-                .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
-                .contentShape(Rectangle())
+                .buttonStyle(.press)
+                .accessibilityLabel(open ? "Hide the steps" : "Show every step")
+                .accessibilityValue(label)
             }
-            .buttonStyle(.press)
-            .accessibilityLabel(open ? "Hide the steps" : "Show every step")
-            .accessibilityValue(label)
             if open {
-                ForEach(tools) { ToolLine(text: $0.text, done: $0.done) }
+                ForEach(tools) { ToolLine(message: $0) }
             } else if running, let last = tools.last {
-                ToolLine(text: last.text, done: last.done).id(last.id)
-                    .transition(.opacity)
+                ToolLine(message: last).id(last.id).transition(.opacity)
             }
         }
         .animation(Brand.quick, value: tools.count)
@@ -144,20 +160,38 @@ struct ToolRun: View {
     private var running: Bool { active || tools.contains { !$0.done } }
 
     private var label: String {
-        if open { return "\(tools.count) steps" }
-        return running ? "\(tools.count - 1) earlier steps" : ChatItem.summary(tools)
+        if open { return tools.count == 1 ? "1 step" : "\(tools.count) steps" }
+        guard running else { return ChatItem.summary(tools) }
+        return tools.count == 2 ? "1 earlier step" : "\(tools.count - 1) earlier steps"
     }
 }
 
 /// A thin ring that turns, as on the Mac. Driven by the clock (see WorkingDots for why).
-private struct ToolSpinner: View {
+struct ToolSpinner: View {
+    var color = Palette.accent
+    @Environment(\.accessibilityReduceMotion) private var still
+
     var body: some View {
-        TimelineView(.animation) { context in
-            let t = context.date.timeIntervalSinceReferenceDate
+        TimelineView(.animation(minimumInterval: 1 / 30, paused: still)) { context in
+            let t = still ? 0 : context.date.timeIntervalSinceReferenceDate
             Circle().trim(from: 0, to: 0.7)
-                .stroke(Palette.faint, style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
-                .frame(width: 10, height: 10)
+                .stroke(color, style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
+                .frame(width: 11, height: 11)
                 .rotationEffect(.degrees(t.truncatingRemainder(dividingBy: 0.9) / 0.9 * 360))
+        }
+    }
+}
+
+/// "Thinking" under a chat while Takes works, unless its running step says more.
+struct WorkingLine: View {
+    let chat: Chat
+
+    var body: some View {
+        if let line = chat.workingLine {
+            HStack(spacing: 8) { WorkingDots(); Text(line).contentTransition(.opacity) }
+                .font(.inter(.footnote, .medium)).foregroundStyle(Palette.accentInk)
+                .animation(Brand.quick, value: line)
+                .accessibilityElement(children: .combine)
         }
     }
 }

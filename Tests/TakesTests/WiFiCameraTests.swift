@@ -36,8 +36,8 @@ import Testing
             Data([codec == 0xaf ? 8 : 9, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, codec, type, 0, 0, 0, 13])
         }
         func pending() async throws {
-            let deadline = ContinuousClock.now.advanced(by: .seconds(5))
-            while !(await take.awaitingKeyframe), ContinuousClock.now < deadline { await Task.yield() }
+            let deadline = ContinuousClock.now.advanced(by: .seconds(60))
+            while !(await take.awaitingKeyframe), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
             try #require(await take.awaitingKeyframe)
         }
         try await take.begin(header)

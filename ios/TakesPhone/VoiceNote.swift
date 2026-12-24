@@ -23,7 +23,8 @@ final class VoiceNote {
     private var starting = false
     private var startCancelled = false
     private var capture: Capture?
-    private var transcript = ""
+    /// The words so far, while you talk (2026-12-22, as on the Mac).
+    private(set) var transcript = ""
     private var finished = false
     private var waiting: CheckedContinuation<Void, Never>?
 

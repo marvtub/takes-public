@@ -51,6 +51,24 @@ struct PolishShots {
         }
     }
 
+    /// Settings › iPhone with a phone paired, and each thing that can be missing.
+    @Test func phonePage() throws {
+        guard let dir = ProcessInfo.processInfo.environment["TAKES_SNAPSHOT"] else { return }
+        Self.fonts()
+        let now = Date()
+        let phones = [PairedPhone(name: "iPhone", hash: "a", paired: now, seen: now),
+                      PairedPhone(name: "Sam's iPhone", hash: "b", paired: now.addingTimeInterval(-900_000), seen: now.addingTimeInterval(-200_000))]
+        let states: [(String, Tailscale.State, [PairedPhone])] = [
+            ("ready", .ready(address: "https://studio.tail1234.ts.net:8444", login: "sam@example.com"), phones),
+            ("missing", .missing, []), ("signed-out", .signedOut, []), ("no-https", .noHTTPS, [])]
+        for (state, value, list) in states {
+            for (name, scheme, look) in Self.looks {
+                try Self.host(PhonePage(fixed: value, fixedPhones: list).background(Theme.canvas).environment(\.colorScheme, scheme),
+                              CGSize(width: 580, height: 560), look, dir, "iphone-\(state)-\(name)")
+            }
+        }
+    }
+
     @Test func stylesBoard() throws {
         guard let dir = ProcessInfo.processInfo.environment["TAKES_SNAPSHOT"],
               let src = ProcessInfo.processInfo.environment["TAKES_STYLES_SRC"] else { return }

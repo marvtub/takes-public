@@ -123,6 +123,25 @@ extension PhoneServer {
                 c.reset()
                 return .encode(PhoneChat(c))
             }
+        case ("GET", "/api/chat/agent"):
+            guard let s = session(req.query["id"]) else { return .error(404, "No such session") }
+            return await MainActor.run { .encode(PhoneAgents(self.sessionChat(s))) }
+        case ("POST", "/api/chat/agent"):
+            // {"agent"} or {"model"}: the Mac's agent card (AgentCard, 2026-12-22).
+            guard let s = session(req.query["id"]) else { return .error(404, "No such session") }
+            return await MainActor.run {
+                let c = self.sessionChat(s)
+                if let raw = b["agent"] {
+                    guard let a = ChatAgent(rawValue: raw) else { return .error(400, "No such agent") }
+                    guard a.path != nil else { return .error(409, "\(a.name) is not on your Mac.") }
+                    guard !c.running else { return .error(409, "Wait until Takes is done to switch.") }
+                    if a != c.agent { c.switchAgent(to: a) }
+                } else {
+                    guard let m = b["model"], c.agent.models.contains(where: { $0.id == m }) else { return .error(400, "No such model") }
+                    UserDefaults.standard.set(m, forKey: c.agent.modelKey)
+                }
+                return .encode(PhoneAgents(c))
+            }
         default:
             for hook in Plugins.phoneHooks { if let r = await hook.route(req, libraryRoot) { return r } }
             return nil
@@ -242,5 +261,28 @@ extension PhoneServer {
         c.send(SoundsPane.ask(sound, video: video, session: s), title: Store.readMeta(s)?.title ?? s.lastPathComponent, onStage: nil,
                origin: Self.origin(["from": "Sound"]), shown: SoundsPane.isEffect(sound) ? "Add “\(sound.title)”" : "Use “\(sound.title)” as the music")
         return .encode(["ok": true])
+    }
+}
+
+/// Who answers in a chat, and on which model, as the Mac's agent card lists them.
+struct PhoneAgents: Encodable {
+    struct Agent: Encodable { var id: String; var name: String; var here: Bool; var on: Bool }
+    struct Model: Encodable { var id: String; var name: String; var hint: String; var on: Bool }
+    /// "Claude Code · Opus 5.6"
+    var line: String
+    var agents: [Agent]
+    var models: [Model]
+
+    /// pi can know hundreds of models: the one in use and the first few. The Mac has the search.
+    static let most = 8
+
+    @MainActor init(_ c: ClaudeChat) {
+        let agent = c.agent, model = agent.model
+        line = "\(agent.name) · \(model.name)"
+        agents = ChatAgent.allCases.map { Agent(id: $0.rawValue, name: $0.name, here: $0.path != nil, on: $0 == agent) }
+        let all = agent.models
+        let few = Array(all.prefix(Self.most))
+        models = (few.contains(model) ? few : [model] + few.dropLast())
+            .map { Model(id: $0.id, name: $0.name, hint: $0.hint, on: $0 == model) }
     }
 }

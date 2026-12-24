@@ -138,7 +138,7 @@ struct TakesApp: App {
                 Button("Reveal Library in Finder") { app.library.reveal(app.library.root) }
                 Button("Change Library Folder…") { app.chooseLibraryFolder() }
                 Divider()
-                Button("Forget Paired Phones") { app.phone?.forgetAll() }
+                PhoneMenuItem()
             }
         }
         Window("Prompter", id: "prompter") {
@@ -181,6 +181,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ScreenPill.shared.hide()
             return false
         }
+    }
+
+    /// Launch and each return to Takes: the chat header names the exact Claude model (hourly at most).
+    func applicationDidBecomeActive(_ notification: Notification) {
+        MainActor.assumeIsolated { ClaudeModels.refresh() }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {

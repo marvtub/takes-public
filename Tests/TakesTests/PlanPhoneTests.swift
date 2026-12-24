@@ -100,7 +100,7 @@ import Testing
         let root = FileManager.default.temporaryDirectory.appending(path: "planphone-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
         func status(_ r: PhoneResponse) -> Int { if case .json(_, let s) = r { return s }; return 0 }
-        func settle(_ ok: () -> Bool) async { for _ in 0..<40 where !ok() { try? await Task.sleep(for: .milliseconds(50)) } }
+        func settle(_ ok: () -> Bool) async { await waitFor(ok) }
 
         #expect(status(PlanPhone.act(["action": "save", "days": [], "time": "08:02", "platforms": ["linkedin"]], root: root)) == 400)
         #expect(status(PlanPhone.act(["action": "save", "days": ["tue"], "time": "8am", "platforms": ["linkedin"]], root: root)) == 400)

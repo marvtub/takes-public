@@ -82,11 +82,12 @@ import Testing
         #expect(RenderTiles.group(of: "_edit/renders/job-1.mp4") == "edits")
         #expect(RenderTiles.group(of: "edits/launch-v3.mp4") == "edits")
         #expect(RenderTiles.group(of: "generated/clip-v1.mp4") == "generated")
-        // Working files, sounds, pictures and loose files have no tile.
+        #expect(RenderTiles.group(of: "thumbnails/a.png") == "thumbnails")
+        // Working files, sounds and loose files have no tile.
+        #expect(RenderTiles.group(of: "_work/frame.png") == nil)
         #expect(RenderTiles.group(of: "_work/cut-1.mov") == nil)
         #expect(RenderTiles.group(of: "_edit/hook/cut.mov") == nil)
         #expect(RenderTiles.group(of: "voice/take-01.wav") == nil)
-        #expect(RenderTiles.group(of: "thumbnails/a.png") == nil)
         #expect(RenderTiles.group(of: "loose.mp4") == nil)
     }
 
@@ -104,6 +105,26 @@ import Testing
         // The section hides a file the job still writes; a render's own folder is never shown.
         #expect(tiles.map(\.writes) == [[], ["edits/launch-v3.mp4"]])
         #expect(RenderTiles.pending([]).isEmpty)
+    }
+
+    /// An image job names its file only when it is done. Until then its place was a dead tile (2026-12-23).
+    @Test func aModelCallHasATileBeforeItNamesItsFile() {
+        let tiles = RenderTiles.pending([job([], label: "Making image: journal-window", generate: true, started: 1),
+                                         job([], label: "Voiceover: intro", generate: true, started: 2),
+                                         job([], label: "Muse Image 2 · api", generate: true, started: 3),
+                                         job(["generated/hero-v1.png"], status: .done, label: "Making image: hero", generate: true, started: 4)])
+        #expect(tiles.map(\.title) == ["journal-window", "intro", "Muse Image 2 · api"])
+        #expect(tiles.allSatisfy { $0.group == "generated" && $0.word == "Making" && $0.writes.isEmpty })
+    }
+
+    @Test func theEmptyFileThatHoldsAnImagesNameIsNotATile() throws {
+        let fx = try JobFixture()
+        defer { try? FileManager.default.removeItem(at: fx.root) }
+        let dir = fx.session.appending(path: "generated")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try Data().write(to: dir.appending(path: "hero-v2.png"))
+        try Data("x".utf8).write(to: dir.appending(path: "hero-v1.png"))
+        #expect(AssetStore.walk(fx.session, takeFiles: []).filter { $0.group == "generated" }.map(\.name) == ["hero-v1.png"])
     }
 
     @Test func theLineOnTheTileIsOneWord() {
@@ -169,11 +190,19 @@ import Testing
         try fx.job("job-1", ["label": "New version of websites", "outputs": ["_edit/renders/job-1.mp4"], "progress": 0.42, "stage": "Mixing the sound"])
         let runner = try fx.hold("job-1")
         defer { fx.drop(runner) }
+        // An image on its way too, as make_image leaves it: an empty file, and a job that does not name it yet.
+        let stage = NSImage(size: NSSize(width: 160, height: 90), flipped: false) { NSColor.systemTeal.setFill(); $0.fill(); return true }
+        let picture = try #require(stage.tiffRepresentation.flatMap(NSBitmapImageRep.init)?.representation(using: .png, properties: [:]))
+        try fx.job("make-image-1", ["tool": "make_image", "label": "Making image: journal-window", "outputs": [String]()], generate: true)
+        let painter = try fx.hold("make-image-1", generate: true)
+        defer { fx.drop(painter) }
+        for f in ["style-herdr.png", "style-ship.png"] { try picture.write(to: fx.session.appending(path: "generated/" + f)) }
+        fm.createFile(atPath: fx.session.appending(path: "generated/journal-window-v1.png").path, contents: Data())
         let app = AppModel()
         app.jobs.reload(fx.session)
-        #expect(RenderTiles.pending(app.jobs.visible(fx.session)).map(\.word) == ["Mixing"])
+        #expect(RenderTiles.pending(app.jobs.visible(fx.session)).map(\.word).sorted() == ["Making", "Mixing"])
         for (name, dark) in [("light", false), ("dark", true)] {
-            let size = CGSize(width: 900, height: 620)
+            let size = CGSize(width: 900, height: 900)
             let host = NSHostingView(rootView: AssetsPane(doc: SessionDoc(url: fx.session), wide: true).environment(app)
                 .environment(\.colorScheme, dark ? .dark : .light))
             host.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)

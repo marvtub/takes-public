@@ -365,7 +365,10 @@ struct MediaReview: View {
         if file.isImage, image == nil { image = poster }
         if file.isImage {
             Task {
-                if let full = await ImageCache.shared.load(model.api.media(file.path), maxPixels: 2400) { image = full }
+                // A 4K picture is 10 to 20 MB: over the phone network it took many seconds. The Mac sends it
+                // at the size it is drawn in; a small file comes as it is (2026-12-22).
+                let url = file.size > 2_000_000 ? model.api.thumb(file.path, width: 2400) : model.api.media(file.path)
+                if let full = await ImageCache.shared.load(url, maxPixels: 2400) { image = full }
             }
         }
         if let c = await model.comments(sessionID) { comments = c }

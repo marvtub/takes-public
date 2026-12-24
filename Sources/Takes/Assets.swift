@@ -121,6 +121,9 @@ final class AssetStore: ObservableObject {
                   !file.lastPathComponent.hasSuffix(CursorLog.suffix),  // a screen take's cursor log
                   !file.lastPathComponent.hasSuffix(EditRecipe.suffix),  // an edit's recipe
                   !(first == "edits" && EditRecipe.isExport(file.lastPathComponent)) else { continue }  // its export
+            // An image or a voice that a model still makes holds its name with an empty file: it was a dead
+            // tile until the picture came (2026-12-23). Its job has a tile of its own (RenderTile.swift).
+            if first == "generated" && v.fileSize == 0 { continue }
             let take = parts.count == 1 && takeFiles.contains(first)
             let modified = v.contentModificationDate ?? .distantPast
             found.append(Asset(url: file,
@@ -429,7 +432,7 @@ struct AssetsPane: View {
 
     private var empty: some View { AssetsEmpty() }
 
-    /// The videos a running job makes for this session (RenderTile.swift).
+    /// The files a running job makes for this session (RenderTile.swift).
     private var onTheWay: [RenderPending] { RenderTiles.pending(app.jobs.visible(doc.url)) }
 
     /// The sections on screen (2026-11-11): in the scroll view, then the foot under it.
@@ -442,7 +445,7 @@ struct AssetsPane: View {
         case "assets.style": StyleChip(doc: doc, showLink: true)
         case "assets.empty": empty
         case "assets.files":
-            // A video on its way has a tile in its section, also when that section has no file yet (2026-12-19).
+            // A file on its way has a tile in its section, also when that section has no file yet (2026-12-19).
             let coming = onTheWay
             let groups = Dictionary(uniqueKeysWithValues: store.groups.map { ($0.name, $0.assets) })
             let hidden = coming.reduce(into: Set<String>()) { $0.formUnion($1.writes) }

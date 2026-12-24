@@ -289,8 +289,7 @@ extension ChatRunTests {
             let project = doc.url.deletingLastPathComponent()
             let picked = StyleLib.json(StyleLib.project(project).appending(path: "project.json"))["style"] as? String
             #expect(picked == "Cinematic", "the look goes to the project, so every video in it uses it")
-            let end = Date().addingTimeInterval(10)
-            while chat.running && Date() < end { try await Task.sleep(for: .milliseconds(50)) }
+            await waitFor { !chat.running }
             #expect(!chat.running)
             #expect(chat.messages.contains { $0.role == .claude && $0.text == "Your script is in the session." })
         }
@@ -308,8 +307,7 @@ extension ChatRunTests {
             #expect(!chat.messages.contains { $0.role == .user })
             ClaudeChat.claudeOverride = "/usr/bin/false"
             ready()
-            let end = Date().addingTimeInterval(4)
-            while !chat.messages.contains(where: { $0.role == .user }) && Date() < end { try await Task.sleep(for: .milliseconds(100)) }
+            await waitFor { chat.messages.contains { $0.role == .user } }
             #expect(chat.messages.first { $0.role == .user }?.text == Onboarding.ask("A tool I use every day", on: flow.postOn))
         }
 

@@ -62,6 +62,24 @@ struct CodexParseTests {
         #expect(m.map(\.name) == ["GPT-6 Astra", "GPT-6 Sol", "gpt-6-luna"])
     }
 
+    @Test func claudeModelsShowTheirExactVersion() {
+        // From a real run (Claude Code 2.1.357), cut to what Takes reads.
+        let out = #"{"type":"control_response","response":{"subtype":"success","request_id":"models","response":{"models":[{"value":"default","resolvedModel":"claude-opus-5-6","displayName":"Default (recommended)"},{"value":"opus","resolvedModel":"claude-opus-5-6","displayName":"Opus 5.6"},{"value":"sonnet","resolvedModel":"claude-sonnet-5-6","displayName":"Sonnet"},{"value":"claude-opus-5-5","resolvedModel":"claude-opus-5-5","displayName":"Opus 5.5"}]}}}"#
+        let names = ClaudeModels.parse("a warning first\n" + out + "\n")
+        #expect(names == ["opus": "Opus 5.6", "sonnet": "Sonnet 5.6"])
+        #expect(ChatModel.claude(names).map(\.name) == ["Opus 5.6", "Sonnet 5.6", "Haiku"], "No answer for one: its plain name stays")
+        #expect(ChatModel.claude(names).map(\.id) == ["opus", "sonnet", "haiku"], "The CLI still gets the short name")
+        #expect(ClaudeModels.parse("not json").isEmpty)
+        #expect(ClaudeModels.name("claude-haiku-4-5-20251001") == "Haiku 4.5")
+        #expect(ClaudeModels.name("claude-opus-5") == "Opus 5")
+        #expect(ClaudeModels.name("claude-sonnet-4-20250514") == "Sonnet 4")
+        #expect(ClaudeModels.name("my-gateway-model") == nil)
+    }
+
+    @Test func aShortAskReachesACheckOnStdin() {
+        #expect(AgentCheck.run("/bin/cat", [], input: "hello") == "hello")
+    }
+
     @Test func tomlStringsSurviveQuotesAndNewlines() {
         #expect(CodexAdapter.toml("a \"b\"\n\\c\t") == #""a \"b\"\n\\c\t""#)
         #expect(CodexAdapter.toml("\u{1}é") == #""\u0001é""#)

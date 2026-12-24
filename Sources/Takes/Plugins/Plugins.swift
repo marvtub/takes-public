@@ -382,6 +382,8 @@ enum Plugins {
     static func named(_ id: String) -> TakesPlugin? { all.first { $0.id == id } }
     /// An installed plugin whose board chat the phone may open.
     static func chatPlugin(_ id: String) -> TakesPlugin? { named(id).flatMap { $0.chatContext == nil ? nil : $0 } }
+    /// The chats the phone may hear about.
+    static var chatPluginIDs: [String] { all.filter { $0.chatContext != nil }.map(\.id) }
     /// The same, hidden ones too: a board chat's context while Public view hides its board (2026-10-22).
     /// Site stats and Ideas send to their chats in the background.
     static func builtChatPlugin(_ id: String) -> TakesPlugin? {

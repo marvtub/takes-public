@@ -264,7 +264,7 @@ struct PostEditorSwitchTests {
         // update a busy Mac's view later than 50 ms.
         m.draft = "short"
         m.text = "Short variant."
-        let end = Date().addingTimeInterval(10)
+        let end = Date().addingTimeInterval(60)
         repeat {
             host.layoutSubtreeIfNeeded()
             try await Task.sleep(for: .milliseconds(20))

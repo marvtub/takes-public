@@ -917,7 +917,7 @@ struct PlanCommit: View {
 
     private func label(_ title: String, _ hint: String?) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(title.uppercased()).font(.inter(.caption2, .semibold)).tracking(0.6).foregroundStyle(Palette.faint)
+            Text(title).font(.inter(.caption, .semibold)).foregroundStyle(Palette.muted)
             if let hint { Text(hint).font(.inter(.caption)).foregroundStyle(Palette.faint) }
         }
     }

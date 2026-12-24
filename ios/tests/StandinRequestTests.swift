@@ -31,16 +31,45 @@ struct StandinRequestTests {
             precondition(error.code == .networkConnectionLost, "The underlying transport error must survive")
         }
 
+        do {
+            _ = try standinData(
+                server: "https://x.test",
+                path: "/slow",
+                session: session,
+                timeout: 0.01,
+                waitUntilRequestStarts: {
+                    precondition(
+                        StandinRequestURLProtocol.started.wait(timeout: .now() + 5) == .success,
+                        "The stalled request did not start"
+                    )
+                }
+            )
+            preconditionFailure("A stalled request must time out")
+        } catch StandinRequestError.timedOut(let path) {
+            precondition(path == "/slow")
+        }
+        precondition(
+            StandinRequestURLProtocol.cancelled.wait(timeout: .now() + 1) == .success,
+            "A timed-out request must be cancelled"
+        )
+
         print("Stand-in requests: all checks passed")
     }
 }
 
 private final class StandinRequestURLProtocol: URLProtocol, @unchecked Sendable {
+    static let started = DispatchSemaphore(value: 0)
+    static let cancelled = DispatchSemaphore(value: 0)
+
     override class func canInit(with request: URLRequest) -> Bool { true }
 
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
+        if request.url?.path == "/slow" {
+            Self.started.signal()
+            return
+        }
         if request.url?.path == "/transport" {
             client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost))
             return
@@ -57,5 +86,7 @@ private final class StandinRequestURLProtocol: URLProtocol, @unchecked Sendable 
         client?.urlProtocolDidFinishLoading(self)
     }
 
-    override func stopLoading() {}
+    override func stopLoading() {
+        if request.url?.path == "/slow" { Self.cancelled.signal() }
+    }
 }

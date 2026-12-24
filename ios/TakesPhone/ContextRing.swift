@@ -90,8 +90,48 @@ struct ChatTools: View {
     let sessionID: String
     @Binding var open: Bool
     let past: () -> Void
+    /// The Mac's agent card. Nil until the Mac answers, and from a Mac before 2026-12-22.
+    @State private var who: ChatAgents?
+    @State private var agentsOpen = false
+    @State private var modelsOpen = false
 
     var body: some View {
+        if let who {
+            PanelGroup(icon: "person.crop.circle", title: "Agent", detail: who.agents.first(where: \.on)?.name, open: $agentsOpen) {
+                ForEach(who.agents.filter { $0.here || $0.on }) { a in
+                    PanelChoice(title: a.name, checked: a.on) { pick(["agent": a.id], a.on ? nil : "\(a.name) starts a new conversation. The last one is in Past conversations") }
+                }
+                .disabled(live.chat?.running == true)
+            }
+            PanelGroup(icon: "cpu", title: "Model", detail: who.models.first(where: \.on)?.name, open: $modelsOpen) {
+                ForEach(who.models) { m in
+                    PanelChoice(title: m.name, checked: m.on) { pick(["model": m.id], m.on ? nil : "\(m.name) from your next message") }
+                }
+            }
+            PanelDivider()
+        }
+        rows
+            .task {
+                if let d = try? await model.act("/api/chat/agent", ["id": sessionID], nil, method: "GET") {
+                    who = try? API.decoder.decode(ChatAgents.self, from: d)
+                }
+            }
+    }
+
+    private func pick(_ body: [String: String], _ said: String?) {
+        guard let said else { return }
+        Task {
+            do {
+                let d = try await model.act("/api/chat/agent", ["id": sessionID], body)
+                who = try? API.decoder.decode(ChatAgents.self, from: d)
+                model.toast = said
+                if body["agent"] != nil { await model.loadChat(sessionID) }
+                close()
+            } catch { model.toast = error.localizedDescription }
+        }
+    }
+
+    @ViewBuilder private var rows: some View {
         let has = live.chat?.messages.isEmpty == false
         PanelRow(icon: "square.and.pencil", title: "New conversation", enabled: has) {
             close()
@@ -112,6 +152,14 @@ struct ChatTools: View {
     }
 
     private func close() { withAnimation(Brand.quick) { open = false } }
+}
+
+/// Who answers in the chat, and on which model (PhoneAgents on the Mac).
+struct ChatAgents: Decodable {
+    struct Agent: Decodable, Identifiable { var id: String; var name: String; var here: Bool; var on: Bool }
+    struct Model: Decodable, Identifiable { var id: String; var name: String; var on: Bool }
+    var agents: [Agent]
+    var models: [Model]
 }
 
 struct PastChat: Codable, Hashable, Identifiable {

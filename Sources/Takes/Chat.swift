@@ -755,12 +755,13 @@ final class ClaudeChat {
     var stoppedByYou: Bool { stopped }
 
     /// Display earlier Home turns only in an empty thread. Send just once, with the transcript as background.
-    func sendFromHome(_ message: String, title: String, shown: String?, history: HomeConversation?) {
+    /// `origin`: from the phone's Home (Phone.origin).
+    func sendFromHome(_ message: String, title: String, shown: String?, history: HomeConversation?, origin: String? = nil) {
         if let history, !running, messages.isEmpty {
             messages = history.messages
         }
         if !running, exePath == nil, let shown { append(ChatMessage(role: .user, text: shown)) }
-        send(message, title: title, onStage: nil, shown: shown, fromHome: true)
+        send(message, title: title, onStage: nil, origin: origin, shown: shown, fromHome: true)
     }
 
     /// `now`: stop the run and go on with this message (steer). Otherwise it waits its turn.
@@ -1261,6 +1262,13 @@ final class ClaudeChat {
         }
         end(process)
         heal(force: true)
+    }
+
+    /// Stop from the phone: the messages that waited go back into its box, as the Mac's Stop does with its own.
+    func stopKeepingQueue() -> [String] {
+        let waiting = queued.map(CopilotAsk.shown)
+        stop()
+        return waiting
     }
 
     /// Stop the CLI and the exact process tree it started. Children may hold our pipes or ignore
@@ -3159,22 +3167,19 @@ struct ChatTranscript: View {
                 .frame(maxWidth: .infinity)
             }
             let list = Array(items)
-            let lastUser = list.lastIndex { if case .message(let m) = $0 { m.role == .user } else { false } }
             ForEach(Array(list.enumerated()), id: \.element.id) { i, item in
                 Group {
                     switch item {
                     case .message(let m): ChatBubble(message: m).equatable()
                     case .tools(let t):
                         StepTimeline(tools: t, active: running && i == list.count - 1,
-                                     latest: lastUser.map { $0 < i } ?? true,
                                      end: i + 1 < list.count ? Self.start(list[i + 1]) : nil)
                     }
                 }
                 .transition(.opacity.combined(with: .offset(y: 6)))
             }
-            // The timeline says it works: the mascot shows only between a reply and the next step.
-            if running, messages.last.map({ $0.role != .claude || $0.done }) ?? true,
-               !(list.last.map { if case .tools = $0 { true } else { false } } ?? false) {
+            // The mascot stays under the steps while Takes works (2026-12-23). A reply that streams in shows it by itself.
+            if running, messages.last.map({ $0.role != .claude || $0.done }) ?? true {
                 Working(mood: mood).transition(.opacity)
             }
         }
@@ -3395,7 +3400,7 @@ private struct ChatBubble: View, Equatable {
         case .tool where message.isActionNote:
             ActionNoteLine(message: message)
         case .tool:
-            StepTimeline(tools: [message], active: false, latest: false, end: nil)
+            StepTimeline(tools: [message], active: false, end: nil)
         case .error:
             Text(message.text).font(Theme.sans(12.5)).foregroundStyle(Theme.accentInk)
                 .textSelection(.enabled)

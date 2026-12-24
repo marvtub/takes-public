@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import SwiftUI
 import UIKit
@@ -21,6 +22,8 @@ final class Model: ObservableObject {
     /// The chat on screen, kept live by the event stream. Its own object: a streaming reply
     /// redraws the chat, not every screen that reads the model.
     let live = LiveChat()
+    /// A session whose render just ended.
+    let jobEnded = PassthroughSubject<String, Never>()
     var chat: Chat? { live.chat }
     var chatID: String? {
         get { live.id }
@@ -109,9 +112,22 @@ final class Model: ObservableObject {
 
     // MARK: Pair and unlock
 
-    func pair() async {
+    /// A code opened from the iPhone's Camera, until you say yes (PairView).
+    @Published var invited: PairLink?
+
+    func opened(by url: URL) {
+        guard let link = PairLink.read(url.absoluteString) else { return }
+        guard phase == .pairing else { toast = "This iPhone is connected to a Mac already. Forget it in Settings first."; return }
+        error = nil
+        invited = link
+    }
+
+    /// `link`: the code from the Mac, which needs no Allow click there. Nil: the typed address.
+    func pair(_ link: PairLink? = nil) async {
         let attempt = UUID()
         pairAttempt = attempt
+        if let link { server = link.server }
+        else if let whole = ServerAddress.url(server)?.absoluteString, whole != server { server = whole }
         let address = server
         func current() -> Bool { pairAttempt == attempt && server == address && !Task.isCancelled }
         error = nil
@@ -124,13 +140,14 @@ final class Model: ObservableObject {
             try await pairingAPI.ping()
         } catch {
             guard current() else { return }
-            self.error = "Can't reach the Mac at \(address). Is Tailscale on, and Takes open? (\(error.localizedDescription))"
+            self.error = PairProblem.say(error)
             return
         }
         guard current() else { return }
         do {
-            let t = try await pairingAPI.pair(name: UIDevice.current.name)
+            let t = try await pairingAPI.pair(name: UIDevice.current.name, key: link?.key)
             guard current() else { return }
+            invited = nil
             try Vault.save(t)
             pairingID = UUID().uuidString
             UserDefaults.standard.set(pairingID, forKey: "outboxPairingID")
@@ -143,7 +160,7 @@ final class Model: ObservableObject {
             await refresh()
         } catch {
             guard current() else { return }
-            self.error = error.localizedDescription
+            self.error = PairProblem.say(error)
         }
     }
 
@@ -160,6 +177,11 @@ final class Model: ObservableObject {
     }
 
     func unpair() {
+        // Tell the Mac too, so this phone's key stops working there (2026-12-22). No answer: it goes here all the same.
+        if token != nil {
+            let r = api.request("/api/unpair", method: "POST", json: [String: String]())
+            Task.detached { _ = try? await URLSession.shared.data(for: r) }
+        }
         pairAttempt = UUID()
         pairingID = nil
         UserDefaults.standard.removeObject(forKey: "outboxPairingID")
@@ -167,10 +189,12 @@ final class Model: ObservableObject {
         connected = false
         Vault.delete()
         Cache.clear()
+        ImageCache.shared.clear()
         UserDefaults.standard.removeObject(forKey: "prefetchedAt")
         token = nil
         stream?.cancel()
         sessions = []
+        live.jobs = [:]
         opened = false
         phase = .pairing
     }
@@ -229,9 +253,19 @@ final class Model: ObservableObject {
         }
     }
 
+    /// The Mac installed this copy (ios/install.sh). One from TestFlight or the App Store carries no
+    /// profile: Apple updates it, and an own update button there breaks rule 2.5.2 (2026-12-22).
+    static let fromTheMac: Bool = {
+        #if targetEnvironment(simulator)
+        true
+        #else
+        Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision") != nil
+        #endif
+    }()
+
     /// Asks the Mac whether a new build of this app waits. An older Mac Takes answers 404: nothing.
     func checkUpdate() async {
-        guard phase == .open, let u = try? await api.appUpdate() else { return }
+        guard phase == .open, Self.fromTheMac, let u = try? await api.appUpdate() else { return }
         let next = u.stamp == nil && u.renew == nil ? nil : u
         if next != update { update = next }
         if updating, u.installing != true { updating = false }
@@ -319,6 +353,10 @@ final class Model: ObservableObject {
             guard id == chatID, var c = live.chat else { return }
             c.running = ev.running ?? c.running
             if let ctx = ev.context { c.context = ctx }
+            // The list of waiting messages stayed old until the chat was opened again (2026-12-22).
+            if let q = ev.queued { c.queued = q }
+            if let cut = ev.cutOff { c.cutOff = cut }
+            if let r = ev.reconnecting { c.reconnecting = r }
             for m in ev.tail ?? [] {
                 if let i = c.messages.lastIndex(where: { $0.id == m.id }) {
                     if c.messages[i] != m { c.messages[i] = m }
@@ -339,6 +377,12 @@ final class Model: ObservableObject {
                 loadingChat.insert(id)
                 Task { await self.loadChat(id); self.loadingChat.remove(id) }
             }
+        case "jobs":
+            guard let id = ev.id, let jobs = ev.jobs, live.jobs[id] ?? [] != jobs else { return }
+            // One ended: its file is there now, and the session on screen loads it.
+            let ended = (live.jobs[id] ?? []).contains { old in old.running && !jobs.contains { $0.id == old.id && $0.running } }
+            live.jobs[id] = jobs
+            if ended { jobEnded.send(id) }
         case "beat":
             // Every 20 s: a chat on screen that says Claude works asks the Mac again. The Mac
             // settles a run whose process is gone, so "working" cannot stay for good (2026-10-03).
@@ -603,12 +647,15 @@ final class Model: ObservableObject {
     /// Trash, rename, move, clean voice: these change folders, so they never wait offline.
     /// Returns the Mac's answer, or throws with what to tell the user.
     @discardableResult
-    func act(_ path: String, _ query: [String: String] = [:], _ json: [String: Any]? = nil, method: String = "POST") async throws -> Data {
+    func act(_ path: String, _ query: [String: String] = [:], _ json: [String: Any]? = nil, method: String = "POST",
+             wait: TimeInterval? = nil) async throws -> Data {
         guard connected else { throw APIError(status: 0, message: "The Mac is away. Try again when it answers.") }
         var q = query
         if let id = q["id"] { q["id"] = resolve(id) }
         do {
-            return try await api.raw(api.request(path, q, method: method, json: json ?? (method == "POST" ? [:] : nil)))
+            var r = api.request(path, q, method: method, json: json ?? (method == "POST" ? [:] : nil))
+            if let wait { r.timeoutInterval = wait }
+            return try await api.raw(r)
         } catch let e as APIError {
             throw e
         } catch {
@@ -717,10 +764,13 @@ final class Model: ObservableObject {
         UserDefaults.standard.set(stamps.filter { keep.contains($0.key) }, forKey: "prefetchedAt")
         // Comments and Performance: only where those boards show. Both at once.
         guard Features.socialBoards else { return }
+        // In order with the screens' own loads: a slow answer to this one replaced a newer copy, and
+        // offline the phone showed a comment draft that was changed since (2026-12-22).
+        let order = CacheWrites.begin()
         async let copilot = try? await api.copilotData()
         async let performance = try? await api.performanceData()
-        if let raw = await copilot { Cache.saveData(raw, "copilot") }
-        if let raw = await performance { Cache.saveData(raw, "performance") }
+        if let raw = await copilot { await CacheWrites.shared.saveData(raw, "copilot", generation: order) }
+        if let raw = await performance { await CacheWrites.shared.saveData(raw, "performance", generation: order) }
     }
 
     /// The session's comments: the Mac's, or the last copy, with the waiting changes on top.
@@ -839,6 +889,8 @@ final class Model: ObservableObject {
 final class LiveChat: ObservableObject {
     @Published var chat: Chat?
     @Published var id: String?
+    /// What runs in each session (renders and other long jobs), from the event stream.
+    @Published var jobs: [String: [Job]] = [:]
 }
 
 // MARK: - Cache

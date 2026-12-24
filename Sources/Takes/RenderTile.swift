@@ -1,5 +1,5 @@
-// The tile for a video that Takes makes right now (2026-12-19). While a job runs, it stands first in
-// its section on the Assets tab, so the place where the new video will show is not empty: a field of
+// The tile for a video, picture or sound that Takes makes right now (2026-12-19; pictures and sounds 2026-12-23). While a job runs, it stands first in
+// its section on the Assets tab, so the place where the new file will show is not empty: a field of
 // points with one slow wave of light, one word for what the job does, and how far it is.
 import SwiftUI
 
@@ -111,7 +111,7 @@ struct RenderWaveField: View {
     }
 }
 
-/// A video on its way: what the Assets tab knows about it from its job.
+/// A file on its way: what the Assets tab knows about it from its job.
 struct RenderPending: Identifiable, Equatable {
     /// The job's key.
     let id: String
@@ -127,11 +127,11 @@ struct RenderPending: Identifiable, Equatable {
 }
 
 enum RenderTiles {
-    static let videoTypes: Set<String> = ["mp4", "mov", "m4v", "webm"]
+    static let types: Set<String> = ["mp4", "mov", "m4v", "webm", "png", "jpg", "jpeg", "webp", "gif"]
 
-    /// The section a job's video will show in, or nil when it shows in none.
+    /// The section a job's video or picture will show in, or nil when it shows in none.
     static func group(of output: String) -> String? {
-        guard videoTypes.contains((output as NSString).pathExtension.lowercased()) else { return nil }
+        guard types.contains((output as NSString).pathExtension.lowercased()) else { return nil }
         let parts = output.split(separator: "/").map(String.init)
         guard parts.count > 1, let first = parts.first else { return nil }
         // A render is in _edit/renders until Takes has checked it. Then it becomes the next version in edits/.
@@ -150,15 +150,24 @@ enum RenderTiles {
         return job.isGenerate ? "Making" : "Rendering"
     }
 
-    /// One tile for each job that runs and makes a video for a section, oldest first.
+    /// The name a model call's file will get: "Making image: hero" is "hero". The job knows its file only at the end.
+    static func name(_ label: String) -> String {
+        for start in ["Making image: ", "Voiceover: ", "Making SFX: "] where label.hasPrefix(start) {
+            return String(label.dropFirst(start.count))
+        }
+        return label
+    }
+
+    /// One tile for each job that runs and makes a file for a section, oldest first. A model call (an image,
+    /// a clip, a voice-over, a sound) always lands in generated/, also before its job names the file (2026-12-23).
     static func pending(_ jobs: [Job]) -> [RenderPending] {
         jobs.filter(\.status.live).sorted { ($0.started ?? .distantPast) < ($1.started ?? .distantPast) }.compactMap { j in
-            guard let group = j.outputs.lazy.compactMap(Self.group(of:)).first else { return nil }
+            guard let group = j.isGenerate ? "generated" : j.outputs.lazy.compactMap(Self.group(of:)).first else { return nil }
             let progress = j.progress.flatMap { $0 > 0 ? min(1, $0) : nil }
             // A file that goes straight to edits/ has its name already; a render gets its version number when Takes saves it.
             let named = j.outputs.first { $0.hasPrefix("edits/") && Self.group(of: $0) != nil }
                 .map { (($0 as NSString).lastPathComponent as NSString).deletingPathExtension }
-            return RenderPending(id: j.key, group: group, title: named ?? j.label, word: word(j), progress: progress,
+            return RenderPending(id: j.key, group: group, title: named ?? name(j.label), word: word(j), progress: progress,
                                  writes: Set(j.outputs.filter { !$0.hasPrefix("_") }))
         }
     }
@@ -211,7 +220,7 @@ struct RenderTile: View {
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(pending.title). \(pending.word)\(pending.progress.map { ", \(Int(($0 * 100).rounded())) percent" } ?? "")")
-        .help("Takes makes this video now. It shows here when it is ready.")
+        .help("Takes makes this now. It shows here when it is ready.")
     }
 
     /// The word starts at the left and the number ends at the right, each in its own fixed place, over a thin line of

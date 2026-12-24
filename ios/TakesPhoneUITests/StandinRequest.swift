@@ -51,12 +51,13 @@ func standinData(
     server: String,
     path: String,
     session: URLSession = .shared,
-    timeout: TimeInterval = 10
+    timeout: TimeInterval = 10,
+    waitUntilRequestStarts: (() -> Void)? = nil
 ) throws -> Data {
     guard let url = URL(string: server + path) else { throw StandinRequestError.invalidURL(server + path) }
     let done = DispatchSemaphore(value: 0)
     let result = StandinRequestResult()
-    session.dataTask(with: url) { data, response, error in
+    let task = session.dataTask(with: url) { data, response, error in
         let answer: Result<Data, Error>
         if let error {
             answer = .failure(error)
@@ -78,8 +79,13 @@ func standinData(
         }
         result.set(answer)
         done.signal()
-    }.resume()
-    guard done.wait(timeout: .now() + timeout) == .success else { throw StandinRequestError.timedOut(path) }
+    }
+    task.resume()
+    waitUntilRequestStarts?()
+    guard done.wait(timeout: .now() + timeout) == .success else {
+        task.cancel()
+        throw StandinRequestError.timedOut(path)
+    }
     guard let answer = result.value else { throw StandinRequestError.missingResponse(path) }
     return try answer.get()
 }

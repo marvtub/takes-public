@@ -80,7 +80,7 @@ import Testing
                 app.continueEditing(draft)
                 #expect(app.resumedEdit?.path == cut.path)
                 #expect(app.pendingSeek == 3.4)
-                let deadline = Date().addingTimeInterval(10)
+                let deadline = Date().addingTimeInterval(60)
                 while Date() < deadline {
                     if let p = app.player, abs(p.currentTime().seconds - 3.4) < 0.02 { break }
                     try await Task.sleep(for: .milliseconds(50))

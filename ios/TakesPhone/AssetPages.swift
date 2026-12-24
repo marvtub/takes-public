@@ -81,7 +81,7 @@ struct BrollPage: View {
                 model.toast = e
                 return
             }
-            model.toast = c.added ? "Removed from this session" : "Added to this session's broll/"
+            model.toast = c.added ? "Removed from this session" : "Added to this session"
             await load()
         }
     }
@@ -153,7 +153,7 @@ struct SoundPage: View {
     }
 
     private func heading(_ t: String) -> some View {
-        Text(t.uppercased()).font(.inter(.caption, .semibold)).tracking(0.8).foregroundStyle(Palette.muted).padding(.bottom, 8)
+        Text(t).font(.inter(.footnote, .semibold)).foregroundStyle(Palette.muted).padding(.bottom, 8)
     }
 
     private var library: some View {

@@ -5,12 +5,19 @@ import Foundation
 
 private actor FakeAPI {
     private var waiters: [Int: CheckedContinuation<Int, Never>] = [:]
+    private var registrationWaiters: [Int: [CheckedContinuation<Void, Never>]] = [:]
 
     func value(for request: Int) async -> Int {
-        await withCheckedContinuation { waiters[request] = $0 }
+        await withCheckedContinuation {
+            waiters[request] = $0
+            registrationWaiters.removeValue(forKey: request)?.forEach { $0.resume() }
+        }
     }
 
-    func waiting(for request: Int) -> Bool { waiters[request] != nil }
+    func waitUntilRegistered(_ request: Int) async {
+        guard waiters[request] == nil else { return }
+        await withCheckedContinuation { registrationWaiters[request, default: []].append($0) }
+    }
 
     func finish(_ request: Int, with value: Int) {
         waiters.removeValue(forKey: request)?.resume(returning: value)
@@ -67,14 +74,6 @@ private struct Prefetcher {
     }
 }
 
-private func waitUntil(timeout: TimeInterval = 5, _ condition: @escaping () async -> Bool) async {
-    let deadline = Date().addingTimeInterval(timeout)
-    while !(await condition()) {
-        precondition(Date() < deadline, "Timed out waiting for asynchronous test state")
-        await Task.yield()
-    }
-}
-
 @main
 struct LatestRefreshTests {
     static func main() async {
@@ -98,9 +97,9 @@ struct LatestRefreshTests {
         let api = FakeAPI()
         let loader = Loader()
         let old = Task { await loader.load(1, from: api) }
-        await waitUntil { await api.waiting(for: 1) }
+        await api.waitUntilRegistered(1)
         let new = Task { await loader.load(2, from: api) }
-        await waitUntil { await api.waiting(for: 2) }
+        await api.waitUntilRegistered(2)
 
         await api.finish(2, with: 2)
         await new.value
@@ -116,10 +115,10 @@ struct LatestRefreshTests {
         Cache.reset()
         let api = FakeAPI()
         let prefetch = Task { await Prefetcher().load(1, from: api) }
-        await waitUntil { await api.waiting(for: 1) }
+        await api.waitUntilRegistered(1)
         let loader = Loader(key: "session-prefetch")
         let screen = Task { await loader.load(2, from: api) }
-        await waitUntil { await api.waiting(for: 2) }
+        await api.waitUntilRegistered(2)
 
         await api.finish(2, with: 2)
         await screen.value

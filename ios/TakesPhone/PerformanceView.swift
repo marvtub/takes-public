@@ -61,6 +61,8 @@ struct PerformanceView: View {
         .toolbar(.hidden, for: .navigationBar)
         .refreshable { await load() }
         .withTabBar()
+        // Published from Takes opens its video. Nothing did before: only the videos list had this (2026-12-22).
+        .navigationDestination(for: Session.self) { SessionView(session: $0) }
         .navigationDestination(isPresented: $chatOpen) {
             BoardChatView(id: Self.chatID, title: "Performance",
                           empty: "Ask about your numbers, or tap Update to have Takes refresh them on the Mac.")
@@ -75,10 +77,12 @@ struct PerformanceView: View {
     }
 
     private func load() async {
+        let order = CacheWrites.begin()
         do {
             let raw = try await model.api.performanceData()
-            data = try API.decoder.decode(Performance.self, from: raw)
-            Task.detached(priority: .utility) { Cache.saveData(raw, "performance") }
+            // A year of posts: read off the main thread, or the page stops while it opens.
+            data = try await Task.detached(priority: .userInitiated) { try API.decoder.decode(Performance.self, from: raw) }.value
+            Task { await CacheWrites.shared.saveData(raw, "performance", generation: order) }
             failed = nil
         } catch {
             if data == nil { failed = error.localizedDescription }

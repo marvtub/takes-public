@@ -16,10 +16,16 @@
 	<key>UISupportedInterfaceOrientations</key>
 	<array><string>UIInterfaceOrientationPortrait</string><string>UIInterfaceOrientationLandscapeLeft</string><string>UIInterfaceOrientationLandscapeRight</string></array>
 	<key>UIApplicationSupportsIndirectInputEvents</key><true/>
-	<key>NSCameraUsageDescription</key><string>Takes records your takes with the camera.</string>
-	<key>NSMicrophoneUsageDescription</key><string>Takes records your voice with each take.</string>
-	<key>NSFaceIDUsageDescription</key><string>Face ID keeps your Takes sessions and Claude locked.</string>
-	<key>NSSpeechRecognitionUsageDescription</key><string>Takes listens on the iPhone: the script follows what you say, and voice messages to Claude become text.</string>
+	<key>NSCameraUsageDescription</key><string>Takes records your takes with the camera, and scans the code that connects this iPhone to your Mac.</string>
+	<key>NSMicrophoneUsageDescription</key><string>Takes records your voice with each take, and hears the messages you speak.</string>
+	<key>NSFaceIDUsageDescription</key><string>Face ID keeps your videos and chats locked.</string>
+	<key>NSSpeechRecognitionUsageDescription</key><string>Takes turns what you say into words: the script follows your voice, and spoken messages become text. Apple may process the sound of a spoken message.</string>
+	<key>ITSAppUsesNonExemptEncryption</key><false/>
+	<key>CFBundleURLTypes</key>
+	<array><dict>
+		<key>CFBundleURLName</key><string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+		<key>CFBundleURLSchemes</key><array><string>takes-phone</string></array>
+	</dict></array>
 	<key>NSPhotoLibraryAddUsageDescription</key><string>Takes can save edits to your photos.</string>
 </dict>
 </plist>

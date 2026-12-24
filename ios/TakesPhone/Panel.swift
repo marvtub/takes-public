@@ -63,6 +63,7 @@ struct PanelRow: View {
 struct PanelGroup<Content: View>: View {
     let icon: String
     let title: String
+    var detail: String? = nil
     @Binding var open: Bool
     @ViewBuilder var content: () -> Content
 
@@ -73,6 +74,7 @@ struct PanelGroup<Content: View>: View {
                     Image(systemName: icon).font(.system(size: 14, weight: .medium)).foregroundStyle(Palette.muted).frame(width: 20)
                     Text(title).font(.inter(.callout)).foregroundStyle(Palette.ink)
                     Spacer(minLength: 0)
+                    if let detail { Text(detail).font(.inter(.footnote)).foregroundStyle(Palette.muted).lineLimit(1) }
                     Image(systemName: "chevron.right").font(.system(size: 10, weight: .bold)).foregroundStyle(Palette.faint)
                         .rotationEffect(.degrees(open ? 90 : 0))
                 }

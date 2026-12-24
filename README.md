@@ -61,7 +61,7 @@ It installs Takes, ffmpeg and Apple's developer tools, then opens Takes. Takes w
 
 Your videos, takes, storyboards and posts, from anywhere. Ask Takes from the phone too. Record a take on the phone and it lands in the session on your Mac. The phone reaches your Mac over [Tailscale](https://tailscale.com); nothing goes through a server of ours.
 
-To install it you need Xcode and an Apple ID: `TAKES_TEAM=<team id> ios/install.sh`. With a free Apple ID, install it again every 7 days.
+To install it you need Xcode and an Apple ID: `TAKES_TEAM=<team id> ios/install.sh`. With a free Apple ID, install it again every 7 days. Then open Settings > iPhone on your Mac, turn it on, and scan the code with the app.
 
 ## How it works
 

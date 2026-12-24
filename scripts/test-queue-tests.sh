@@ -137,3 +137,23 @@ wait "$A_PID"
 A_PID=""
 wait "$B_PID"
 B_PID=""
+
+# use_xcode: Xcode replaces only the Command Line Tools, and only when it works.
+mkdir -p "$ROOT/bin" "$ROOT/Xcode"
+printf '#!/bin/bash\necho "$FAKE_SELECTED"\n' > "$ROOT/bin/xcode-select"
+printf '#!/bin/bash\nexit "${FAKE_XCRUN:-0}"\n' > "$ROOT/bin/xcrun"
+chmod +x "$ROOT/bin/xcode-select" "$ROOT/bin/xcrun"
+CLT=/Library/Developer/CommandLineTools
+picked() {  # picked SELECTED DEVELOPER_DIR XCRUN_EXIT XCODE_FOLDER
+  env PATH="$ROOT/bin:$PATH" FAKE_SELECTED="$1" DEVELOPER_DIR="$2" FAKE_XCRUN="$3" bash -c '
+    set -euo pipefail
+    dir="$DEVELOPER_DIR"; source "$1"; DEVELOPER_DIR="$dir"
+    use_xcode "$2"
+    echo "$DEVELOPER_DIR"' bash "$SCRIPT" "$4"
+}
+same() { [[ "$2" == "$3" ]] || { echo "use_xcode, $1: got \"$2\", not \"$3\"" >&2; exit 1; }; }
+same "Command Line Tools and Xcode" "$(picked "$CLT" "" 0 "$ROOT/Xcode")" "$ROOT/Xcode"
+same "no Xcode" "$(picked "$CLT" "" 0 "$ROOT/none")" ""
+same "Xcode that cannot run" "$(picked "$CLT" "" 1 "$ROOT/Xcode")" ""
+same "another Xcode is selected" "$(picked /Applications/Xcode-beta.app/Contents/Developer "" 0 "$ROOT/Xcode")" ""
+same "DEVELOPER_DIR is set" "$(picked "$CLT" /mine 0 "$ROOT/Xcode")" /mine

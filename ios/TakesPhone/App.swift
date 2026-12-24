@@ -28,6 +28,7 @@ struct TakesPhoneApp: App {
                 .foregroundStyle(Palette.ink)
                 .preferredColorScheme(Look.shared.mode.scheme)
                 .onAppear { delegate.model = model }
+                .onOpenURL { model.opened(by: $0) }
         }
         .onChange(of: scene) { _, p in model.scene(p) }
     }
@@ -212,55 +213,7 @@ private struct TabBarInset: ViewModifier {
     }
 }
 
-// MARK: - Pair and lock
-
-struct PairView: View {
-    @EnvironmentObject var model: Model
-    @State private var waiting = false
-
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                Image("Mascot").resizable().scaledToFit().frame(width: 84, height: 84)
-                    .shadow(color: Palette.shadow, radius: 10, y: 6)
-                    .padding(.top, 60)
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Connect to Takes").font(.nunito(size: 34, heavy: true, relativeTo: .largeTitle))
-                    Text("Your Mac runs Takes. This phone reaches it over Tailscale, only from your own devices.")
-                        .font(.inter(.callout)).foregroundStyle(Palette.muted)
-                }
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Mac address").font(.inter(.footnote, .semibold)).foregroundStyle(Palette.muted)
-                    TextField("https://…ts.net:8444", text: $model.server)
-                        .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
-                        .font(.inter(.callout))
-                        .padding(.horizontal, 16).frame(height: 50)
-                        .background(Palette.paper, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Palette.border))
-                }
-                if waiting {
-                    HStack(spacing: 10) {
-                        WorkingDots()
-                        Text("Click **Allow** in Takes on your Mac.").font(.inter(.callout))
-                    }
-                    .transition(.opacity)
-                }
-                if let e = model.error { Text(e).font(.inter(.footnote)).foregroundStyle(Palette.danger) }
-                Button {
-                    waiting = true
-                    Task { await model.pair(); waiting = false }
-                } label: {
-                    Text(waiting ? "Waiting for the Mac…" : "Connect")
-                }
-                .buttonStyle(.pill(wide: true)).disabled(waiting)
-                Text("After this, Face ID opens the app.").font(.inter(.footnote)).foregroundStyle(Palette.faint)
-            }
-            .padding(24)
-            .animation(Brand.quick, value: waiting)
-        }
-        .background(Palette.canvas.ignoresSafeArea())
-    }
-}
+// MARK: - Lock (pairing: PairView.swift)
 
 struct LockView: View {
     @EnvironmentObject var model: Model

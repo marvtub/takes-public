@@ -38,7 +38,7 @@ let releaseMediaDir = ProcessInfo.processInfo.environment["TAKES_RELEASE_MEDIA"]
     /// Drawing a frame off screen takes about 130 ms, so the motion runs `slow` times slower while
     /// it films, and each frame keeps its time in the app.
     func film(_ name: String, _ view: some View, size: CGSize, seconds: Double, dark: Bool = true,
-              beats: [(at: Double, run: () -> Void)] = [], slow: Double = 6) async throws {
+              beats: [(at: Double, run: () -> Void)] = [], slow: Double = 6, settle: Double = 0) async throws {
         let dir = out.appending(path: "\(name).film")
         try? FileManager.default.removeItem(at: dir)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -55,6 +55,13 @@ let releaseMediaDir = ProcessInfo.processInfo.environment["TAKES_RELEASE_MEDIA"]
         window.contentView = host
         window.orderFrontRegardless()
         defer { window.orderOut(nil) }
+        if settle > 0 {
+            let until = Date().addingTimeInterval(settle)
+            while Date() < until {
+                try? await Task.sleep(for: .milliseconds(50))
+                host.layoutSubtreeIfNeeded()
+            }
+        }
         var todo = beats.sorted { $0.at < $1.at }
         var times = "ffconcat version 1.0\n"
         var last: (String, Double)?
@@ -156,7 +163,6 @@ let releaseMediaDir = ProcessInfo.processInfo.environment["TAKES_RELEASE_MEDIA"]
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appending(path: "release-shots-\(UUID().uuidString)")
         defer { try? fm.removeItem(at: root) }
-        let mascot = try #require(NSImage(contentsOf: Self.repo.appending(path: "assets/brand/mascot-512.png")))
         // The app's own pictures (the mascot) come from its bundle, which a test run does not have:
         // point the test runner's resources at the repo's brand files for these scenes.
         let resources = root.appending(path: "Resources")
@@ -165,49 +171,123 @@ let releaseMediaDir = ProcessInfo.processInfo.environment["TAKES_RELEASE_MEDIA"]
         ReleaseBundle.use(resources)
         defer { ReleaseBundle.use(nil) }
 
-        // A made-up session to open: Maya's launch video.
-        let session = root.appending(path: "Launches/2026-11-10-launch-video")
-        try fm.createDirectory(at: session, withIntermediateDirectories: true)
-        try Data(#"{"title":"Launch video","createdAt":"2026-11-10T10:00:00Z","named":true,"takes":[]}"#.utf8)
-            .write(to: session.appending(path: "session.json"))
+        // 1. Settings > iPhone: pairing code and paired phones (made-up data only).
+        let now = Date()
+        let phones = [PairedPhone(name: "Maya’s iPhone", hash: "a", paired: now, seen: now),
+                      PairedPhone(name: "Studio iPhone", hash: "b", paired: now.addingTimeInterval(-900_000), seen: now.addingTimeInterval(-200_000))]
+        await still("iphone",
+                    PhonePage(fixed: .ready(address: "https://studio.tail1234.ts.net:8444", login: "maya@example.com"),
+                              fixedPhones: phones),
+                    size: CGSize(width: 680, height: 530), dark: true, wait: 1.0)
+
+        // 2. Chat: compact steps (newest 2-3), mascot stays under steps, folds when done, exact Claude model name.
+        let chatDemo = ChatStepsDemo()
+        let t0 = Date()
+        var mUser = ChatMessage(role: .user, text: "Cut the pauses in take 3, add captions, and draft the LinkedIn post.")
+        mUser.at = t0
+        var s1 = ChatMessage(role: .tool, text: "get_session", toolID: "t1", done: true); s1.at = t0.addingTimeInterval(1)
+        var s2 = ChatMessage(role: .tool, text: "Read · script.md", toolID: "t2", done: false); s2.at = t0.addingTimeInterval(2)
+        chatDemo.messages = [mUser, s1, s2]
+        chatDemo.running = true
+        try await film("chat", ChatStepsDemoView(demo: chatDemo),
+                       size: CGSize(width: 520, height: 370), seconds: 5.8, dark: false,
+                       beats: [
+                           (0.9, {
+                               chatDemo.finish("t2")
+                               var s3 = ChatMessage(role: .tool, text: "cut_take", toolID: "t3", done: false)
+                               s3.at = t0.addingTimeInterval(4)
+                               chatDemo.messages.append(s3)
+                           }),
+                           (1.8, {
+                               chatDemo.finish("t3")
+                               var s4 = ChatMessage(role: .tool, text: "find_words", toolID: "t4", done: false)
+                               s4.at = t0.addingTimeInterval(7)
+                               chatDemo.messages.append(s4)
+                           }),
+                           (2.7, {
+                               chatDemo.finish("t4")
+                               var s5 = ChatMessage(role: .tool, text: "render_edit", toolID: "t5", done: false)
+                               s5.at = t0.addingTimeInterval(10)
+                               chatDemo.messages.append(s5)
+                           }),
+                           (3.5, {
+                               chatDemo.finish("t5")
+                               var s6 = ChatMessage(role: .tool, text: "set_post", toolID: "t6", done: false)
+                               s6.at = t0.addingTimeInterval(13)
+                               chatDemo.messages.append(s6)
+                           }),
+                           (4.3, {
+                               chatDemo.finish("t6")
+                               chatDemo.running = false
+                               var reply = ChatMessage(role: .claude, text: "Done. I cut 14 seconds of pauses, added captions to launch-v2.mp4, and drafted your LinkedIn post.", done: true)
+                               reply.at = t0.addingTimeInterval(15)
+                               chatDemo.messages.append(reply)
+                           }),
+                       ], slow: 2)
+
+        // 3. Assets: animated wave tiles for images, voices, and sounds on their way in Generated.
+        let fx = try JobFixture()
+        defer { try? fm.removeItem(at: fx.root) }
+        let genDir = fx.session.appending(path: "generated")
+        try fm.createDirectory(at: genDir, withIntermediateDirectories: true)
+        if let demoDir = ProcessInfo.processInfo.environment["TAKES_DEMO_MEDIA"] {
+            let demo = URL(fileURLWithPath: demoDir)
+            let u = demo.appending(path: "maya/thumbnail.jpg")
+            if fm.fileExists(atPath: u.path) { try? fm.copyItem(at: u, to: genDir.appending(path: "cover-draft.jpg")) }
+        }
+        // Empty placeholder file that stays hidden while the wave tile runs.
+        fm.createFile(atPath: genDir.appending(path: "hero-title-v1.png").path, contents: Data())
+        try fx.job("make-image-1", ["tool": "make_image", "label": "Making image: hero-title", "stage": "Making", "progress": 0.64, "outputs": [String]()], generate: true)
+        try fx.job("voiceover-1", ["tool": "voiceover", "label": "Voiceover: intro-line", "stage": "Speaking", "progress": 0.38, "outputs": [String]()], generate: true)
+        try fx.job("make-sfx-1", ["tool": "make_sfx", "label": "Making SFX: camera-shutter", "stage": "Mixing", "outputs": [String]()], generate: true)
+        let lock1 = try fx.hold("make-image-1", generate: true)
+        let lock2 = try fx.hold("voiceover-1", generate: true)
+        let lock3 = try fx.hold("make-sfx-1", generate: true)
+        defer { fx.drop(lock1); fx.drop(lock2); fx.drop(lock3) }
         let app = AppModel()
-        app.library.setRoot(root)
-        app.library.select(session)
+        app.library.setRoot(fx.root)
+        app.library.select(fx.session)
+        app.jobs.reload(fx.session)
+        try await film("assets", AssetsPane(doc: SessionDoc(url: fx.session), wide: true).environment(app),
+                       size: CGSize(width: 820, height: 390), seconds: 3.4, dark: true, slow: 1.5, settle: 1.0)
+    }
+}
 
-        // The public welcome, before a visitor has sent anything or connected an agent.
-        let welcome = Onboarding.shared
-        welcome.media = Self.repo.appending(path: "assets/onboarding")
-        welcome.mascot = mascot
-        welcome.show()
-        // Use the rotated poster. ReadmeShots would paint a square video frame over the controls.
-        await OnboardingShots().shoot("just-ask", OnboardingLayer().environment(app).font(Theme.body)
-            .tint(Theme.accent).background(Theme.canvas), dark: false,
-            size: CGSize(width: 1010, height: 618), directory: out)
-        welcome.shown = false
+/// State for the compact chat steps film.
+@MainActor @Observable final class ChatStepsDemo {
+    var messages: [ChatMessage] = []
+    var running = true
 
-        let suite = "release-shots-\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suite)!
-        defer { defaults.removePersistentDomain(forName: suite) }
-        let camp = Basecamp(root: root, defaults: defaults)
-        camp.commit(3, .week)
-        // Mute the reward sounds only in the test process.
-        let arguments = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
-        var muted = arguments
-        muted[CampAssets.soundKey] = false
-        UserDefaults.standard.setVolatileDomain(muted, forName: UserDefaults.argumentDomain)
-        defer { UserDefaults.standard.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain) }
-        try await film("basecamp", BasecampView(camp: camp, mascot: mascot, calendar: {})
-            .padding(28).frame(maxHeight: .infinity, alignment: .top).background(Theme.paper).font(Theme.body),
-            size: CGSize(width: 792, height: 610), seconds: 5.2, dark: false,
-            beats: [0.8, 1.9, 3.0].map { ($0, { camp.log() }) }, slow: 2)
+    func finish(_ toolID: String) {
+        if let i = messages.firstIndex(where: { $0.toolID == toolID }) {
+            messages[i].done = true
+        }
+    }
+}
 
-        // The front card is the picked plugin, and the fan springs to each new pick.
-        let ids = Plugins.available.map(\.id)
-        defaults.set(ids.first ?? "", forKey: Plugins.pickedKey)
-        let order = [1, 2, 3, 2, 1, 0].filter { $0 < ids.count }
-        try await film("plugins", PluginsBoard().environment(app).defaultAppStorage(defaults).tint(Theme.accent),
-                       size: CGSize(width: 1100, height: 640), seconds: Double(order.count) * 0.9 + 0.8,
-                       beats: order.enumerated().map { k, i in (0.6 + Double(k) * 0.9, { defaults.set(ids[i], forKey: Plugins.pickedKey) }) })
+struct ChatStepsDemoView: View {
+    let demo: ChatStepsDemo
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Takes").font(Theme.sans(13.5, .semibold)).foregroundStyle(Theme.ink)
+                    HStack(spacing: 4) {
+                        Text("Claude Code · Opus 5.6")
+                        Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold))
+                    }
+                    .font(Theme.sans(11.5)).foregroundStyle(Theme.muted)
+                }
+                Spacer()
+            }
+            .padding(.horizontal, 18).padding(.vertical, 13)
+            Rule()
+            ChatTranscript(messages: demo.messages, running: demo.running, mood: .working, frozen: true)
+                .padding(18)
+            Spacer(minLength: 0)
+        }
+        .background(Theme.surface)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
 }
 

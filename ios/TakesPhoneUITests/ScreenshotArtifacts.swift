@@ -10,7 +10,7 @@ enum ScreenshotArtifacts {
     }
 
     @discardableResult
-    static func write(_ png: Data, named name: String, directory: String?, required: Bool) throws -> URL? {
+    static func write(_ png: Data, named name: String, directory: String?, required: Bool = true) throws -> URL? {
         guard let directory, !directory.isEmpty else {
             if required { throw WriteError.outputDirectoryMissing }
             return nil
@@ -30,7 +30,7 @@ extension XCTestCase {
     func writeScreenshot(
         _ screenshot: XCUIScreenshot,
         named name: String,
-        requiresOutputDirectory: Bool = false,
+        requiresOutputDirectory: Bool = true,
         file: StaticString = #filePath,
         line: UInt = #line
     ) {

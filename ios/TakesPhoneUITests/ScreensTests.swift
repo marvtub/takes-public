@@ -3,9 +3,9 @@ import XCTest
 /// Walks the app against a stand-in server (TAKES_SERVER) and saves a screenshot of each screen
 /// to TAKES_SHOTS. Run: ios/check.sh
 final class ScreensTests: XCTestCase {
-    override func setUp() {
-        super.setUp()
-        freshStandin()
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        try freshStandin()
     }
 
     func testMalformedServerAddressStaysOnPairing() {
@@ -395,21 +395,24 @@ final class ScreensTests: XCTestCase {
         row.tap()
         let transcript = app.scrollViews["chat-transcript"]
         XCTAssertTrue(transcript.waitForExistence(timeout: 15))
-        let tail = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'Latest reply marker'")).firstMatch
-        XCTAssertTrue(tail.waitForExistence(timeout: 10))
+        // A reply draws each paragraph as its own text: the tail is the last of them.
+        let paragraphs = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'Latest reply marker' OR label BEGINSWITH 'More streamed words'"))
+        XCTAssertTrue(paragraphs.firstMatch.waitForExistence(timeout: 10))
 
         func assertTailVisible(file: StaticString = #filePath, line: UInt = #line) {
+            let tail = paragraphs.element(boundBy: paragraphs.count - 1)
             XCTAssertGreaterThan(tail.frame.maxY, transcript.frame.minY, file: file, line: line)
             XCTAssertLessThanOrEqual(tail.frame.maxY, transcript.frame.maxY + 2, file: file, line: line)
             XCTAssertTrue(tail.isHittable, file: file, line: line)
         }
         app.settle(timeout: 2)
         assertTailVisible()
-        // Five tool steps in a row fold to one line, as on the Mac; two stay as they are.
+        // Steps in a row fold to one line, in the Mac's plain words.
         let fold = app.buttons.matching(NSPredicate(format: "value BEGINSWITH '5 steps'")).firstMatch
         XCTAssertTrue(fold.exists)
-        XCTAssertFalse(app.staticTexts["Grep · ascii"].exists)
-        XCTAssertTrue(app.staticTexts["Read · sheet5.jpg"].exists)
+        XCTAssertEqual(fold.value as? String, "5 steps · Searched for “ascii”")
+        let two = app.buttons.matching(NSPredicate(format: "value BEGINSWITH '2 steps'")).firstMatch
+        XCTAssertEqual(two.value as? String, "2 steps · Read sheet5.jpg")
         shot(app, "chat-1-bottom")
         // XCUITest reports the multiline field as a TextField or a TextView, from one query to the next.
         func messageField() -> XCUIElement {
@@ -426,9 +429,9 @@ final class ScreensTests: XCTestCase {
         assertTailVisible()
         // A streamed reply lands when the tail's words change.
         func grow(file: StaticString = #filePath, line: UInt = #line) throws {
-            let before = tail.label
+            let before = paragraphs.count
             try fixture("/test/chat/grow")
-            XCTAssertTrue(tail.wait(until: "label != %@", before, timeout: 10), "the reply never grew", file: file, line: line)
+            XCTAssertTrue(eventually(timeout: 10) { paragraphs.count > before }, "the reply never grew", file: file, line: line)
             app.settle(timeout: 3)
         }
         try grow()
@@ -508,11 +511,11 @@ final class ScreensTests: XCTestCase {
             transcript.swipeDown()
         }
         XCTAssertTrue(earlier.isHittable)
-        let kept = app.staticTexts["Pagination message 80"]
+        let kept = app.staticTexts["Pagination message 130"]
         XCTAssertTrue(kept.exists)
 
         earlier.tap()
-        XCTAssertTrue(earlier.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Pagination message 60"].waitForExistence(timeout: 5))
         app.settle(timeout: 2)
         XCTAssertTrue(kept.isHittable, "Loading older messages moved the current page away")
         XCTAssertLessThan(kept.frame.minY, transcript.frame.minY + 100)

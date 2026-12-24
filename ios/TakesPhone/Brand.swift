@@ -140,7 +140,8 @@ struct Pill: ButtonStyle {
     private var fg: Color {
         switch kind {
         case .primary, .record: .white
-        case .soft: Palette.accent
+        // On the pale blue the plain accent is too light to read (2026-12-22).
+        case .soft: Palette.accentInk
         case .quiet: Palette.ink
         case .recordSoft: Palette.danger
         case .ink: Palette.paper
@@ -357,12 +358,13 @@ struct MascotEmpty<Action: View>: View {
     @ViewBuilder var action: () -> Action
 
     enum Mood { case happy, sorry }
+    @Environment(\.accessibilityReduceMotion) private var still
 
     var body: some View {
         VStack(spacing: 10) {
             // Bobs by the clock (see WorkingDots for why not repeatForever).
-            TimelineView(.animation) { context in
-                let k = (1 - cos(context.date.timeIntervalSinceReferenceDate * .pi / 1.8)) / 2
+            TimelineView(.animation(minimumInterval: 1 / 30, paused: still)) { context in
+                let k = still ? 0.5 : (1 - cos(context.date.timeIntervalSinceReferenceDate * .pi / 1.8)) / 2
                 Image("Mascot").resizable().scaledToFit().frame(width: 96, height: 96)
                     .rotationEffect(.degrees(mood == .sorry ? -8 : 0))
                     .offset(y: 2 - 6 * k)
@@ -394,10 +396,13 @@ extension MascotEmpty where Action == EmptyView {
 /// the dots' position, so dots that appear mid-layout swing around forever.
 struct WorkingDots: View {
     var color: Color = Palette.accent
+    @Environment(\.accessibilityReduceMotion) private var still
 
     var body: some View {
-        TimelineView(.animation) { context in
-            let t = context.date.timeIntervalSinceReferenceDate
+        // 20 pictures a second look the same here and cost a sixth of the screen's 120 (2026-12-22).
+        TimelineView(.animation(minimumInterval: 1 / 20, paused: still)) { context in
+            // Reduce Motion: three steady dots.
+            let t = still ? 0.6 : context.date.timeIntervalSinceReferenceDate
             HStack(spacing: 4) {
                 ForEach(0..<3, id: \.self) { i in
                     // 0...1 and back every 1.2 s, each dot 0.18 s behind the one before.

@@ -170,9 +170,11 @@ the chat process say "the chat". Text in the app uses short sentences in the act
 ## Tests
 
 `./test.sh` runs the server tests (`mcp/tests/`, `unittest`), then the app tests
-(`Tests/TakesTests/`, Swift Testing). `./test.sh --filter Storyboard` runs fewer. When a test
-cannot find `Testing`, set `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`. The iPhone
-has its own checks: read `ios/AGENTS.md`.
+(`Tests/TakesTests/`, Swift Testing). `./test.sh --filter Storyboard` runs fewer. `test.sh`
+and `build.sh` use Xcode when the Mac has it (`use_xcode` in `scripts/test-queue.sh`). For your own
+`swift build` or `swift test`, set `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`: the
+Command Line Tools cannot build SwiftUI's `@State`. The iPhone has its own checks: read
+`ios/AGENTS.md`.
 
 **What needs a test**
 
@@ -195,7 +197,8 @@ has its own checks: read `ios/AGENTS.md`.
   keys and no internet.
 - **No real `claude`.** Chat tests use the fake `claude` in `ChatTests.swift`. Tests that start it
   run one at a time in `ChatRunTests` (`@Suite(.serialized)`): put a new one there.
-- **Wait for a state, not for a time.** Use `await until(seconds) { condition }`, not `sleep`.
+- **Wait for a state, not for a time.** Use `await waitFor { condition }` (`Tests/TakesTests/WaitFor.swift`),
+  not `sleep`, a short deadline or a loop of `Task.yield()`.
   Give it room: a full run starts about 250 tests at once, so a step that takes 1 s alone can take
   20 s there.
 - **A flaky test is a bug.** Find why it fails under load and fix that. Do not run it again until

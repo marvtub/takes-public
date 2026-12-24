@@ -407,7 +407,9 @@ final class JobBoard {
         let minutes = elapsed < 60 ? "Just started" : "\(Int(elapsed / 60)) min"
         switch j.status {
         case .starting: return "Just started"
-        case .running where j.isGenerate: return elapsed < 60 ? "Making the clip" : "Making the clip · \(Int(elapsed / 60)) min"
+        case .running where j.isGenerate:
+            let what = ["make_image": "Making the image", "voiceover": "Making the voice", "make_sfx": "Making the sound"][j.tool ?? ""] ?? "Making the clip"
+            return elapsed < 60 ? what : "\(what) · \(Int(elapsed / 60)) min"
         case .running:
             let step = j.stage.map { "\($0) · " } ?? ""
             guard let p = j.progress, p > 0 else { return j.stage.map { elapsed < 60 ? $0 : "\($0) · \(minutes)" } ?? minutes }

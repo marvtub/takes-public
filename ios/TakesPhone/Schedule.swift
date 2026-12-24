@@ -302,7 +302,7 @@ struct ScheduleSheet: View {
     private var time: some View {
         let f = { () -> DateFormatter in let f = DateFormatter(); f.timeZone = zone; f.dateFormat = "h:mm a"; return f }()
         return VStack(alignment: .leading, spacing: 8) {
-            Text("TIME").font(.inter(.caption, .semibold)).tracking(0.8).foregroundStyle(Palette.muted)
+            Text("Time").font(.inter(.footnote, .semibold)).foregroundStyle(Palette.muted)
             HStack(spacing: 10) {
                 step("minus", "Earlier") { nudge(-15) }
                 Text(f.string(from: date)).font(.inter(.title3, .semibold)).monospacedDigit().foregroundStyle(Palette.ink)
@@ -330,7 +330,7 @@ struct ScheduleSheet: View {
 
     private var zones: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("TIME ZONE").font(.inter(.caption, .semibold)).tracking(0.8).foregroundStyle(Palette.muted)
+            Text("Time zone").font(.inter(.footnote, .semibold)).foregroundStyle(Palette.muted)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     ForEach(Plan.zones(with: savedZone), id: \.identifier) { z in

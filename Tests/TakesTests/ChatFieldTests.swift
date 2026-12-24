@@ -69,11 +69,7 @@ private struct FieldHost: View {
             host.cacheDisplay(in: host.bounds, to: rep)
             try rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: dir).appending(path: name + ".png"))
         }
-        let deadline = Date().addingTimeInterval(10)
-        while !(win.firstResponder is ChatEditor.Input), Date() < deadline {
-            ChatBench.frame(host)
-            await Task.yield()
-        }
+        await waitFor(each: { ChatBench.frame(host) }) { win.firstResponder is ChatEditor.Input }
         let ed = try #require(win.firstResponder as? ChatEditor.Input, "no editor")
         ed.insertText("Add some hook variations to each of the three posts please", replacementRange: ed.selectedRange())
         try shot("1-narrow")

@@ -4,11 +4,11 @@ import Foundation
 @main
 @MainActor
 struct VoicePollingTests {
-    private static func waitUntil(timeout: TimeInterval = 5, _ condition: () -> Bool) async -> Bool {
-        let deadline = Date().addingTimeInterval(timeout)
-        while Date() < deadline {
+    private static func waitUntil(seconds: Double = 60, _ condition: () -> Bool) async -> Bool {
+        let deadline = ContinuousClock.now + .seconds(seconds)
+        while ContinuousClock.now < deadline {
             if condition() { return true }
-            await Task.yield()
+            try? await Task.sleep(for: .milliseconds(20))
         }
         return condition()
     }

@@ -60,6 +60,8 @@ struct ChunkedDecoder {
     /// Bytes still to read in the current chunk; nil = a size line comes next.
     private var left: Int?
     private(set) var done = false
+    /// A size line that is no size: the body cannot be read, and must not count as whole.
+    private(set) var broken = false
 
     /// Returns the body bytes in `data`.
     mutating func feed(_ data: Data) -> Data {
@@ -84,7 +86,7 @@ struct ChunkedDecoder {
                 let line = String(decoding: pending[pending.startIndex..<end.lowerBound], as: UTF8.self)
                 pending = Data(pending[end.upperBound...])
                 let hex = line.split(separator: ";").first.map(String.init)?.trimmingCharacters(in: .whitespaces) ?? ""
-                guard let size = Int(hex, radix: 16) else { done = true; break }
+                guard let size = Int(hex, radix: 16), size >= 0 else { broken = true; done = true; break }
                 if size == 0 { done = true; break }  // trailers are ignored
                 left = size
             }
@@ -147,7 +149,7 @@ final class PhoneConnection: @unchecked Sendable {
     private let queue: DispatchQueue
     private weak var handler: PhoneHandler?
     private var buffer = Data()
-    private var request: PhoneRequest?
+    private(set) var request: PhoneRequest?
     private var remaining = 0
     private var chunked: ChunkedDecoder?
     private var upload: FileHandle?
@@ -169,7 +171,14 @@ final class PhoneConnection: @unchecked Sendable {
         Self.liveLock.withLock { Self.live[ObjectIdentifier(self)] = self }
         conn.start(queue: queue)
         receive()
+        // A caller that never sends its request must not keep a connection for good.
+        queue.asyncAfter(deadline: .now() + 30) { [weak self] in
+            if let self, self.request == nil { self.close() }
+        }
     }
+
+    /// Ends the connection from any thread (a phone that was removed, access turned off).
+    func end() { queue.async { self.close() } }
 
     private func receive() {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 1 << 20) { [weak self] data, _, end, error in
@@ -199,7 +208,9 @@ final class PhoneConnection: @unchecked Sendable {
             if req.header("transfer-encoding")?.lowercased().contains("chunked") == true {
                 chunked = ChunkedDecoder()
             } else {
-                remaining = Int(req.header("content-length") ?? "0") ?? 0
+                // A length below zero crashed the app in `prefix` (2026-12-22).
+                guard let length = Int(req.header("content-length") ?? "0"), length >= 0 else { finish(.status(400, "Bad length")); return }
+                remaining = length
             }
             if req.method == "PUT" {
                 guard let handler else { close(); return }
@@ -225,6 +236,12 @@ final class PhoneConnection: @unchecked Sendable {
         var bytes = data
         if chunked != nil {
             bytes = chunked!.feed(data)
+            if chunked!.broken {
+                try? upload?.close()
+                upload = nil
+                if let f = request?.file { try? FileManager.default.removeItem(at: f) }
+                finish(.status(400, "Bad chunk")); return
+            }
         } else {
             if bytes.count > remaining { bytes = bytes.prefix(remaining) }
             remaining -= bytes.count

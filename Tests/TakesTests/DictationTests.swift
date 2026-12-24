@@ -31,17 +31,13 @@ import Testing
                            styleMask: .borderless, backing: .buffered, defer: false)
         win.contentView = host
         defer { win.contentView = nil }
-        let deadline = ContinuousClock.now + .seconds(10)
-        while !(win.firstResponder is ChatEditor.Input), ContinuousClock.now < deadline {
-            ChatBench.frame(host)
-            await Task.yield()
-        }
+        await waitFor(each: { ChatBench.frame(host) }) { win.firstResponder is ChatEditor.Input }
         let editor = try #require(win.firstResponder as? ChatEditor.Input)
         let event = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: steer ? .command : [],
             timestamp: 0, windowNumber: win.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r",
             isARepeat: false, keyCode: 36))
         editor.keyDown(with: event)
-        while sent.isEmpty && ContinuousClock.now < deadline { await Task.yield() }
+        await waitFor { !sent.isEmpty }
         ChatBench.frame(host)
         #expect(speech.finishes == 1)
         #expect(sent == [(steer ? "now: " : "") + "Do not publish it."])
